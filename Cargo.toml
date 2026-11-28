@@ -17,3 +17,12 @@ name = "regen-caps"
 path = "src/bin/regen_caps.rs"
 
 [dev-dependencies]
+
+[workspace]
+resolver = "2"
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+authors = ["dendro contributors"]
