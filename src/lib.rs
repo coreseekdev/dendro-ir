@@ -7,6 +7,7 @@
 //! Design and migration plan: `docs/DESIGN-ir-v2-ssa.md`.
 
 pub mod caps;
+pub mod compat;
 mod caps_gen;
 pub mod legalize;
 pub mod meta;
@@ -18,6 +19,7 @@ pub mod text;
 pub mod verify;
 
 pub use caps::{lookup_target, LossKind, Support, TargetProfile};
+pub use compat::{compatible, Compatibility};
 pub use legalize::{
     legalize, legalize_apply, HintDisposition, HintFallback, LegalizeError, MigrationError,
     MigrationPolicy, MigrationReport, MigrationStep, OnIncompatible,
