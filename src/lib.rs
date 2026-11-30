@@ -9,6 +9,7 @@
 pub mod caps;
 mod caps_gen;
 pub mod legalize;
+pub mod meta;
 pub mod model;
 pub mod ops;
 mod ops_gen;

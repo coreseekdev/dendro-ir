@@ -7,6 +7,8 @@ description = "Dendro IR v2: MLIR/LLVM-style SSA core for SQL (IO-free; no sqlpa
 publish = false
 
 [dependencies]
+serde = { version = "1", features = ["derive", "rc"] }
+thiserror = "2"
 
 [[bin]]
 name = "regen-ops"
@@ -17,6 +19,7 @@ name = "regen-caps"
 path = "src/bin/regen_caps.rs"
 
 [dev-dependencies]
+serde_json = "1"
 
 [workspace]
 resolver = "2"
