@@ -3,14 +3,14 @@
 // Source of truth: `crates/dendro-ir/capabilities/*.toml`.  Regenerate after
 // every capability change; `regen-caps --check` (run by the test suite) fails on drift.
 //
-// source_hash: 0x2a2da5c8
-//   capabilities/mysql-8.0.toml: 0xc2054781
-//   capabilities/pg-16.toml: 0x6cd20849
-//   capabilities/sqlite-3.50.toml: 0x59c1ae63
+// source_hash: 0x07f16b4d
+//   capabilities/mysql-8.0.toml: 0x523849d4
+//   capabilities/pg-16.toml: 0xb5d83684
+//   capabilities/sqlite-3.50.toml: 0x0536afe2
 
 use crate::caps::{Capability, LossKind, Support, TargetProfile};
 
-pub const SOURCE_HASH: u32 = 0x2a2da5c8;
+pub const SOURCE_HASH: u32 = 0x07f16b4d;
 
 // Layout is owned by the generator so `--check` can compare bytes exactly.
 #[rustfmt::skip]
@@ -31,6 +31,7 @@ pub static TARGETS: &[TargetProfile] = &[
             Capability { op: "std.case", support: Support::Native },
             Capability { op: "std.cast", support: Support::Native },
             Capability { op: "std.column", support: Support::Native },
+            Capability { op: "std.cte", support: Support::Native },
             Capability { op: "std.distinct", support: Support::Native },
             Capability { op: "std.expr", support: Support::Native },
             Capability { op: "std.filter", support: Support::Native },
@@ -68,6 +69,7 @@ pub static TARGETS: &[TargetProfile] = &[
             Capability { op: "std.case", support: Support::Native },
             Capability { op: "std.cast", support: Support::Native },
             Capability { op: "std.column", support: Support::Native },
+            Capability { op: "std.cte", support: Support::Native },
             Capability { op: "std.distinct", support: Support::Native },
             Capability { op: "std.expr", support: Support::Native },
             Capability { op: "std.filter", support: Support::Native },
@@ -105,6 +107,7 @@ pub static TARGETS: &[TargetProfile] = &[
             Capability { op: "std.case", support: Support::Native },
             Capability { op: "std.cast", support: Support::Native },
             Capability { op: "std.column", support: Support::Native },
+            Capability { op: "std.cte", support: Support::Native },
             Capability { op: "std.distinct", support: Support::Native },
             Capability { op: "std.expr", support: Support::Native },
             Capability { op: "std.filter", support: Support::Native },

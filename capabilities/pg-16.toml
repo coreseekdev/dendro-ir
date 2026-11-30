@@ -23,6 +23,7 @@
 "std.sort" = "native"
 "std.limit" = "native"
 "std.setop" = "native"
+"std.cte" = "native"
 "std.return" = "native"
 "std.expr" = "native"
 
