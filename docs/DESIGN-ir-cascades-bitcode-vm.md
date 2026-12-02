@@ -332,6 +332,8 @@ dendro.bc = LLVM bitstream 编码的 Dendro operator program；不是 LLVM IR。
 - src/schedule.rs：fragment → node 的 round-robin 调度骨架与 exchange 端点校验；
 - src/arrow_chunk.rs：Value Chunk ↔ Arrow RecordBatch 边界，带可选 selection；
   Bool/Int64/Float64/Utf8/Null 往返；
+- src/exchange.rs：ExchangeHub + Arrow IPC stream 编码/解码；fragment/operator
+  键控 FIFO 队列；
 - tests/memo.rs、tests/exec_plan.rs、tests/bitcode.rs。
 
 尚未实现：

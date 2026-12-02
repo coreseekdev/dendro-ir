@@ -10,6 +10,7 @@ publish = false
 serde = { version = "1", features = ["derive", "rc"] }
 thiserror = "2"
 arrow-array = "59.3"
+arrow-ipc = "59.3"
 arrow-schema = "59.3"
 
 [[bin]]

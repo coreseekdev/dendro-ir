@@ -12,6 +12,7 @@ pub mod caps;
 pub mod cascades;
 pub mod cascades_rules;
 pub mod compat;
+pub mod exchange;
 pub mod exec_plan;
 mod caps_gen;
 pub mod legalize;

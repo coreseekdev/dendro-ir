@@ -1,0 +1,60 @@
+use dendro_ir::arrow_chunk::ArrowChunk;
+use dendro_ir::exchange::{ExchangeHub, ExchangeKey};
+use dendro_ir::scalar::Value;
+use dendro_ir::vm::Chunk;
+
+fn key() -> ExchangeKey {
+    ExchangeKey::new(0, 1, 1, 0)
+}
+
+fn chunk(value: i64) -> Chunk {
+    Chunk::new(vec![
+        vec![Value::Int(value), Value::Int(value + 1)],
+        vec![
+            Value::Text(format!("v{value}")),
+            Value::Text(format!("v{}", value + 1)),
+        ],
+    ])
+    .unwrap()
+}
+
+#[test]
+fn arrow_ipc_roundtrip() {
+    let hub_key = key();
+    let mut hub = ExchangeHub::new();
+    let arrow = ArrowChunk::from_value_chunk(&chunk(10)).unwrap();
+    let bytes = hub.send(hub_key, &arrow).unwrap();
+    assert!(bytes > 0);
+    assert_eq!(hub.pending(hub_key), 1);
+    let received = hub.recv(hub_key).unwrap().unwrap();
+    assert_eq!(received.to_value_chunk().unwrap(), chunk(10));
+    assert!(hub.recv(hub_key).unwrap().is_none());
+    assert!(hub.is_empty());
+}
+
+#[test]
+fn exchange_preserves_fifo_order() {
+    let hub_key = key();
+    let mut hub = ExchangeHub::new();
+    hub.send(hub_key, &ArrowChunk::from_value_chunk(&chunk(1)).unwrap())
+        .unwrap();
+    hub.send(hub_key, &ArrowChunk::from_value_chunk(&chunk(2)).unwrap())
+        .unwrap();
+    assert_eq!(hub.pending(hub_key), 2);
+    assert_eq!(
+        hub.recv(hub_key)
+            .unwrap()
+            .unwrap()
+            .to_value_chunk()
+            .unwrap(),
+        chunk(1)
+    );
+    assert_eq!(
+        hub.recv(hub_key)
+            .unwrap()
+            .unwrap()
+            .to_value_chunk()
+            .unwrap(),
+        chunk(2)
+    );
+}
