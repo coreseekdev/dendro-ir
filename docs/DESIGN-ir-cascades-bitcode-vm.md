@@ -330,6 +330,8 @@ dendro.bc = LLVM bitstream 编码的 Dendro operator program；不是 LLVM IR。
   解析 permissive/restrictive；RLS policy 可进 ExecutionPlan、bitcode 和 VM
   PolicyFilter；
 - src/schedule.rs：fragment → node 的 round-robin 调度骨架与 exchange 端点校验；
+- src/arrow_chunk.rs：Value Chunk ↔ Arrow RecordBatch 边界，带可选 selection；
+  Bool/Int64/Float64/Utf8/Null 往返；
 - tests/memo.rs、tests/exec_plan.rs、tests/bitcode.rs。
 
 尚未实现：
@@ -339,8 +341,8 @@ dendro.bc = LLVM bitstream 编码的 Dendro operator program；不是 LLVM IR。
 - FRAGMENT 里的 typed payload（表/索引/ranges/keys/agg spec）；
 
 - operator VM 有线性路径和 DAG 路径；HashJoin/HashAggregate 已内置，Stream
-  aggregate/Exchange 仍 Unsupported；Chunk 是 Value 列式参考实现，尚未接
-  Arrow；
+  aggregate/Exchange 仍 Unsupported；VM 仍用 Value Chunk，Arrow RecordBatch
+  边界已在 arrow_chunk.rs 建立，但尚未替换执行器；
 - 跨节点 scheduler/exchange；
 - Cascades 的真实规则集与 cost 传播；
 - RLS 的 catalog 解析/绑定期注入尚未实现；当前只有 PolicySpec/bitcode/VM 执行面。
