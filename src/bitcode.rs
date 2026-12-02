@@ -21,6 +21,9 @@ const REC_FRAGMENT: u32 = 2;
 const REC_OPERATOR: u32 = 3;
 const REC_SCALAR: u32 = 4;
 const REC_EXCHANGE: u32 = 5;
+const REC_ANNOTATION: u32 = 6;
+const REC_METADATA: u32 = 7;
+const REC_POLICY: u32 = 8;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PortRefRecord {
@@ -132,6 +135,30 @@ pub struct BitcodeExchange {
     pub target: u32,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BitcodeMetadata {
+    pub catalog_version: String,
+    pub stats_version: String,
+    pub plan_hash: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BitcodeAnnotation {
+    pub key: String,
+    pub value: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BitcodePolicy {
+    pub policy_id: u32,
+    pub command: u32,
+    pub permissive: bool,
+    pub uses_barrier: bool,
+    pub catalog_version: String,
+    pub using_scalar: Option<u32>,
+    pub check_scalar: Option<u32>,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct BitcodeProgram {
     pub format_version: u32,
@@ -139,6 +166,9 @@ pub struct BitcodeProgram {
     pub scalar_programs: Vec<ScalarProgram>,
     pub fragments: Vec<BitcodeFragment>,
     pub exchanges: Vec<BitcodeExchange>,
+    pub annotations: Vec<BitcodeAnnotation>,
+    pub metadata: Option<BitcodeMetadata>,
+    pub policies: Vec<BitcodePolicy>,
 }
 
 impl BitcodeProgram {
@@ -149,6 +179,9 @@ impl BitcodeProgram {
             scalar_programs: Vec::new(),
             fragments: Vec::new(),
             exchanges: Vec::new(),
+            annotations: Vec::new(),
+            metadata: None,
+            policies: Vec::new(),
         }
     }
 
@@ -197,6 +230,18 @@ impl BitcodeProgram {
                             operator.id, output.operator
                         ));
                     }
+                }
+            }
+        }
+        for policy in &self.policies {
+            if let Some(scalar) = policy.using_scalar {
+                if scalar as usize >= self.scalar_programs.len() {
+                    return Err("bitcode: policy using scalar missing".to_string());
+                }
+            }
+            if let Some(scalar) = policy.check_scalar {
+                if scalar as usize >= self.scalar_programs.len() {
+                    return Err("bitcode: policy check scalar missing".to_string());
                 }
             }
         }
@@ -408,6 +453,31 @@ pub fn encode(program: &BitcodeProgram) -> Result<Vec<u8>, String> {
         operands.extend(exchange.partition_keys.iter().copied());
         writer.write_record(REC_EXCHANGE, &operands);
     }
+    if let Some(metadata) = &program.metadata {
+        let mut operands = Vec::new();
+        encode_string(&mut operands, &metadata.catalog_version);
+        encode_string(&mut operands, &metadata.stats_version);
+        encode_string(&mut operands, &metadata.plan_hash);
+        writer.write_record(REC_METADATA, &operands);
+    }
+    for annotation in &program.annotations {
+        let mut operands = Vec::new();
+        encode_string(&mut operands, &annotation.key);
+        encode_string(&mut operands, &annotation.value);
+        writer.write_record(REC_ANNOTATION, &operands);
+    }
+    for policy in &program.policies {
+        let mut operands = vec![
+            policy.policy_id,
+            policy.command,
+            u32::from(policy.permissive),
+            u32::from(policy.uses_barrier),
+            policy.using_scalar.unwrap_or(u32::MAX),
+            policy.check_scalar.unwrap_or(u32::MAX),
+        ];
+        encode_string(&mut operands, &policy.catalog_version);
+        writer.write_record(REC_POLICY, &operands);
+    }
     for fragment in &program.fragments {
         writer.write_record(REC_FRAGMENT, &[fragment.id]);
         for operator in &fragment.operators {
@@ -551,6 +621,66 @@ pub fn decode(bytes: &[u8]) -> Result<BitcodeProgram, String> {
                     .scalar_programs
                     .push(decode_scalar_program(&operands)?);
             }
+
+            REC_EXCHANGE => {
+                if operands.len() < 6 {
+                    return Err("bitcode: malformed exchange".to_string());
+                }
+                let key_count = operands[5] as usize;
+                if operands.len() != 6 + key_count {
+                    return Err("bitcode: malformed exchange keys".to_string());
+                }
+                program.exchanges.push(BitcodeExchange {
+                    kind: operands[0],
+                    source_fragment: operands[1],
+                    target_fragment: operands[2],
+                    source: operands[3],
+                    target: operands[4],
+                    partition_keys: operands[6..].to_vec(),
+                });
+            }
+            REC_METADATA => {
+                let mut cursor = ScalarCursor {
+                    operands: &operands,
+                    index: 0,
+                };
+                program.metadata = Some(BitcodeMetadata {
+                    catalog_version: decode_string(&mut cursor)?,
+                    stats_version: decode_string(&mut cursor)?,
+                    plan_hash: decode_string(&mut cursor)?,
+                });
+                cursor.finish()?;
+            }
+            REC_ANNOTATION => {
+                let mut cursor = ScalarCursor {
+                    operands: &operands,
+                    index: 0,
+                };
+                program.annotations.push(BitcodeAnnotation {
+                    key: decode_string(&mut cursor)?,
+                    value: decode_string(&mut cursor)?,
+                });
+                cursor.finish()?;
+            }
+            REC_POLICY => {
+                if operands.len() < 6 {
+                    return Err("bitcode: malformed policy".to_string());
+                }
+                let mut cursor = ScalarCursor {
+                    operands: &operands,
+                    index: 6,
+                };
+                program.policies.push(BitcodePolicy {
+                    policy_id: operands[0],
+                    command: operands[1],
+                    permissive: operands[2] != 0,
+                    uses_barrier: operands[3] != 0,
+                    catalog_version: decode_string(&mut cursor)?,
+                    using_scalar: (operands[4] != u32::MAX).then_some(operands[4]),
+                    check_scalar: (operands[5] != u32::MAX).then_some(operands[5]),
+                });
+                cursor.finish()?;
+            }
             other => return Err(format!("bitcode: unknown record {other}")),
         }
     }
@@ -573,6 +703,20 @@ const STEP_ARITH: u32 = 9;
 const STEP_NOT: u32 = 10;
 const STEP_JUMP: u32 = 11;
 const STEP_RETURN: u32 = 12;
+
+fn encode_string(out: &mut Vec<u32>, value: &str) {
+    out.push(value.len() as u32);
+    out.extend(value.bytes().map(u32::from));
+}
+
+fn decode_string(cursor: &mut ScalarCursor) -> Result<String, String> {
+    let len = cursor.next()? as usize;
+    let mut bytes = Vec::with_capacity(len);
+    for _ in 0..len {
+        bytes.push(cursor.next()? as u8);
+    }
+    String::from_utf8(bytes).map_err(|error| format!("bitcode: invalid string: {error}"))
+}
 
 fn encode_scalar_program(program: &ScalarProgram) -> Vec<u32> {
     let mut out = Vec::new();

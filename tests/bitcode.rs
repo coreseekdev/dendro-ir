@@ -9,6 +9,9 @@ fn sample_program() -> BitcodeProgram {
         isa_version: ISA_VERSION,
         scalar_programs: vec![],
         exchanges: vec![],
+        annotations: vec![],
+        metadata: None,
+        policies: vec![],
         fragments: vec![
             BitcodeFragment {
                 id: 0,
@@ -130,6 +133,35 @@ fn scalar_programs_round_trip() {
         .with_param_slots(vec![0, 2]),
     );
     program.fragments[0].operators[0].scalars = vec![0];
+
+    let bytes = encode(&program).unwrap();
+    let decoded = decode(&bytes).unwrap();
+    assert_eq!(decoded, program);
+}
+
+#[test]
+fn metadata_annotations_and_policies_round_trip() {
+    use dendro_ir::bitcode::{BitcodeAnnotation, BitcodeMetadata, BitcodePolicy};
+
+    let mut program = sample_program();
+    program.metadata = Some(BitcodeMetadata {
+        catalog_version: "catalog-1".to_string(),
+        stats_version: "stats-1".to_string(),
+        plan_hash: "0xabc".to_string(),
+    });
+    program.annotations.push(BitcodeAnnotation {
+        key: "snapshot".to_string(),
+        value: "42".to_string(),
+    });
+    program.policies.push(BitcodePolicy {
+        policy_id: 7,
+        command: 0,
+        permissive: true,
+        uses_barrier: true,
+        catalog_version: "catalog-1".to_string(),
+        using_scalar: None,
+        check_scalar: None,
+    });
 
     let bytes = encode(&program).unwrap();
     let decoded = decode(&bytes).unwrap();
