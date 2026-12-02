@@ -326,8 +326,9 @@ dendro.bc = LLVM bitstream 编码的 Dendro operator program；不是 LLVM IR。
 - src/vm.rs：linear operator VM（Source → Filter/PolicyFilter/Project/Limit →
   Sink）+ DAG VM（内置 hash join + hash aggregate）、Chunk/FlowControl/
   Sink/Runtime、bitcode 执行入口；
-- src/policy.rs：PolicyCommand/PolicySpec/PolicyCatalog；按 table/command/role
-  解析 permissive/restrictive；RLS policy 可进 ExecutionPlan、bitcode 和 VM
+- src/policy.rs：PolicyCommand/PolicySpec/PolicyCatalog/PolicySession；按
+  table/command/role 解析 permissive/restrictive，并实现 PG 式 owner/force/
+  bypass/row_security=off 决策；RLS policy 可进 ExecutionPlan、bitcode 和 VM
   PolicyFilter；
 - src/schedule.rs：fragment → node 的 round-robin 调度骨架与 exchange 端点校验；
 - src/arrow_chunk.rs：Value Chunk ↔ Arrow RecordBatch 边界，带可选 selection；
@@ -347,7 +348,8 @@ dendro.bc = LLVM bitstream 编码的 Dendro operator program；不是 LLVM IR。
   边界已在 arrow_chunk.rs 建立，但尚未替换执行器；
 - 跨节点 scheduler/exchange；
 - Cascades 的真实规则集与 cost 传播；
-- RLS 的 catalog 解析/绑定期注入尚未实现；当前只有 PolicySpec/bitcode/VM 执行面。
+- RLS 的 catalog 加载与绑定期自动注入尚未实现；当前有 PolicySpec/
+  PolicyCatalog/决策/bitcode/VM 执行面。
 
 当前 bitcode 是“LLVM bitstream 风格”的 v0 子集，不是 LLVM IR；
 尚未与 llvm-bcanalyzer 互操作。后续若要兼容，需要补齐 abbrev 与

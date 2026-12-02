@@ -1,4 +1,4 @@
-use dendro_ir::policy::{PolicyCatalog, PolicyCommand, PolicySpec};
+use dendro_ir::policy::{PolicyCatalog, PolicyCommand, PolicySession, PolicySpec, RlsDecision};
 
 #[test]
 fn resolves_permissive_and_restrictive_by_command_and_role() {
@@ -36,4 +36,41 @@ fn restrictive_policies_are_separated() {
     let resolved = catalog.resolve("orders", PolicyCommand::Select, "anyone");
     assert!(resolved.permissive.is_empty());
     assert_eq!(resolved.restrictive.len(), 1);
+}
+
+#[test]
+fn owner_force_bypass_and_row_security_decisions() {
+    let mut catalog = PolicyCatalog::new();
+    catalog.set_table_security("orders", true, false);
+    let session = PolicySession {
+        role: "tenant".to_string(),
+        is_owner: false,
+        has_bypass: false,
+        row_security_enabled: true,
+    };
+    assert_eq!(catalog.decide("orders", &session), RlsDecision::Apply);
+
+    let owner = PolicySession {
+        is_owner: true,
+        ..session.clone()
+    };
+    assert_eq!(catalog.decide("orders", &owner), RlsDecision::Exempt);
+
+    catalog.set_table_security("orders", true, true);
+    assert_eq!(catalog.decide("orders", &owner), RlsDecision::Apply);
+
+    let bypass = PolicySession {
+        has_bypass: true,
+        ..session.clone()
+    };
+    assert_eq!(catalog.decide("orders", &bypass), RlsDecision::Exempt);
+
+    let disabled = PolicySession {
+        row_security_enabled: false,
+        ..session
+    };
+    assert_eq!(catalog.decide("orders", &disabled), RlsDecision::Error);
+
+    catalog.set_table_security("plain", false, false);
+    assert_eq!(catalog.decide("plain", &disabled), RlsDecision::Exempt);
 }

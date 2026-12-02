@@ -2,6 +2,8 @@
 //! IR.  Policy definitions live in catalog; plans carry stable ids and compiled
 //! scalar programs, never policy SQL text.
 
+use std::collections::BTreeMap;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PolicyCommand {
     Select,
@@ -90,8 +92,30 @@ impl PolicySpec {
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct TableSecurity {
+    pub enabled: bool,
+    pub forced: bool,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct PolicyCatalog {
     policies: Vec<PolicySpec>,
+    tables: BTreeMap<String, TableSecurity>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PolicySession {
+    pub role: String,
+    pub is_owner: bool,
+    pub has_bypass: bool,
+    pub row_security_enabled: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RlsDecision {
+    Exempt,
+    Apply,
+    Error,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -123,6 +147,37 @@ impl PolicyCatalog {
         let id = self.policies.len() as u32;
         self.policies.push(policy);
         id
+    }
+
+    pub fn set_table_security(&mut self, table: impl Into<String>, enabled: bool, forced: bool) {
+        self.tables
+            .insert(table.into(), TableSecurity { enabled, forced });
+    }
+
+    pub fn table_security(&self, table: &str) -> Option<&TableSecurity> {
+        self.tables.get(table)
+    }
+
+    /// PostgreSQL-style eligibility: disabled RLS is exempt; owner is exempt
+    /// unless FORCE; BYPASSRLS is exempt; row_security=off is an error when RLS
+    /// would otherwise apply.
+    pub fn decide(&self, table: &str, session: &PolicySession) -> RlsDecision {
+        let Some(security) = self.tables.get(table) else {
+            return RlsDecision::Exempt;
+        };
+        if !security.enabled {
+            return RlsDecision::Exempt;
+        }
+        if session.is_owner && !security.forced {
+            return RlsDecision::Exempt;
+        }
+        if session.has_bypass {
+            return RlsDecision::Exempt;
+        }
+        if !session.row_security_enabled {
+            return RlsDecision::Error;
+        }
+        RlsDecision::Apply
     }
 
     pub fn policies(&self) -> &[PolicySpec] {
