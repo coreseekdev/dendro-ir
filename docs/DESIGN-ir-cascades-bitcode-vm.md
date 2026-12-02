@@ -314,10 +314,10 @@ dendro.bc = LLVM bitstream 编码的 Dendro operator program；不是 LLVM IR。
 - src/exec_plan.rs：ExecutionPlan/Fragment/Operator/PortRef/ExchangeSpec，
   DAG 拓扑顺序校验、exchange 端点校验；
 - src/bitcode.rs：LLVM-bitstream-style 容器（magic/block/record/VBR）、
-  BitcodeProgram/Fragment/Operator（含 payload）、encode/decode、deterministic 与
-  版本/opcode 校验；
-- src/exec_plan.rs：ExecutionPlan ↔ BitcodeProgram 的 v0 桥（exchange spec 仍
-  显式拒绝，避免静默丢失）；
+  BitcodeProgram/Fragment/Operator（含 payload/scalars）、SCALAR/EXCHANGE record、
+  encode/decode、deterministic 与版本/opcode 校验；
+- src/exec_plan.rs：ExecutionPlan ↔ BitcodeProgram 的 v0 桥，scalar programs 与
+  exchange specs 都往返；
 - src/scalar.rs：ScalarProgram/ScalarStep/Value，row evaluator（column/const/
   param/compare/arith/not/jump/return）；已编码进 bitcode 的 SCALAR record；
 - src/vm.rs：linear operator VM（Source → Filter/Project/Limit → Sink）、
@@ -326,7 +326,8 @@ dendro.bc = LLVM bitstream 编码的 Dendro operator program；不是 LLVM IR。
 
 尚未实现：
 
-- ScalarProgram 已有 row evaluator 和 bitcode 编码；chunk 级向量化/Arrow 尚未接；
+- ScalarProgram 已有 row evaluator、bitcode 编码和 VM 直接求值；chunk 级
+  向量化/Arrow 尚未接；
 - FRAGMENT 里的 typed payload（表/索引/ranges/keys/agg spec）；
 - ANNOTATION/METADATA/POLICY block；
 - operator VM 只支持线性 Source → Filter/Project/Limit → Sink；Filter/Project

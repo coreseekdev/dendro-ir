@@ -20,6 +20,7 @@ const REC_HEADER: u32 = 1;
 const REC_FRAGMENT: u32 = 2;
 const REC_OPERATOR: u32 = 3;
 const REC_SCALAR: u32 = 4;
+const REC_EXCHANGE: u32 = 5;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PortRefRecord {
@@ -121,12 +122,23 @@ pub struct BitcodeFragment {
     pub operators: Vec<BitcodeOperator>,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BitcodeExchange {
+    pub kind: u32,
+    pub partition_keys: Vec<u32>,
+    pub source_fragment: u32,
+    pub target_fragment: u32,
+    pub source: u32,
+    pub target: u32,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct BitcodeProgram {
     pub format_version: u32,
     pub isa_version: u32,
     pub scalar_programs: Vec<ScalarProgram>,
     pub fragments: Vec<BitcodeFragment>,
+    pub exchanges: Vec<BitcodeExchange>,
 }
 
 impl BitcodeProgram {
@@ -136,6 +148,7 @@ impl BitcodeProgram {
             isa_version: ISA_VERSION,
             scalar_programs: Vec::new(),
             fragments: Vec::new(),
+            exchanges: Vec::new(),
         }
     }
 
@@ -185,6 +198,25 @@ impl BitcodeProgram {
                         ));
                     }
                 }
+            }
+        }
+        for exchange in &self.exchanges {
+            if exchange.kind > 3 {
+                return Err(format!("bitcode: unknown exchange kind {}", exchange.kind));
+            }
+            let source = self
+                .fragments
+                .get(exchange.source_fragment as usize)
+                .ok_or_else(|| "bitcode: exchange source fragment missing".to_string())?;
+            let target = self
+                .fragments
+                .get(exchange.target_fragment as usize)
+                .ok_or_else(|| "bitcode: exchange target fragment missing".to_string())?;
+            if exchange.source as usize >= source.operators.len() {
+                return Err("bitcode: exchange source operator missing".to_string());
+            }
+            if exchange.target as usize >= target.operators.len() {
+                return Err("bitcode: exchange target operator missing".to_string());
             }
         }
         Ok(())
@@ -363,6 +395,18 @@ pub fn encode(program: &BitcodeProgram) -> Result<Vec<u8>, String> {
     writer.write_record(REC_HEADER, &[program.format_version, program.isa_version]);
     for scalar in &program.scalar_programs {
         writer.write_record(REC_SCALAR, &encode_scalar_program(scalar));
+    }
+    for exchange in &program.exchanges {
+        let mut operands = vec![
+            exchange.kind,
+            exchange.source_fragment,
+            exchange.target_fragment,
+            exchange.source,
+            exchange.target,
+            exchange.partition_keys.len() as u32,
+        ];
+        operands.extend(exchange.partition_keys.iter().copied());
+        writer.write_record(REC_EXCHANGE, &operands);
     }
     for fragment in &program.fragments {
         writer.write_record(REC_FRAGMENT, &[fragment.id]);

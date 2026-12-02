@@ -8,6 +8,7 @@ fn sample_program() -> BitcodeProgram {
         format_version: FORMAT_VERSION,
         isa_version: ISA_VERSION,
         scalar_programs: vec![],
+        exchanges: vec![],
         fragments: vec![
             BitcodeFragment {
                 id: 0,

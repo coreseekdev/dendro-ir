@@ -361,16 +361,20 @@ impl ExecutionPlan {
 impl ExecutionPlan {
     pub fn to_bitcode(&self) -> Result<crate::bitcode::BitcodeProgram, String> {
         self.validate()?;
-        for fragment in &self.fragments {
-            if !fragment.exchanges.is_empty() {
-                return Err(format!(
-                    "fragment {:?}: exchange specs are not encoded in bitcode v0",
-                    fragment.id
-                ));
-            }
-        }
         let mut program = crate::bitcode::BitcodeProgram::new();
         program.scalar_programs = self.scalar_programs.clone();
+        for fragment in &self.fragments {
+            for exchange in &fragment.exchanges {
+                program.exchanges.push(crate::bitcode::BitcodeExchange {
+                    kind: encode_exchange_kind(exchange.kind),
+                    partition_keys: exchange.partition_keys.clone(),
+                    source_fragment: exchange.source_fragment.0,
+                    target_fragment: exchange.target_fragment.0,
+                    source: exchange.source.0,
+                    target: exchange.target.0,
+                });
+            }
+        }
         for fragment in &self.fragments {
             let mut bitcode_fragment = crate::bitcode::BitcodeFragment {
                 id: fragment.id.0,
@@ -448,10 +452,44 @@ impl ExecutionPlan {
                 })
                 .map(|operator| operator.id)
                 .collect();
+            for exchange in program
+                .exchanges
+                .iter()
+                .filter(|exchange| exchange.source_fragment == bitcode_fragment.id)
+            {
+                let kind = decode_exchange_kind(exchange.kind)?;
+                fragment.exchanges.push(ExchangeSpec {
+                    kind,
+                    partition_keys: exchange.partition_keys.clone(),
+                    source_fragment: FragmentId(exchange.source_fragment),
+                    target_fragment: FragmentId(exchange.target_fragment),
+                    source: OperatorId(exchange.source),
+                    target: OperatorId(exchange.target),
+                });
+            }
             plan.fragments.push(fragment);
         }
         plan.validate()?;
         Ok(plan)
+    }
+}
+
+fn encode_exchange_kind(kind: ExchangeKind) -> u32 {
+    match kind {
+        ExchangeKind::Broadcast => 0,
+        ExchangeKind::Hash => 1,
+        ExchangeKind::Gather => 2,
+        ExchangeKind::Passthrough => 3,
+    }
+}
+
+fn decode_exchange_kind(value: u32) -> Result<ExchangeKind, String> {
+    match value {
+        0 => Ok(ExchangeKind::Broadcast),
+        1 => Ok(ExchangeKind::Hash),
+        2 => Ok(ExchangeKind::Gather),
+        3 => Ok(ExchangeKind::Passthrough),
+        other => Err(format!("bitcode: unknown exchange kind {other}")),
     }
 }
 
