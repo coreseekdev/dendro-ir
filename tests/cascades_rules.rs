@@ -1,4 +1,6 @@
-use dendro_ir::cascades_rules::{default_implementation_rules, with_enforcement};
+use dendro_ir::cascades_rules::{
+    default_implementation_rules, with_enforcement, with_normalization,
+};
 use dendro_ir::memo::{
     Cost, Distribution, LogicalProperties, Memo, MemoExpr, OpKind, PhysicalProperties, SortKey,
 };
@@ -69,4 +71,40 @@ fn enforce_properties_inserts_sort_and_exchange_groups() {
             .any(|expr| memo.expr(*expr).op == OpKind::Sort)
     });
     assert!(has_sort);
+}
+
+#[test]
+fn normalize_project_over_project_composes_columns() {
+    let mut memo = Memo::new();
+    let scan = memo.add_group(LogicalProperties::new(vec![
+        Type::I64,
+        Type::I64,
+        Type::I64,
+    ]));
+    memo.add_expr(scan, MemoExpr::logical(OpKind::Scan, vec![]));
+    let inner = memo.add_group(LogicalProperties::new(vec![Type::I64, Type::I64]));
+    memo.add_expr(
+        inner,
+        MemoExpr::logical(OpKind::Project, vec![scan]).with_payload("cols", "1,2"),
+    );
+    let outer = memo.add_group(LogicalProperties::new(vec![Type::I64]));
+    memo.add_expr(
+        outer,
+        MemoExpr::logical(OpKind::Project, vec![inner]).with_payload("cols", "1"),
+    );
+
+    let cascades = with_normalization();
+    cascades.optimize(&mut memo, outer).unwrap();
+    let found = (0..memo.group_count()).any(|group| {
+        memo.group(dendro_ir::memo::GroupId(group as u32))
+            .exprs
+            .iter()
+            .any(|expr| {
+                let expression = memo.expr(*expr);
+                expression.op == OpKind::Project
+                    && expression.children == vec![scan]
+                    && expression.payload.get("cols").map(String::as_str) == Some("2")
+            })
+    });
+    assert!(found);
 }

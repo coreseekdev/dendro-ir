@@ -165,3 +165,89 @@ pub fn with_enforcement() -> Cascades {
     cascades.add_rule(EnforceProperties);
     cascades
 }
+
+/// Normalize Project(Project(x)) into Project(x) with composed column indices.
+/// Payload convention: payload["cols"] = comma-separated input column indices.
+pub struct ProjectOverProject;
+
+impl Rule for ProjectOverProject {
+    fn name(&self) -> &str {
+        "normalize-project-over-project"
+    }
+
+    fn kind(&self) -> RuleKind {
+        RuleKind::Normalize
+    }
+
+    fn apply(&self, memo: &mut Memo, group: GroupId) -> Result<Vec<GroupId>, String> {
+        let outer = memo.group(group).exprs.iter().copied().find(|expr| {
+            let expression = memo.expr(*expr);
+            !expression.physical && expression.op == OpKind::Project
+        });
+        let Some(outer) = outer else {
+            return Ok(Vec::new());
+        };
+        let outer_children = memo.expr(outer).children.clone();
+        if outer_children.len() != 1 {
+            return Ok(Vec::new());
+        }
+        let inner_group = outer_children[0];
+        let inner = memo.group(inner_group).exprs.iter().copied().find(|expr| {
+            let expression = memo.expr(*expr);
+            !expression.physical && expression.op == OpKind::Project
+        });
+        let Some(inner) = inner else {
+            return Ok(Vec::new());
+        };
+        let inner_children = memo.expr(inner).children.clone();
+        if inner_children.len() != 1 {
+            return Ok(Vec::new());
+        }
+        let outer_cols = parse_cols(memo.expr(outer).payload.get("cols"))?;
+        let inner_cols = parse_cols(memo.expr(inner).payload.get("cols"))?;
+        let mut composed = Vec::with_capacity(outer_cols.len());
+        for index in outer_cols {
+            let mapped = inner_cols
+                .get(index as usize)
+                .ok_or_else(|| format!("project composition index {index} out of range"))?;
+            composed.push(*mapped);
+        }
+        let logical = memo.group(group).logical.clone();
+        let normalized_group = memo.add_group(logical);
+        let mut expression = MemoExpr::logical(OpKind::Project, inner_children);
+        expression
+            .payload
+            .insert("cols".to_string(), joined_cols(&composed));
+        memo.add_expr(normalized_group, expression);
+        Ok(vec![normalized_group])
+    }
+}
+
+fn parse_cols(value: Option<&String>) -> Result<Vec<u32>, String> {
+    let Some(value) = value else {
+        return Err("project payload has no cols".to_string());
+    };
+    if value.is_empty() {
+        return Ok(Vec::new());
+    }
+    value
+        .split(',')
+        .map(|part| {
+            part.parse::<u32>()
+                .map_err(|error| format!("invalid project column {part:?}: {error}"))
+        })
+        .collect()
+}
+
+fn joined_cols(cols: &[u32]) -> String {
+    cols.iter()
+        .map(u32::to_string)
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
+pub fn with_normalization() -> Cascades {
+    let mut cascades = with_enforcement();
+    cascades.add_rule(ProjectOverProject);
+    cascades
+}
