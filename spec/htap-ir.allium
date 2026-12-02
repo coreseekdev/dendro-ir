@@ -1,0 +1,209 @@
+-- allium: 3
+-- htap-ir.allium
+--
+-- Scope: dendro HTAP IR design contract, aligned with the mono-repo initial
+-- design in docs/design/ir-spec (ADR-1/2/3/4/6).
+-- Includes:
+--   - one logical IR: PlanNode + schema/placement/coverage/snapshot/branch;
+--   - scalar program; execution Chunk; bitcode-ish binary encoding;
+--   - plan cache key, catalog stats, policy filters.
+-- Excludes:
+--   - concrete bitcode byte layout (open question);
+--   - distributed exchange/MPP (not in the mono-repo v1 scope);
+--   - optimizer rule algorithms (rule-level v1, no Cascades).
+
+------------------------------------------------------------
+-- Value Types
+------------------------------------------------------------
+
+value ColBinding {
+    col_id: Integer
+    ty: String
+}
+
+value Coverage {
+    kind: full | interval
+    start: Integer?
+    end: Integer?
+}
+
+value ScanAlt {
+    source: current_point | current_range | main_columnar | history_scan | row_fallback | main_plus_delta
+    coverage: Coverage
+}
+
+------------------------------------------------------------
+-- Entities
+------------------------------------------------------------
+
+entity PlanNode {
+    id: Integer
+    kind: scan | filter | having | project | join | aggregate | sort | limit | values | subquery
+    children: List<PlanNode>
+    schema: List<ColBinding>
+    placement: List<ScanAlt>
+    snapshot: Integer
+    txn_head: String?
+    branch: String
+    as_of: Integer?
+}
+
+entity ScalarProgram {
+    steps: List<String>
+    param_slots: List<Integer>
+}
+
+entity Chunk {
+    schema: List<ColBinding>
+    len: Integer
+    selection: List<Integer>
+    selection_is_whole_or_subset: selection.count = 0 or selection.count = len
+}
+
+entity Bitcode {
+    magic: String
+    version: Integer
+    plan_hash: String
+    deterministic: Boolean
+    round_trips: Boolean
+}
+
+entity CacheKey {
+    sql_hash: String
+    dialect: String
+    catalog_version: Integer
+    branch: String
+}
+
+entity PolicyFilter {
+    plan: PlanNode
+    policy: String
+    table_name: String
+    command: select | insert | update | delete | all
+    uses_barrier: Boolean
+    catalog_version: Integer
+    removable: Boolean
+}
+
+entity ExecutionPlan {
+    plan: PlanNode
+    distributed: Boolean
+    exchanges: List<Exchange>
+}
+
+entity Exchange {
+    kind: broadcast | hash | gather | passthrough
+    partition_keys: List<Integer>
+}
+
+------------------------------------------------------------
+-- Rules
+------------------------------------------------------------
+
+rule PlanNodeCreated {
+    when: node: PlanNode.created
+    ensures: node.schema.count >= 0
+    ensures: node.snapshot >= 0
+}
+
+rule ScanHasPlacement {
+    when: node: PlanNode.created
+    requires: node.kind = scan
+    ensures: node.placement.count > 0
+}
+
+rule AsOfOnlyHistory {
+    when: node: PlanNode.created
+    requires: node.as_of != null
+    ensures:
+        for alt in node.placement:
+            alt.source = history_scan
+}
+
+rule ScalarProgramParams {
+    when: program: ScalarProgram.created
+    ensures: program.param_slots.count >= 0
+}
+
+rule BitcodeRoundTrips {
+    when: bitcode: Bitcode.created
+    ensures: bitcode.deterministic and bitcode.round_trips
+}
+
+rule CacheKeyPinsSchemaAndBranch {
+    when: key: CacheKey.created
+    ensures: key.catalog_version > 0 and key.branch != ""
+}
+
+rule PolicyFilterIsMandatory {
+    when: policy: PolicyFilter.created
+    ensures: not policy.removable and policy.uses_barrier
+}
+
+rule DistributedPlanHasExchanges {
+    when: exec: ExecutionPlan.created
+    requires: exec.distributed
+    ensures: exec.exchanges.count >= 0
+}
+
+rule ChunkSelectionValid {
+    when: chunk: Chunk.created
+    ensures: chunk.selection_is_whole_or_subset
+}
+
+------------------------------------------------------------
+-- Invariants
+------------------------------------------------------------
+
+invariant EveryPlanNodeHasSchema {
+    for node in PlanNodes:
+        node.schema.count >= 0
+}
+
+invariant ScanNodesHavePlacement {
+    for node in PlanNodes where node.kind = scan:
+        node.placement.count > 0
+}
+
+invariant AsOfNodesUseHistory {
+    for node in PlanNodes where node.as_of != null:
+        for alt in node.placement:
+            alt.source = history_scan
+}
+
+invariant BitcodesAreDeterministic {
+    for bitcode in Bitcodes:
+        bitcode.deterministic and bitcode.round_trips
+}
+
+invariant CacheKeysPinSchemaAndBranch {
+    for key in CacheKeys:
+        key.catalog_version > 0 and key.branch != ""
+}
+
+invariant PolicyFiltersAreMandatory {
+    for policy in PolicyFilters:
+        not policy.removable and policy.uses_barrier
+}
+
+invariant DistributedPlansCarryExchanges {
+    for exec in ExecutionPlans where exec.distributed:
+        exec.exchanges.count >= 0
+}
+
+invariant ChunksHaveValidSelection {
+    for chunk in Chunks:
+        chunk.selection_is_whole_or_subset
+}
+
+------------------------------------------------------------
+-- Open Questions
+------------------------------------------------------------
+
+open question "分布式 exchange/partition 的 IR 形态：作为 ExecutionPlan 物理算子，还是 PlanNode.placement 的一部分？"
+open question "bitcode 布局：自定义 TLV/varint，还是复用 LLVM bitstream？op code/type table/常量池/字符串表如何定？"
+open question "bitcode 与文本 dendro.ir v1 的等价边界：哪些注解（snapshot/txn_head/dispatch）不入 bitcode？"
+open question "分布式下的 partition/exchange 物理属性是否加入 PlanNode.placement，还是独立 execution plan？"
+open question "RLS 注入点：绑定期 PolicyFilter+Barrier 还是执行期 wrapper？barrier 的 leakproof 规则如何编码？"
+open question "catalog stats 的版本键：manifest version 足够，还是需要独立 stats version？"
+open question "写-only/tombstone：UPDATE/DELETE 在 IR 中保留为逻辑 DML，还是降为 append-only mutation？"

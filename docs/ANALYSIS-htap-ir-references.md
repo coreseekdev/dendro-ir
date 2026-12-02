@@ -1,5 +1,12 @@
 # 分析：五个系统的 SQL → IR 与 HTAP 编码需求
 
+> **校正（2026-12-02）**：dendro mono-repo 的 docs/design/ir-spec 已决定
+> 单逻辑 IR + placement/coverage（ADR-1）、ChunkPlane（ADR-2）、Arrow Chunk
+> （ADR-4）、规则优化器/无 Cascades（ADR-6）、stats 在 catalog、L1/L2 cache key。
+> 本文的“双引擎/物理层”建议应按这些 ADR 重新解读；对齐结论见
+> docs/ALIGNMENT-htap-ir-design.md。
+>
+
 > 参考版本（本地浅克隆）：
 > TiDB `c720fd7`（`~/src.db/readonly.refer/tidb`）；
 > Turso `dfaca8d`（`~/src.db/readonly.refer/turso`）；

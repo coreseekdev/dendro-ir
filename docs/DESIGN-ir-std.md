@@ -1,5 +1,12 @@
 # 设计：Dendro std dialect 初稿（semantic IR）
 
+> 对齐注意（2026-12-02）：mono-repo 初始设计 ir-spec/02 的 PlanNode 使用
+> ColId + schema + placement/coverage；本 std 草案仍用 std.field 的 index+name，
+> 且 std.scan 只有 table/as_of，没有 placement。两者尚未合并；差异与合并状态见
+> docs/ALIGNMENT-htap-ir-design.md §1.5/§3。合并前不要把本草案当作已对齐的
+> 逻辑 IR。
+>
+
 > 状态：设计草稿（2026-12-02）。这是 `tools/tblgen/std.td` 的说明，不是最终
 > 稳定规范；目的是把“语义 IR 的第一版 op 集合/类型/属性”定到可生成、可编译、
 > 可测试的程度。生成物：`src/schema_std_gen.rs`；测试：`tests/std_schema.rs`。
