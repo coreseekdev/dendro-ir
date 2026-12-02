@@ -20,9 +20,11 @@ pub mod ops;
 mod ops_gen;
 pub mod pass;
 pub mod schema_gen;
+pub mod scalar;
 pub mod schema_std_gen;
 pub mod text;
 pub mod verify;
+pub mod vm;
 
 pub use caps::{lookup_target, LossKind, Support, TargetProfile};
 pub use compat::{compatible, Compatibility};
