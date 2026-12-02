@@ -9,7 +9,7 @@
 //! The linear path supports Source -> Filter/Project/Limit -> Sink; the DAG
 //! path adds joins and aggregates through Runtime hooks.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 
 use crate::exec_plan::{
     ExecOp, ExecutionPlan, Fragment, FragmentId, Operator, OperatorId, SourceKind,
@@ -443,7 +443,7 @@ fn eval_operator(
             out
         }
         ExecOp::Limit => single_input(plan, fragment, operator, runtime, cache, max_batches)?,
-        ExecOp::Join(_) => {
+        ExecOp::Join(kind) => {
             if operator.inputs.len() != 2 {
                 return Err("vm: join requires two inputs".to_string());
             }
@@ -463,7 +463,11 @@ fn eval_operator(
                 cache,
                 max_batches,
             )?;
-            runtime.join(operator, left, right)?
+            if *kind == crate::exec_plan::JoinKind::Hash {
+                builtin_hash_join(operator, left, right)?
+            } else {
+                runtime.join(operator, left, right)?
+            }
         }
         ExecOp::Aggregate { .. } => {
             let input = single_input(plan, fragment, operator, runtime, cache, max_batches)?;
@@ -502,4 +506,70 @@ fn single_input(
         cache,
         max_batches,
     )
+}
+
+fn builtin_hash_join(
+    operator: &Operator,
+    left: Vec<Chunk>,
+    right: Vec<Chunk>,
+) -> Result<Vec<Chunk>, VmError> {
+    let pairs = join_pairs(operator)?;
+    let left_width = left.first().map_or(0, Chunk::column_count);
+    let right_width = right.first().map_or(0, Chunk::column_count);
+    let mut table: HashMap<String, Vec<Vec<Value>>> = HashMap::new();
+    for chunk in &left {
+        for index in 0..chunk.len() {
+            let row = chunk
+                .row(index)
+                .ok_or_else(|| "vm: row out of range".to_string())?;
+            let key = row_key(&row, pairs.iter().map(|(left, _)| *left))?;
+            table.entry(key).or_default().push(row);
+        }
+    }
+    let mut columns: Vec<Vec<Value>> = vec![Vec::new(); left_width + right_width];
+    for chunk in &right {
+        for index in 0..chunk.len() {
+            let row = chunk
+                .row(index)
+                .ok_or_else(|| "vm: row out of range".to_string())?;
+            let key = row_key(&row, pairs.iter().map(|(_, right)| *right))?;
+            if let Some(matches) = table.get(&key) {
+                for left_row in matches {
+                    for column in 0..left_width {
+                        columns[column].push(left_row[column].clone());
+                    }
+                    for column in 0..right_width {
+                        columns[left_width + column].push(row[column].clone());
+                    }
+                }
+            }
+        }
+    }
+    Ok(vec![Chunk::new(columns)?])
+}
+
+fn join_pairs(operator: &Operator) -> Result<Vec<(usize, usize)>, VmError> {
+    if operator.payload.is_empty() {
+        return Ok(vec![(0, 0)]);
+    }
+    if !operator.payload.len().is_multiple_of(2) {
+        return Err("vm: join payload must be left/right column pairs".to_string());
+    }
+    Ok(operator
+        .payload
+        .chunks(2)
+        .map(|pair| (pair[0] as usize, pair[1] as usize))
+        .collect())
+}
+
+fn row_key(row: &[Value], indices: impl Iterator<Item = usize>) -> Result<String, VmError> {
+    let mut key = String::new();
+    for index in indices {
+        let value = row
+            .get(index)
+            .ok_or_else(|| format!("vm: join key column {index} out of range"))?;
+        key.push_str(&format!("{value:?}"));
+        key.push('|');
+    }
+    Ok(key)
 }

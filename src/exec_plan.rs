@@ -130,6 +130,7 @@ pub struct Operator {
     pub inputs: Vec<PortRef>,
     pub outputs: Vec<PortRef>,
     pub scalars: Vec<u32>,
+    pub payload: Vec<u32>,
     pub properties: Option<PhysicalProperties>,
 }
 
@@ -141,6 +142,7 @@ impl Operator {
             inputs: Vec::new(),
             outputs: Vec::new(),
             scalars: Vec::new(),
+            payload: Vec::new(),
             properties: None,
         }
     }
@@ -157,6 +159,11 @@ impl Operator {
 
     pub fn with_scalars(mut self, scalars: Vec<u32>) -> Self {
         self.scalars = scalars;
+        self
+    }
+
+    pub fn with_payload(mut self, payload: Vec<u32>) -> Self {
+        self.payload = payload;
         self
     }
 
@@ -400,7 +407,8 @@ impl ExecutionPlan {
                 operators: Vec::new(),
             };
             for operator in &fragment.operators {
-                let (opcode, payload) = encode_exec_op(&operator.op)?;
+                let (opcode, mut payload) = encode_exec_op(&operator.op)?;
+                payload.extend(operator.payload.iter().copied());
                 bitcode_fragment
                     .operators
                     .push(crate::bitcode::BitcodeOperator {
@@ -445,7 +453,12 @@ impl ExecutionPlan {
             let mut fragment = Fragment::new(FragmentId(bitcode_fragment.id));
             for bitcode_operator in &bitcode_fragment.operators {
                 let op = decode_exec_op(bitcode_operator.opcode, &bitcode_operator.payload)?;
+                let mut payload = bitcode_operator.payload.clone();
+                if matches!(op, ExecOp::Aggregate { .. }) && !payload.is_empty() {
+                    payload.remove(0);
+                }
                 let mut operator = Operator::new(OperatorId(bitcode_operator.id), op);
+                operator.payload = payload;
                 operator.inputs = bitcode_operator
                     .inputs
                     .iter()

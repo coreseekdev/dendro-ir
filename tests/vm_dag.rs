@@ -91,7 +91,7 @@ impl Sink for CollectSink {
 }
 
 #[test]
-fn dag_vm_executes_hash_join_via_runtime() {
+fn dag_vm_executes_builtin_hash_join() {
     let mut fragment = Fragment::new(FragmentId(0));
     let left = fragment.add_operator(ExecOp::Source(SourceKind::CurrentPoint));
     let right = fragment.add_operator(ExecOp::Source(SourceKind::Values));
