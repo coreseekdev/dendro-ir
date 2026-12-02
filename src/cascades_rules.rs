@@ -6,7 +6,7 @@
 //! them once the typed logical expression family lands.
 
 use crate::cascades::{Cascades, Rule, RuleKind};
-use crate::memo::{Cost, GroupId, Memo, MemoExpr, OpKind, PhysicalProperties};
+use crate::memo::{Cost, GroupId, LogicalProperties, Memo, MemoExpr, OpKind, PhysicalProperties};
 
 /// Implement one logical operator kind as a physical alternative.
 pub struct Implement {
@@ -102,5 +102,66 @@ pub fn default_implementation_rules() -> Cascades {
     ] {
         cascades.add_rule(rule);
     }
+    cascades
+}
+
+/// Property-driven enforcer: if a group contains a requirement that no physical
+/// alternative satisfies, create a new group with a Sort/Exchange enforcer.
+pub struct EnforceProperties;
+
+impl Rule for EnforceProperties {
+    fn name(&self) -> &str {
+        "enforce-ordering-distribution"
+    }
+
+    fn kind(&self) -> RuleKind {
+        RuleKind::Implement
+    }
+
+    fn apply(&self, memo: &mut Memo, group: GroupId) -> Result<Vec<GroupId>, String> {
+        let requirements: Vec<PhysicalProperties> = memo
+            .group(group)
+            .exprs
+            .iter()
+            .filter_map(|expr| memo.expr(*expr).required.clone())
+            .collect();
+        let mut discovered = Vec::new();
+        for required in requirements {
+            let satisfied = memo.group(group).exprs.iter().any(|expr| {
+                let expression = memo.expr(*expr);
+                expression
+                    .provided
+                    .as_ref()
+                    .is_some_and(|provided| provided.satisfies(&required))
+            });
+            if satisfied {
+                continue;
+            }
+            let logical: LogicalProperties = memo.group(group).logical.clone();
+            let enforcer_group = memo.add_group(logical);
+            let op = if !required.ordering.is_empty() {
+                OpKind::Sort
+            } else {
+                OpKind::Exchange
+            };
+            let rows = memo.group(group).logical.cardinality.unwrap_or(1000.0);
+            memo.add_expr(
+                enforcer_group,
+                MemoExpr::physical(
+                    op,
+                    vec![group],
+                    required.clone(),
+                    Cost::new(rows, rows * 0.1, 0.0, 0.0),
+                ),
+            );
+            discovered.push(enforcer_group);
+        }
+        Ok(discovered)
+    }
+}
+
+pub fn with_enforcement() -> Cascades {
+    let mut cascades = default_implementation_rules();
+    cascades.add_rule(EnforceProperties);
     cascades
 }
