@@ -23,6 +23,7 @@ pub mod pass;
 pub mod policy;
 pub mod schema_gen;
 pub mod scalar;
+pub mod schedule;
 pub mod schema_std_gen;
 pub mod text;
 pub mod verify;
