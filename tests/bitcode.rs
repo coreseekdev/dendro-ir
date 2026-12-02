@@ -155,6 +155,7 @@ fn metadata_annotations_and_policies_round_trip() {
     });
     program.policies.push(BitcodePolicy {
         policy_id: 7,
+        table: "orders".to_string(),
         command: 0,
         permissive: true,
         uses_barrier: true,

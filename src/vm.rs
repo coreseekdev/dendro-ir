@@ -183,9 +183,26 @@ impl Vm {
             for operator_id in chain.iter().skip(1) {
                 let operator = fragment.operator(*operator_id);
                 match &operator.op {
-                    ExecOp::Filter => {
-                        current = if let Some(scalar) = operator.scalars.first() {
-                            eval_filter(&plan.scalar_programs, *scalar, &current)?
+                    ExecOp::Filter | ExecOp::PolicyFilter(_) => {
+                        if let ExecOp::PolicyFilter(policy) = operator.op {
+                            if plan.policies.get(policy as usize).is_none() {
+                                return Err(format!(
+                                    "vm: missing policy {policy} on operator {:?}",
+                                    operator.id
+                                ));
+                            }
+                        }
+                        let scalar = operator.scalars.first().copied().or_else(|| {
+                            if let ExecOp::PolicyFilter(policy) = operator.op {
+                                plan.policies
+                                    .get(policy as usize)
+                                    .and_then(|policy| policy.using_scalar)
+                            } else {
+                                None
+                            }
+                        });
+                        current = if let Some(scalar) = scalar {
+                            eval_filter(&plan.scalar_programs, scalar, &current)?
                         } else {
                             runtime.filter(operator, current)?
                         };

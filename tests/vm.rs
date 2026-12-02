@@ -208,3 +208,43 @@ fn vm_uses_scalar_programs_when_present() {
         ]
     );
 }
+
+#[test]
+fn vm_applies_policy_filter() {
+    use dendro_ir::policy::{PolicyCommand, PolicySpec};
+    use dendro_ir::scalar::{CompareOp, ScalarProgram, ScalarStep, Value};
+
+    let mut fragment = Fragment::new(FragmentId(0));
+    let source = fragment.add_operator(ExecOp::Source(SourceKind::CurrentPoint));
+    let policy = fragment.add_operator(ExecOp::PolicyFilter(0));
+    fragment.operator_mut(policy).inputs = vec![PortRef::new(source, 0)];
+    let sink = fragment.add_operator(ExecOp::Sink(SinkKind::Result));
+    fragment.operator_mut(sink).inputs = vec![PortRef::new(policy, 0)];
+    fragment.sources.push(source);
+    fragment.sinks.push(sink);
+
+    let mut plan = ExecutionPlan::new(FragmentId(0));
+    plan.add_fragment(fragment);
+    let scalar = plan.add_scalar_program(ScalarProgram::new(vec![
+        ScalarStep::Column(0),
+        ScalarStep::Const(Value::Int(2)),
+        ScalarStep::Compare(CompareOp::Ge),
+        ScalarStep::Return,
+    ]));
+    plan.add_policy(
+        PolicySpec::new(0, "orders", PolicyCommand::Select)
+            .with_catalog_version("catalog-1")
+            .with_using(scalar),
+    );
+    plan.fragment_mut(FragmentId(0))
+        .operator_mut(policy)
+        .scalars = vec![scalar];
+
+    let mut runtime = ScalarRuntime;
+    let mut sink = CollectSink::default();
+    let stats = Vm::new()
+        .execute(&plan, FragmentId(0), &mut runtime, &mut sink)
+        .unwrap();
+    assert_eq!(stats.rows, 4);
+    assert_eq!(sink.chunks.iter().map(Chunk::len).sum::<usize>(), 4);
+}

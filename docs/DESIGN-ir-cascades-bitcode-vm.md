@@ -323,8 +323,10 @@ dendro.bc = LLVM bitstream 编码的 Dendro operator program；不是 LLVM IR。
   exchange specs 都往返；
 - src/scalar.rs：ScalarProgram/ScalarStep/Value，row evaluator（column/const/
   param/compare/arith/not/jump/return）；已编码进 bitcode 的 SCALAR record；
-- src/vm.rs：linear operator VM（Source → Filter/Project/Limit → Sink）、
-  Chunk/FlowControl/Sink/Runtime、bitcode 执行入口；
+- src/vm.rs：linear operator VM（Source → Filter/PolicyFilter/Project/Limit →
+  Sink）、Chunk/FlowControl/Sink/Runtime、bitcode 执行入口；
+- src/policy.rs：PolicyCommand/PolicySpec；RLS policy 可进 ExecutionPlan、bitcode
+  和 VM PolicyFilter；
 - tests/memo.rs、tests/exec_plan.rs、tests/bitcode.rs。
 
 尚未实现：
@@ -339,7 +341,7 @@ dendro.bc = LLVM bitstream 编码的 Dendro operator program；不是 LLVM IR。
   列式参考实现，尚未接 Arrow；
 - 跨节点 scheduler/exchange；
 - Cascades 的真实规则集与 cost 传播；
-- RLS PolicyFilter 与 Memo/bitcode 的接线。
+- RLS 的 catalog 解析/绑定期注入尚未实现；当前只有 PolicySpec/bitcode/VM 执行面。
 
 当前 bitcode 是“LLVM bitstream 风格”的 v0 子集，不是 LLVM IR；
 尚未与 llvm-bcanalyzer 互操作。后续若要兼容，需要补齐 abbrev 与

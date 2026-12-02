@@ -174,6 +174,7 @@ impl Cost {
 pub enum OpKind {
     Scan,
     Filter,
+    PolicyFilter,
     Project,
     Join,
     Aggregate,

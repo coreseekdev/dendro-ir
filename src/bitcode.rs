@@ -64,6 +64,7 @@ pub enum Opcode {
     SinkLoad = 47,
     SinkExport = 48,
     SinkCopy = 49,
+    PolicyFilter = 50,
 }
 
 impl Opcode {
@@ -104,6 +105,7 @@ impl Opcode {
             47 => Ok(Self::SinkLoad),
             48 => Ok(Self::SinkExport),
             49 => Ok(Self::SinkCopy),
+            50 => Ok(Self::PolicyFilter),
             other => Err(format!("unknown bitcode opcode {other}")),
         }
     }
@@ -151,6 +153,7 @@ pub struct BitcodeAnnotation {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct BitcodePolicy {
     pub policy_id: u32,
+    pub table: String,
     pub command: u32,
     pub permissive: bool,
     pub uses_barrier: bool,
@@ -476,6 +479,7 @@ pub fn encode(program: &BitcodeProgram) -> Result<Vec<u8>, String> {
             policy.check_scalar.unwrap_or(u32::MAX),
         ];
         encode_string(&mut operands, &policy.catalog_version);
+        encode_string(&mut operands, &policy.table);
         writer.write_record(REC_POLICY, &operands);
     }
     for fragment in &program.fragments {
@@ -676,6 +680,7 @@ pub fn decode(bytes: &[u8]) -> Result<BitcodeProgram, String> {
                     permissive: operands[2] != 0,
                     uses_barrier: operands[3] != 0,
                     catalog_version: decode_string(&mut cursor)?,
+                    table: decode_string(&mut cursor)?,
                     using_scalar: (operands[4] != u32::MAX).then_some(operands[4]),
                     check_scalar: (operands[5] != u32::MAX).then_some(operands[5]),
                 });

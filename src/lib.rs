@@ -20,6 +20,7 @@ pub mod model;
 pub mod ops;
 mod ops_gen;
 pub mod pass;
+pub mod policy;
 pub mod schema_gen;
 pub mod scalar;
 pub mod schema_std_gen;

@@ -10,6 +10,7 @@
 //! ordered and rejects cycles until an explicit recursive operator is added.
 
 use crate::memo::PhysicalProperties;
+use crate::policy::{PolicyCommand, PolicySpec};
 use crate::scalar::ScalarProgram;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -107,6 +108,7 @@ pub enum DmlKind {
 pub enum ExecOp {
     Source(SourceKind),
     Filter,
+    PolicyFilter(u32),
     Project,
     Join(JoinKind),
     Aggregate {
@@ -261,6 +263,7 @@ pub struct ExecutionPlan {
     pub fragments: Vec<Fragment>,
     pub root: FragmentId,
     pub scalar_programs: Vec<ScalarProgram>,
+    pub policies: Vec<PolicySpec>,
 }
 
 impl ExecutionPlan {
@@ -269,7 +272,14 @@ impl ExecutionPlan {
             fragments: Vec::new(),
             root,
             scalar_programs: Vec::new(),
+            policies: Vec::new(),
         }
+    }
+
+    pub fn add_policy(&mut self, policy: PolicySpec) -> u32 {
+        let id = self.policies.len() as u32;
+        self.policies.push(policy);
+        id
     }
 
     pub fn add_scalar_program(&mut self, program: ScalarProgram) -> u32 {
@@ -305,6 +315,14 @@ impl ExecutionPlan {
             }
             fragment.validate()?;
             for operator in &fragment.operators {
+                if let ExecOp::PolicyFilter(policy) = operator.op {
+                    if policy as usize >= self.policies.len() {
+                        return Err(format!(
+                            "fragment {index}: operator {:?} references missing policy {policy}",
+                            operator.id
+                        ));
+                    }
+                }
                 for scalar in &operator.scalars {
                     if *scalar as usize >= self.scalar_programs.len() {
                         return Err(format!(
@@ -363,6 +381,7 @@ impl ExecutionPlan {
         self.validate()?;
         let mut program = crate::bitcode::BitcodeProgram::new();
         program.scalar_programs = self.scalar_programs.clone();
+        program.policies = self.policies.iter().map(policy_to_bitcode).collect();
         for fragment in &self.fragments {
             for exchange in &fragment.exchanges {
                 program.exchanges.push(crate::bitcode::BitcodeExchange {
@@ -417,6 +436,11 @@ impl ExecutionPlan {
         program.validate()?;
         let mut plan = ExecutionPlan::new(FragmentId(0));
         plan.scalar_programs = program.scalar_programs.clone();
+        plan.policies = program
+            .policies
+            .iter()
+            .map(policy_from_bitcode)
+            .collect::<Result<_, _>>()?;
         for bitcode_fragment in &program.fragments {
             let mut fragment = Fragment::new(FragmentId(bitcode_fragment.id));
             for bitcode_operator in &bitcode_fragment.operators {
@@ -474,6 +498,32 @@ impl ExecutionPlan {
     }
 }
 
+fn policy_to_bitcode(policy: &PolicySpec) -> crate::bitcode::BitcodePolicy {
+    crate::bitcode::BitcodePolicy {
+        policy_id: policy.policy_id,
+        table: policy.table.clone(),
+        command: policy.command.as_u32(),
+        permissive: policy.permissive,
+        uses_barrier: policy.uses_barrier,
+        catalog_version: policy.catalog_version.clone(),
+        using_scalar: policy.using_scalar,
+        check_scalar: policy.check_scalar,
+    }
+}
+
+fn policy_from_bitcode(policy: &crate::bitcode::BitcodePolicy) -> Result<PolicySpec, String> {
+    Ok(PolicySpec {
+        policy_id: policy.policy_id,
+        table: policy.table.clone(),
+        command: PolicyCommand::from_u32(policy.command)?,
+        permissive: policy.permissive,
+        uses_barrier: policy.uses_barrier,
+        catalog_version: policy.catalog_version.clone(),
+        using_scalar: policy.using_scalar,
+        check_scalar: policy.check_scalar,
+    })
+}
+
 fn encode_exchange_kind(kind: ExchangeKind) -> u32 {
     match kind {
         ExchangeKind::Broadcast => 0,
@@ -510,6 +560,7 @@ fn encode_exec_op(op: &ExecOp) -> Result<(u32, Vec<u32>), String> {
             Vec::new(),
         ),
         ExecOp::Filter => (B::Filter, Vec::new()),
+        ExecOp::PolicyFilter(policy) => (B::PolicyFilter, vec![*policy]),
         ExecOp::Project => (B::Project, Vec::new()),
         ExecOp::Join(kind) => (
             match kind {
@@ -594,6 +645,7 @@ fn decode_exec_op(opcode: u32, payload: &[u32]) -> Result<ExecOp, String> {
         B::SourceRemoteScan => ExecOp::Source(SourceKind::RemoteScan),
         B::SourceValues => ExecOp::Source(SourceKind::Values),
         B::Filter => ExecOp::Filter,
+        B::PolicyFilter => ExecOp::PolicyFilter(payload.first().copied().unwrap_or(0)),
         B::Project => ExecOp::Project,
         B::JoinHash => ExecOp::Join(JoinKind::Hash),
         B::JoinMerge => ExecOp::Join(JoinKind::Merge),

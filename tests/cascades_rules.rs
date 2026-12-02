@@ -11,7 +11,7 @@ fn default_rules_implement_scan_and_filter() {
     memo.add_expr(filter, MemoExpr::logical(OpKind::Filter, vec![scan]));
 
     let cascades = default_implementation_rules();
-    assert_eq!(cascades.rule_count(), 7);
+    assert_eq!(cascades.rule_count(), 8);
     cascades.optimize(&mut memo, filter).unwrap();
     assert!(memo.group(filter).best.is_some());
     assert!(memo.group(scan).best.is_some());

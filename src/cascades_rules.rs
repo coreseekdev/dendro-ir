@@ -34,6 +34,10 @@ impl Implement {
         Self::new("implement-filter", OpKind::Filter, 0.1, 0.0)
     }
 
+    pub fn policy_filter() -> Self {
+        Self::new("implement-policy-filter", OpKind::PolicyFilter, 0.1, 0.0)
+    }
+
     pub fn project() -> Self {
         Self::new("implement-project", OpKind::Project, 0.05, 0.0)
     }
@@ -89,6 +93,7 @@ pub fn default_implementation_rules() -> Cascades {
     for rule in [
         Implement::scan(),
         Implement::filter(),
+        Implement::policy_filter(),
         Implement::project(),
         Implement::join(),
         Implement::aggregate(),
