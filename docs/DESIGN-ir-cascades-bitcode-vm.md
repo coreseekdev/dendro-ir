@@ -325,8 +325,9 @@ dendro.bc = LLVM bitstream 编码的 Dendro operator program；不是 LLVM IR。
   param/compare/arith/not/jump/return）；已编码进 bitcode 的 SCALAR record；
 - src/vm.rs：linear operator VM（Source → Filter/PolicyFilter/Project/Limit →
   Sink）、Chunk/FlowControl/Sink/Runtime、bitcode 执行入口；
-- src/policy.rs：PolicyCommand/PolicySpec；RLS policy 可进 ExecutionPlan、bitcode
-  和 VM PolicyFilter；
+- src/policy.rs：PolicyCommand/PolicySpec/PolicyCatalog；按 table/command/role
+  解析 permissive/restrictive；RLS policy 可进 ExecutionPlan、bitcode 和 VM
+  PolicyFilter；
 - src/schedule.rs：fragment → node 的 round-robin 调度骨架与 exchange 端点校验；
 - tests/memo.rs、tests/exec_plan.rs、tests/bitcode.rs。
 

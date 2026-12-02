@@ -160,6 +160,7 @@ pub struct BitcodePolicy {
     pub catalog_version: String,
     pub using_scalar: Option<u32>,
     pub check_scalar: Option<u32>,
+    pub roles: Vec<String>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -480,6 +481,10 @@ pub fn encode(program: &BitcodeProgram) -> Result<Vec<u8>, String> {
         ];
         encode_string(&mut operands, &policy.catalog_version);
         encode_string(&mut operands, &policy.table);
+        operands.push(policy.roles.len() as u32);
+        for role in &policy.roles {
+            encode_string(&mut operands, role);
+        }
         writer.write_record(REC_POLICY, &operands);
     }
     for fragment in &program.fragments {
@@ -681,6 +686,14 @@ pub fn decode(bytes: &[u8]) -> Result<BitcodeProgram, String> {
                     uses_barrier: operands[3] != 0,
                     catalog_version: decode_string(&mut cursor)?,
                     table: decode_string(&mut cursor)?,
+                    roles: {
+                        let count = cursor.next()? as usize;
+                        let mut roles = Vec::with_capacity(count);
+                        for _ in 0..count {
+                            roles.push(decode_string(&mut cursor)?);
+                        }
+                        roles
+                    },
                     using_scalar: (operands[4] != u32::MAX).then_some(operands[4]),
                     check_scalar: (operands[5] != u32::MAX).then_some(operands[5]),
                 });

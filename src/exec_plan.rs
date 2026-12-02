@@ -508,6 +508,7 @@ fn policy_to_bitcode(policy: &PolicySpec) -> crate::bitcode::BitcodePolicy {
         catalog_version: policy.catalog_version.clone(),
         using_scalar: policy.using_scalar,
         check_scalar: policy.check_scalar,
+        roles: policy.roles.clone(),
     }
 }
 
@@ -521,6 +522,7 @@ fn policy_from_bitcode(policy: &crate::bitcode::BitcodePolicy) -> Result<PolicyS
         catalog_version: policy.catalog_version.clone(),
         using_scalar: policy.using_scalar,
         check_scalar: policy.check_scalar,
+        roles: policy.roles.clone(),
     })
 }
 

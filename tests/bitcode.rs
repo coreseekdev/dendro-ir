@@ -162,6 +162,7 @@ fn metadata_annotations_and_policies_round_trip() {
         catalog_version: "catalog-1".to_string(),
         using_scalar: None,
         check_scalar: None,
+        roles: vec!["tenant".to_string()],
     });
 
     let bytes = encode(&program).unwrap();
