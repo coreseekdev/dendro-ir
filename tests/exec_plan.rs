@@ -102,3 +102,13 @@ fn dml_and_io_ops_are_part_of_execution_plan() {
     fragment.sinks.push(sink);
     fragment.validate().unwrap();
 }
+
+#[test]
+fn bitcode_roundtrip_preserves_plan() {
+    let plan = source_filter_sink();
+    let program = plan.to_bitcode().expect("to bitcode");
+    let bytes = dendro_ir::bitcode::encode(&program).expect("encode");
+    let decoded = dendro_ir::bitcode::decode(&bytes).expect("decode");
+    let back = ExecutionPlan::from_bitcode(&decoded).expect("from bitcode");
+    assert_eq!(back, plan);
+}

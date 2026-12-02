@@ -19,6 +19,7 @@ fn sample_program() -> BitcodeProgram {
                             operator: 0,
                             port: 0,
                         }],
+                        payload: vec![],
                     },
                     BitcodeOperator {
                         id: 1,
@@ -31,6 +32,7 @@ fn sample_program() -> BitcodeProgram {
                             operator: 1,
                             port: 0,
                         }],
+                        payload: vec![],
                     },
                     BitcodeOperator {
                         id: 2,
@@ -40,6 +42,7 @@ fn sample_program() -> BitcodeProgram {
                             port: 0,
                         }],
                         outputs: vec![],
+                        payload: vec![],
                     },
                 ],
             },
@@ -53,6 +56,7 @@ fn sample_program() -> BitcodeProgram {
                         operator: 0,
                         port: 0,
                     }],
+                    payload: vec![],
                 }],
             },
         ],

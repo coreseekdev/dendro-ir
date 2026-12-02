@@ -314,8 +314,10 @@ dendro.bc = LLVM bitstream 编码的 Dendro operator program；不是 LLVM IR。
 - src/exec_plan.rs：ExecutionPlan/Fragment/Operator/PortRef/ExchangeSpec，
   DAG 拓扑顺序校验、exchange 端点校验；
 - src/bitcode.rs：LLVM-bitstream-style 容器（magic/block/record/VBR）、
-  BitcodeProgram/Fragment/Operator、encode/decode、deterministic 与
+  BitcodeProgram/Fragment/Operator（含 payload）、encode/decode、deterministic 与
   版本/opcode 校验；
+- src/exec_plan.rs：ExecutionPlan ↔ BitcodeProgram 的 v0 桥（exchange spec 仍
+  显式拒绝，避免静默丢失）；
 - tests/memo.rs、tests/exec_plan.rs、tests/bitcode.rs。
 
 尚未实现：
@@ -331,4 +333,3 @@ dendro.bc = LLVM bitstream 编码的 Dendro operator program；不是 LLVM IR。
 当前 bitcode 是“LLVM bitstream 风格”的 v0 子集，不是 LLVM IR；
 尚未与 llvm-bcanalyzer 互操作。后续若要兼容，需要补齐 abbrev 与
 标准 block 规则。
-

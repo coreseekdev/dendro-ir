@@ -108,6 +108,7 @@ pub struct BitcodeOperator {
     pub opcode: u32,
     pub inputs: Vec<PortRefRecord>,
     pub outputs: Vec<PortRefRecord>,
+    pub payload: Vec<u32>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -364,6 +365,8 @@ pub fn encode(program: &BitcodeProgram) -> Result<Vec<u8>, String> {
                 operands.push(output.operator);
                 operands.push(u32::from(output.port));
             }
+            operands.push(operator.payload.len() as u32);
+            operands.extend(operator.payload.iter().copied());
             writer.write_record(REC_OPERATOR, &operands);
         }
     }
@@ -458,6 +461,11 @@ pub fn decode(bytes: &[u8]) -> Result<BitcodeProgram, String> {
                         port: next(&mut index)? as u16,
                     });
                 }
+                let payload_count = next(&mut index)? as usize;
+                let mut payload = Vec::with_capacity(payload_count);
+                for _ in 0..payload_count {
+                    payload.push(next(&mut index)?);
+                }
                 if index != operands.len() {
                     return Err("bitcode: trailing operator operands".to_string());
                 }
@@ -466,6 +474,7 @@ pub fn decode(bytes: &[u8]) -> Result<BitcodeProgram, String> {
                     opcode,
                     inputs,
                     outputs,
+                    payload,
                 });
             }
             other => return Err(format!("bitcode: unknown record {other}")),

@@ -326,3 +326,244 @@ impl ExecutionPlan {
         Ok(())
     }
 }
+
+// ---------------------------------------------------------------------------
+// Bitcode bridge (v0: operators/ports; exchanges and properties are not yet
+// encoded, so conversion rejects those rather than silently dropping them).
+// ---------------------------------------------------------------------------
+
+impl ExecutionPlan {
+    pub fn to_bitcode(&self) -> Result<crate::bitcode::BitcodeProgram, String> {
+        self.validate()?;
+        for fragment in &self.fragments {
+            if !fragment.exchanges.is_empty() {
+                return Err(format!(
+                    "fragment {:?}: exchange specs are not encoded in bitcode v0",
+                    fragment.id
+                ));
+            }
+        }
+        let mut program = crate::bitcode::BitcodeProgram::new();
+        for fragment in &self.fragments {
+            let mut bitcode_fragment = crate::bitcode::BitcodeFragment {
+                id: fragment.id.0,
+                operators: Vec::new(),
+            };
+            for operator in &fragment.operators {
+                let (opcode, payload) = encode_exec_op(&operator.op)?;
+                bitcode_fragment
+                    .operators
+                    .push(crate::bitcode::BitcodeOperator {
+                        id: operator.id.0,
+                        opcode,
+                        inputs: operator
+                            .inputs
+                            .iter()
+                            .map(|port| crate::bitcode::PortRefRecord {
+                                operator: port.operator.0,
+                                port: port.port,
+                            })
+                            .collect(),
+                        outputs: operator
+                            .outputs
+                            .iter()
+                            .map(|port| crate::bitcode::PortRefRecord {
+                                operator: port.operator.0,
+                                port: port.port,
+                            })
+                            .collect(),
+                        payload,
+                    });
+            }
+            program.fragments.push(bitcode_fragment);
+        }
+        program.validate()?;
+        Ok(program)
+    }
+
+    pub fn from_bitcode(program: &crate::bitcode::BitcodeProgram) -> Result<Self, String> {
+        program.validate()?;
+        let mut plan = ExecutionPlan::new(FragmentId(0));
+        for bitcode_fragment in &program.fragments {
+            let mut fragment = Fragment::new(FragmentId(bitcode_fragment.id));
+            for bitcode_operator in &bitcode_fragment.operators {
+                let op = decode_exec_op(bitcode_operator.opcode, &bitcode_operator.payload)?;
+                let mut operator = Operator::new(OperatorId(bitcode_operator.id), op);
+                operator.inputs = bitcode_operator
+                    .inputs
+                    .iter()
+                    .map(|port| PortRef::new(OperatorId(port.operator), port.port))
+                    .collect();
+                operator.outputs = bitcode_operator
+                    .outputs
+                    .iter()
+                    .map(|port| PortRef::new(OperatorId(port.operator), port.port))
+                    .collect();
+                fragment.operators.push(operator);
+            }
+            fragment.sources = fragment
+                .operators
+                .iter()
+                .filter(|operator| matches!(operator.op, ExecOp::Source(_)))
+                .map(|operator| operator.id)
+                .collect();
+            fragment.sinks = fragment
+                .operators
+                .iter()
+                .filter(|operator| {
+                    matches!(
+                        operator.op,
+                        ExecOp::Sink(_) | ExecOp::Dml(_) | ExecOp::Io(_)
+                    )
+                })
+                .map(|operator| operator.id)
+                .collect();
+            plan.fragments.push(fragment);
+        }
+        plan.validate()?;
+        Ok(plan)
+    }
+}
+
+fn encode_exec_op(op: &ExecOp) -> Result<(u32, Vec<u32>), String> {
+    use crate::bitcode::Opcode as B;
+    let (opcode, payload) = match op {
+        ExecOp::Source(kind) => (
+            match kind {
+                SourceKind::CurrentPoint => B::SourceCurrentPoint,
+                SourceKind::CurrentRange => B::SourceCurrentRange,
+                SourceKind::MainColumnar => B::SourceMainColumnar,
+                SourceKind::HistoryScan => B::SourceHistoryScan,
+                SourceKind::RowFallback => B::SourceRowFallback,
+                SourceKind::MainPlusDelta => B::SourceMainPlusDelta,
+                SourceKind::RemoteScan => B::SourceRemoteScan,
+                SourceKind::Values => B::SourceValues,
+            },
+            Vec::new(),
+        ),
+        ExecOp::Filter => (B::Filter, Vec::new()),
+        ExecOp::Project => (B::Project, Vec::new()),
+        ExecOp::Join(kind) => (
+            match kind {
+                JoinKind::Hash => B::JoinHash,
+                JoinKind::Merge => B::JoinMerge,
+                JoinKind::NestedLoop => B::JoinNestedLoop,
+            },
+            Vec::new(),
+        ),
+        ExecOp::Aggregate { kind, mode } => (
+            match kind {
+                AggregateKind::Hash => B::AggregateHash,
+                AggregateKind::Stream => B::AggregateStream,
+            },
+            vec![match mode {
+                AggregateMode::Complete => 0,
+                AggregateMode::Partial1 => 1,
+                AggregateMode::Partial2 => 2,
+                AggregateMode::Final => 3,
+                AggregateMode::Dedup => 4,
+            }],
+        ),
+        ExecOp::Sort => (B::Sort, Vec::new()),
+        ExecOp::Limit => (B::Limit, Vec::new()),
+        ExecOp::Exchange(kind) => (
+            match kind {
+                ExchangeKind::Broadcast => B::ExchangeBroadcast,
+                ExchangeKind::Hash => B::ExchangeHash,
+                ExchangeKind::Gather => B::ExchangeGather,
+                ExchangeKind::Passthrough => B::ExchangePassthrough,
+            },
+            Vec::new(),
+        ),
+        ExecOp::Sink(kind) => (
+            match kind {
+                SinkKind::Result => B::SinkResult,
+                SinkKind::Insert => B::SinkInsert,
+                SinkKind::Update => B::SinkUpdate,
+                SinkKind::Delete => B::SinkDelete,
+                SinkKind::Merge => B::SinkMerge,
+                SinkKind::Upsert => B::SinkUpsert,
+                SinkKind::Returning => B::SinkReturning,
+                SinkKind::Load => B::SinkLoad,
+                SinkKind::Export => B::SinkExport,
+                SinkKind::Copy => B::SinkCopy,
+            },
+            Vec::new(),
+        ),
+        ExecOp::Dml(kind) => (
+            match kind {
+                DmlKind::Insert => B::SinkInsert,
+                DmlKind::Update => B::SinkUpdate,
+                DmlKind::Delete => B::SinkDelete,
+                DmlKind::Merge => B::SinkMerge,
+                DmlKind::Upsert => B::SinkUpsert,
+                DmlKind::Returning => B::SinkReturning,
+            },
+            Vec::new(),
+        ),
+        ExecOp::Io(kind) => (
+            match kind {
+                IoKind::Load => B::SinkLoad,
+                IoKind::Export => B::SinkExport,
+                IoKind::Copy => B::SinkCopy,
+            },
+            Vec::new(),
+        ),
+    };
+    Ok((opcode.as_u32(), payload))
+}
+
+fn decode_exec_op(opcode: u32, payload: &[u32]) -> Result<ExecOp, String> {
+    use crate::bitcode::Opcode as B;
+    let opcode = B::from_u32(opcode)?;
+    let op = match opcode {
+        B::SourceCurrentPoint => ExecOp::Source(SourceKind::CurrentPoint),
+        B::SourceCurrentRange => ExecOp::Source(SourceKind::CurrentRange),
+        B::SourceMainColumnar => ExecOp::Source(SourceKind::MainColumnar),
+        B::SourceHistoryScan => ExecOp::Source(SourceKind::HistoryScan),
+        B::SourceRowFallback => ExecOp::Source(SourceKind::RowFallback),
+        B::SourceMainPlusDelta => ExecOp::Source(SourceKind::MainPlusDelta),
+        B::SourceRemoteScan => ExecOp::Source(SourceKind::RemoteScan),
+        B::SourceValues => ExecOp::Source(SourceKind::Values),
+        B::Filter => ExecOp::Filter,
+        B::Project => ExecOp::Project,
+        B::JoinHash => ExecOp::Join(JoinKind::Hash),
+        B::JoinMerge => ExecOp::Join(JoinKind::Merge),
+        B::JoinNestedLoop => ExecOp::Join(JoinKind::NestedLoop),
+        B::AggregateHash | B::AggregateStream => {
+            let mode = match payload.first().copied().unwrap_or(0) {
+                0 => AggregateMode::Complete,
+                1 => AggregateMode::Partial1,
+                2 => AggregateMode::Partial2,
+                3 => AggregateMode::Final,
+                4 => AggregateMode::Dedup,
+                other => return Err(format!("bitcode: unknown aggregate mode {other}")),
+            };
+            ExecOp::Aggregate {
+                kind: if opcode == B::AggregateStream {
+                    AggregateKind::Stream
+                } else {
+                    AggregateKind::Hash
+                },
+                mode,
+            }
+        }
+        B::Sort => ExecOp::Sort,
+        B::Limit => ExecOp::Limit,
+        B::ExchangeBroadcast => ExecOp::Exchange(ExchangeKind::Broadcast),
+        B::ExchangeHash => ExecOp::Exchange(ExchangeKind::Hash),
+        B::ExchangeGather => ExecOp::Exchange(ExchangeKind::Gather),
+        B::ExchangePassthrough => ExecOp::Exchange(ExchangeKind::Passthrough),
+        B::SinkResult => ExecOp::Sink(SinkKind::Result),
+        B::SinkInsert => ExecOp::Sink(SinkKind::Insert),
+        B::SinkUpdate => ExecOp::Sink(SinkKind::Update),
+        B::SinkDelete => ExecOp::Sink(SinkKind::Delete),
+        B::SinkMerge => ExecOp::Sink(SinkKind::Merge),
+        B::SinkUpsert => ExecOp::Sink(SinkKind::Upsert),
+        B::SinkReturning => ExecOp::Sink(SinkKind::Returning),
+        B::SinkLoad => ExecOp::Sink(SinkKind::Load),
+        B::SinkExport => ExecOp::Sink(SinkKind::Export),
+        B::SinkCopy => ExecOp::Sink(SinkKind::Copy),
+    };
+    Ok(op)
+}
