@@ -161,6 +161,8 @@ pub struct BitcodePolicy {
     pub using_scalar: Option<u32>,
     pub check_scalar: Option<u32>,
     pub roles: Vec<String>,
+    /// Policy ids folded into this synthetic predicate (RLS combination).
+    pub members: Vec<u32>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -502,6 +504,8 @@ pub fn encode(program: &BitcodeProgram) -> Result<Vec<u8>, String> {
         for role in &policy.roles {
             encode_string(&mut operands, role);
         }
+        operands.push(policy.members.len() as u32);
+        operands.extend(policy.members.iter().copied());
         writer.write_record(REC_POLICY, &operands);
     }
     for fragment in &program.fragments {
@@ -715,6 +719,14 @@ pub fn decode(bytes: &[u8]) -> Result<BitcodeProgram, String> {
                     },
                     using_scalar: (operands[4] != u32::MAX).then_some(operands[4]),
                     check_scalar: (operands[5] != u32::MAX).then_some(operands[5]),
+                    members: {
+                        let count = cursor.next()? as usize;
+                        let mut members = Vec::with_capacity(count);
+                        for _ in 0..count {
+                            members.push(cursor.next()?);
+                        }
+                        members
+                    },
                 });
                 cursor.finish()?;
             }
@@ -740,6 +752,9 @@ const STEP_ARITH: u32 = 9;
 const STEP_NOT: u32 = 10;
 const STEP_JUMP: u32 = 11;
 const STEP_RETURN: u32 = 12;
+const STEP_NOP: u32 = 13;
+const STEP_AND: u32 = 14;
+const STEP_OR: u32 = 15;
 
 fn encode_string(out: &mut Vec<u32>, value: &str) {
     out.push(value.len() as u32);
@@ -820,6 +835,9 @@ fn encode_scalar_program(program: &ScalarProgram) -> Vec<u32> {
                 out.push(STEP_JUMP);
                 out.push(*target);
             }
+            ScalarStep::Nop => out.push(STEP_NOP),
+            ScalarStep::And => out.push(STEP_AND),
+            ScalarStep::Or => out.push(STEP_OR),
             ScalarStep::Return => out.push(STEP_RETURN),
         }
     }
@@ -907,6 +925,9 @@ fn decode_scalar_program(operands: &[u32]) -> Result<ScalarProgram, String> {
             }),
             STEP_NOT => ScalarStep::Not,
             STEP_JUMP => ScalarStep::JumpIfNotTrue(cursor.next()?),
+            STEP_NOP => ScalarStep::Nop,
+            STEP_AND => ScalarStep::And,
+            STEP_OR => ScalarStep::Or,
             STEP_RETURN => ScalarStep::Return,
             other => return Err(format!("bitcode: unknown scalar step {other}")),
         };

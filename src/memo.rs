@@ -166,6 +166,16 @@ impl Cost {
     pub fn total(self) -> f64 {
         self.cpu + self.io + self.network
     }
+
+    /// Additive composition: a parent's cost includes its children's cost.
+    pub fn plus(self, other: Self) -> Self {
+        Self {
+            rows: self.rows.max(other.rows),
+            cpu: self.cpu + other.cpu,
+            io: self.io + other.io,
+            network: self.network + other.network,
+        }
+    }
 }
 
 /// Operator tag for the memo skeleton.  Payloads are intentionally opaque for
@@ -297,45 +307,83 @@ impl Memo {
         id
     }
 
-    /// Choose the cheapest physical expression in group, if any.
-    pub fn choose_best(&mut self, group: GroupId) -> Option<ExprId> {
-        let group_index = group.0 as usize;
-        let best = self.groups[group_index]
-            .exprs
-            .iter()
-            .copied()
-            .filter(|id| {
-                let expr = &self.exprs[id.0 as usize];
-                expr.physical && expr.cost.is_some()
-            })
-            .min_by(|left, right| {
-                let left = self.exprs[left.0 as usize]
-                    .cost
-                    .expect("filtered to physical cost")
-                    .total();
-                let right = self.exprs[right.0 as usize]
-                    .cost
-                    .expect("filtered to physical cost")
-                    .total();
-                left.total_cmp(&right)
-            });
-        self.groups[group_index].best = best;
-        best
+    /// Cost of one expression including the chosen best plan of every child
+    /// group.  Returns None while a child is still unimplemented.
+    pub fn expr_total_cost(&self, expr: ExprId) -> Option<f64> {
+        let expression = &self.exprs[expr.0 as usize];
+        let own = expression.cost?.total();
+        let mut total = own;
+        for child in &expression.children {
+            total += self.best_cost(*child)?;
+        }
+        Some(total)
     }
 
-    /// Choose the cheapest physical expression in every group (reverse order,
-    /// so bottom-up consumers see child bests first).
+    /// Choose the cheapest physical expression in group, if any.  Comparison is
+    /// on the whole subtree cost so a cheap operator over an expensive child
+    /// does not win by accident.  `bound` prunes candidates that already exceed
+    /// a branch-and-bound budget.
+    pub fn choose_best_bounded(&mut self, group: GroupId, bound: Option<f64>) -> Option<ExprId> {
+        let group_index = group.0 as usize;
+        let mut cheapest: Option<(f64, ExprId)> = None;
+        let mut within: Option<(f64, ExprId)> = None;
+        for id in self.groups[group_index].exprs.clone() {
+            let expression = &self.exprs[id.0 as usize];
+            if !expression.physical || expression.cost.is_none() {
+                continue;
+            }
+            let Some(total) = self.expr_total_cost(id) else {
+                continue;
+            };
+            if cheapest.is_none_or(|(current, _)| total < current) {
+                cheapest = Some((total, id));
+            }
+            if bound.is_none_or(|limit| total <= limit)
+                && within.is_none_or(|(current, _)| total < current)
+            {
+                within = Some((total, id));
+            }
+        }
+        // Prefer an under-budget alternative; when every alternative is over
+        // budget still keep the cheapest one so the memo stays well formed and
+        // the caller can report the real cost it reached.
+        let chosen = within.or(cheapest).map(|(_, id)| id);
+        self.groups[group_index].best = chosen;
+        chosen
+    }
+
+    pub fn choose_best(&mut self, group: GroupId) -> Option<ExprId> {
+        self.choose_best_bounded(group, None)
+    }
+
+    /// Choose the cheapest physical expression in every group.  Groups are
+    /// visited until no choice changes, so arbitrary child ordering converges.
     pub fn choose_all_best(&mut self) {
-        for index in (0..self.groups.len()).rev() {
-            self.choose_best(GroupId(index as u32));
+        self.choose_all_best_bounded(None);
+    }
+
+    pub fn choose_all_best_bounded(&mut self, bound: Option<f64>) {
+        for _ in 0..=self.groups.len() {
+            let mut changed = false;
+            for index in (0..self.groups.len()).rev() {
+                let group = GroupId(index as u32);
+                let previous = self.groups[index].best;
+                let next = self.choose_best_bounded(group, bound);
+                if next != previous {
+                    changed = true;
+                }
+            }
+            if !changed {
+                break;
+            }
         }
     }
 
+    /// Total cost of the chosen plan for this group (subtree included).
     pub fn best_cost(&self, group: GroupId) -> Option<f64> {
         self.groups[group.0 as usize]
             .best
-            .and_then(|best| self.exprs[best.0 as usize].cost)
-            .map(Cost::total)
+            .and_then(|best| self.expr_total_cost(best))
     }
 
     pub fn group(&self, id: GroupId) -> &Group {

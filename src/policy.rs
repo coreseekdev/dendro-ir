@@ -47,6 +47,9 @@ pub struct PolicySpec {
     pub using_scalar: Option<u32>,
     pub check_scalar: Option<u32>,
     pub roles: Vec<String>,
+    /// Policy ids folded into this entry when it is a combined RLS predicate.
+    /// Empty for catalog-defined policies.
+    pub members: Vec<u32>,
 }
 
 impl PolicySpec {
@@ -61,6 +64,7 @@ impl PolicySpec {
             using_scalar: None,
             check_scalar: None,
             roles: Vec::new(),
+            members: Vec::new(),
         }
     }
 
@@ -82,6 +86,23 @@ impl PolicySpec {
     pub fn with_roles(mut self, roles: impl IntoIterator<Item = impl Into<String>>) -> Self {
         self.roles = roles.into_iter().map(Into::into).collect();
         self
+    }
+
+    pub fn with_members(mut self, members: impl IntoIterator<Item = u32>) -> Self {
+        self.members = members.into_iter().collect();
+        self
+    }
+
+    /// Scalar program carrying the predicate this policy enforces for a
+    /// command.  INSERT and UPDATE are checked against the new row, everything
+    /// else against the existing row.
+    pub fn predicate_scalar(&self, command: PolicyCommand) -> Option<u32> {
+        match command {
+            PolicyCommand::Insert | PolicyCommand::Update => {
+                self.check_scalar.or(self.using_scalar)
+            }
+            _ => self.using_scalar.or(self.check_scalar),
+        }
     }
 
     pub fn applies_to(&self, table: &str, command: PolicyCommand, role: &str) -> bool {

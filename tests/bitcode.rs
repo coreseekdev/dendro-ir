@@ -163,6 +163,7 @@ fn metadata_annotations_and_policies_round_trip() {
         using_scalar: None,
         check_scalar: None,
         roles: vec!["tenant".to_string()],
+        members: vec![7],
     });
 
     let bytes = encode(&program).unwrap();

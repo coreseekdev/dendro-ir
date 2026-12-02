@@ -60,6 +60,12 @@ pub enum ScalarStep {
     Compare(CompareOp),
     Arith(ArithOp),
     Not,
+    /// SQL three-valued AND of the two top-of-stack booleans.
+    And,
+    /// SQL three-valued OR of the two top-of-stack booleans.
+    Or,
+    /// No-op; used when linking programs so jump offsets stay valid.
+    Nop,
     JumpIfNotTrue(u32),
     Return,
 }
@@ -81,6 +87,51 @@ impl ScalarProgram {
     pub fn with_param_slots(mut self, slots: Vec<u16>) -> Self {
         self.param_slots = slots;
         self
+    }
+
+    /// Program that always yields one boolean constant.
+    pub fn constant(value: bool) -> Self {
+        Self::new(vec![ScalarStep::Const(Value::Bool(value)), ScalarStep::Return])
+    }
+
+    /// Fold several single-valued programs with AND (SQL three-valued).
+    pub fn conjunction(parts: &[&ScalarProgram]) -> Self {
+        Self::fold(parts, ScalarStep::And)
+    }
+
+    /// Fold several single-valued programs with OR (SQL three-valued).
+    pub fn disjunction(parts: &[&ScalarProgram]) -> Self {
+        Self::fold(parts, ScalarStep::Or)
+    }
+
+    /// Concatenate programs so each leaves one value on the stack, then fold
+    /// with the given boolean step.  Returns become no-ops and jump targets are
+    /// rebased, so inlining keeps the original control flow intact.
+    fn fold(parts: &[&ScalarProgram], step: ScalarStep) -> Self {
+        let mut steps = Vec::new();
+        let mut param_slots: Vec<u16> = Vec::new();
+        for (index, part) in parts.iter().enumerate() {
+            let offset = steps.len() as u32;
+            for instruction in &part.steps {
+                steps.push(match instruction {
+                    ScalarStep::Return => ScalarStep::Nop,
+                    ScalarStep::JumpIfNotTrue(target) => {
+                        ScalarStep::JumpIfNotTrue(*target + offset)
+                    }
+                    other => other.clone(),
+                });
+            }
+            for slot in &part.param_slots {
+                if !param_slots.contains(slot) {
+                    param_slots.push(*slot);
+                }
+            }
+            if index > 0 {
+                steps.push(step.clone());
+            }
+        }
+        steps.push(ScalarStep::Return);
+        Self { steps, param_slots }
     }
 
     pub fn eval_row(&self, row: &[Value], params: &[Value]) -> Result<Value, String> {
@@ -128,6 +179,21 @@ impl ScalarProgram {
                     stack.push(result);
                     pc += 1;
                 }
+                ScalarStep::And => {
+                    let rhs = pop(&mut stack)?;
+                    let lhs = pop(&mut stack)?;
+                    stack.push(bool_and(&lhs, &rhs)?);
+                    pc += 1;
+                }
+                ScalarStep::Or => {
+                    let rhs = pop(&mut stack)?;
+                    let lhs = pop(&mut stack)?;
+                    stack.push(bool_or(&lhs, &rhs)?);
+                    pc += 1;
+                }
+                ScalarStep::Nop => {
+                    pc += 1;
+                }
                 ScalarStep::JumpIfNotTrue(target) => {
                     let value = pop(&mut stack)?;
                     let truth = value.as_bool().unwrap_or(false);
@@ -146,6 +212,26 @@ impl ScalarProgram {
     }
 }
 
+/// SQL three-valued AND: FALSE dominates, otherwise NULL if either side is NULL.
+fn bool_and(lhs: &Value, rhs: &Value) -> Result<Value, String> {
+    match (lhs, rhs) {
+        (Value::Bool(false), _) | (_, Value::Bool(false)) => Ok(Value::Bool(false)),
+        (Value::Bool(true), Value::Bool(true)) => Ok(Value::Bool(true)),
+        (Value::Null, _) | (_, Value::Null) => Ok(Value::Null),
+        (left, right) => Err(format!("scalar: AND on {left:?} and {right:?}")),
+    }
+}
+
+/// SQL three-valued OR: TRUE dominates, otherwise NULL if either side is NULL.
+fn bool_or(lhs: &Value, rhs: &Value) -> Result<Value, String> {
+    match (lhs, rhs) {
+        (Value::Bool(true), _) | (_, Value::Bool(true)) => Ok(Value::Bool(true)),
+        (Value::Bool(false), Value::Bool(false)) => Ok(Value::Bool(false)),
+        (Value::Null, _) | (_, Value::Null) => Ok(Value::Null),
+        (left, right) => Err(format!("scalar: OR on {left:?} and {right:?}")),
+    }
+}
+
 fn pop(stack: &mut Vec<Value>) -> Result<Value, String> {
     stack
         .pop()
@@ -157,6 +243,14 @@ fn compare(op: CompareOp, lhs: &Value, rhs: &Value) -> Value {
         return Value::Null;
     }
     let result = match (lhs, rhs) {
+        (Value::Bool(left), Value::Bool(right)) => match op {
+            CompareOp::Eq => left == right,
+            CompareOp::Ne => left != right,
+            CompareOp::Lt => left < right,
+            CompareOp::Le => left <= right,
+            CompareOp::Gt => left > right,
+            CompareOp::Ge => left >= right,
+        },
         (Value::Int(left), Value::Int(right)) => match op {
             CompareOp::Eq => left == right,
             CompareOp::Ne => left != right,

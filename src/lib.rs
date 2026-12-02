@@ -23,6 +23,7 @@ pub mod ops;
 mod ops_gen;
 pub mod pass;
 pub mod policy;
+pub mod rls;
 pub mod schema_gen;
 pub mod scalar;
 pub mod schedule;
