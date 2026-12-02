@@ -317,3 +317,58 @@ impl Rule for FilterOverFilter {
         Ok(vec![normalized_group])
     }
 }
+
+/// Push a Filter into a child Scan by adding a Scan alternative with the
+/// predicate attached. Payload convention: Filter/Scan payload["pred"] text.
+pub struct FilterIntoScan;
+
+impl Rule for FilterIntoScan {
+    fn name(&self) -> &str {
+        "normalize-filter-into-scan"
+    }
+
+    fn kind(&self) -> RuleKind {
+        RuleKind::Normalize
+    }
+
+    fn apply(&self, memo: &mut Memo, group: GroupId) -> Result<Vec<GroupId>, String> {
+        let filter = memo
+            .group(group)
+            .exprs
+            .iter()
+            .copied()
+            .find(|expr| {
+                let expression = memo.expr(*expr);
+                !expression.physical && expression.op == OpKind::Filter
+            });
+        let Some(filter) = filter else {
+            return Ok(Vec::new());
+        };
+        let children = memo.expr(filter).children.clone();
+        if children.len() != 1 {
+            return Ok(Vec::new());
+        }
+        let child = children[0];
+        let has_scan = memo.group(child).exprs.iter().any(|expr| {
+            let expression = memo.expr(*expr);
+            !expression.physical && expression.op == OpKind::Scan
+        });
+        if !has_scan {
+            return Ok(Vec::new());
+        }
+        let predicate = memo.expr(filter).payload.get("pred").cloned().unwrap_or_default();
+        let logical = memo.group(group).logical.clone();
+        let pushed_group = memo.add_group(logical);
+        let mut scan = MemoExpr::logical(OpKind::Scan, Vec::new());
+        scan.payload.insert("pred".to_string(), predicate);
+        memo.add_expr(pushed_group, scan);
+        Ok(vec![pushed_group])
+    }
+}
+
+pub fn with_pushdown() -> Cascades {
+    let mut cascades = with_normalization();
+    cascades.add_rule(FilterIntoScan);
+    cascades
+}
+

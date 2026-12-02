@@ -1,5 +1,5 @@
 use dendro_ir::cascades_rules::{
-    default_implementation_rules, with_enforcement, with_normalization,
+    default_implementation_rules, with_enforcement, with_normalization, with_pushdown,
 };
 use dendro_ir::memo::{
     Cost, Distribution, LogicalProperties, Memo, MemoExpr, OpKind, PhysicalProperties, SortKey,
@@ -136,6 +136,32 @@ fn normalize_filter_over_filter_conjoins_predicates() {
                 expression.op == OpKind::Filter
                     && expression.children == vec![scan]
                     && expression.payload.get("pred").map(String::as_str) == Some("(b) AND (a)")
+            })
+    });
+    assert!(found);
+}
+
+#[test]
+fn filter_into_scan_creates_predicate_scan() {
+    let mut memo = Memo::new();
+    let scan = memo.add_group(LogicalProperties::new(vec![Type::I64]));
+    memo.add_expr(scan, MemoExpr::logical(OpKind::Scan, vec![]));
+    let filter = memo.add_group(LogicalProperties::new(vec![Type::I64]));
+    memo.add_expr(
+        filter,
+        MemoExpr::logical(OpKind::Filter, vec![scan]).with_payload("pred", "x > 0"),
+    );
+
+    let cascades = with_pushdown();
+    cascades.optimize(&mut memo, filter).unwrap();
+    let found = (0..memo.group_count()).any(|group| {
+        memo.group(dendro_ir::memo::GroupId(group as u32))
+            .exprs
+            .iter()
+            .any(|expr| {
+                let expression = memo.expr(*expr);
+                expression.op == OpKind::Scan
+                    && expression.payload.get("pred").map(String::as_str) == Some("x > 0")
             })
     });
     assert!(found);

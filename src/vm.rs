@@ -471,10 +471,19 @@ fn eval_operator(
         }
         ExecOp::Aggregate { kind, mode } => {
             let input = single_input(plan, fragment, operator, runtime, cache, max_batches)?;
-            if *kind == crate::exec_plan::AggregateKind::Hash
-                && *mode == crate::exec_plan::AggregateMode::Complete
-            {
-                builtin_hash_aggregate(plan, operator, input)?
+            if *kind == crate::exec_plan::AggregateKind::Hash {
+                match mode {
+                    crate::exec_plan::AggregateMode::Complete => {
+                        builtin_hash_aggregate(plan, operator, input)?
+                    }
+                    crate::exec_plan::AggregateMode::Partial1 => {
+                        partial_hash_aggregate(plan, operator, input)?
+                    }
+                    crate::exec_plan::AggregateMode::Final => {
+                        final_hash_aggregate(plan, operator, input)?
+                    }
+                    _ => runtime.aggregate(operator, input)?,
+                }
             } else {
                 runtime.aggregate(operator, input)?
             }
@@ -631,6 +640,131 @@ impl AggState {
             AggFunc::Min => Self::Min(None),
             AggFunc::Max => Self::Max(None),
             AggFunc::Avg => Self::Avg { sum: 0.0, count: 0 },
+        }
+    }
+
+    fn to_state_values(&self) -> Vec<Value> {
+        match self {
+            Self::Count(count) => vec![Value::Int(*count)],
+            Self::Sum {
+                int,
+                float,
+                is_float,
+                seen,
+            } => vec![if !*seen {
+                Value::Int(0)
+            } else if *is_float {
+                Value::Float(*float)
+            } else {
+                Value::Int(*int)
+            }],
+            Self::Min(value) | Self::Max(value) => vec![value.clone().unwrap_or(Value::Null)],
+            Self::Avg { sum, count } => vec![Value::Float(*sum), Value::Int(*count)],
+        }
+    }
+
+    fn from_state_values(func: AggFunc, values: &[Value]) -> Result<Self, VmError> {
+        match func {
+            AggFunc::Count => Ok(Self::Count(
+                values.first().and_then(Value::as_i64).unwrap_or(0),
+            )),
+            AggFunc::Sum => {
+                let value = values.first().cloned().unwrap_or(Value::Int(0));
+                match value {
+                    Value::Int(int) => Ok(Self::Sum {
+                        int,
+                        float: 0.0,
+                        is_float: false,
+                        seen: true,
+                    }),
+                    Value::Float(float) => Ok(Self::Sum {
+                        int: 0,
+                        float,
+                        is_float: true,
+                        seen: true,
+                    }),
+                    Value::Null => Ok(Self::Sum {
+                        int: 0,
+                        float: 0.0,
+                        is_float: false,
+                        seen: false,
+                    }),
+                    other => Err(format!("vm: invalid sum state {other:?}")),
+                }
+            }
+            AggFunc::Min => Ok(Self::Min(values.first().cloned().filter(|v| !v.is_null()))),
+            AggFunc::Max => Ok(Self::Max(values.first().cloned().filter(|v| !v.is_null()))),
+            AggFunc::Avg => Ok(Self::Avg {
+                sum: values
+                    .first()
+                    .and_then(|value| match value {
+                        Value::Float(value) => Some(*value),
+                        Value::Int(value) => Some(*value as f64),
+                        _ => None,
+                    })
+                    .unwrap_or(0.0),
+                count: values.get(1).and_then(Value::as_i64).unwrap_or(0),
+            }),
+        }
+    }
+
+    fn merge(&mut self, other: &Self) {
+        let is_min = matches!(self, Self::Min(_));
+        match (self, other) {
+            (Self::Count(left), Self::Count(right)) => *left += right,
+            (
+                Self::Sum {
+                    int,
+                    float,
+                    is_float,
+                    seen,
+                },
+                Self::Sum {
+                    int: other_int,
+                    float: other_float,
+                    is_float: other_is_float,
+                    seen: other_seen,
+                },
+            ) => {
+                if *other_is_float {
+                    if !*is_float {
+                        *float = *int as f64;
+                        *is_float = true;
+                    }
+                    *float += *other_float;
+                } else {
+                    *int += *other_int;
+                }
+                *seen |= *other_seen;
+            }
+            (Self::Min(left), Self::Min(right)) | (Self::Max(left), Self::Max(right)) => {
+                if let Some(right) = right {
+                    match left {
+                        Some(left_value) => {
+                            let take = if is_min {
+                                compare_values(right, left_value).is_lt()
+                            } else {
+                                compare_values(right, left_value).is_gt()
+                            };
+                            if take {
+                                *left = Some(right.clone());
+                            }
+                        }
+                        None => *left = Some(right.clone()),
+                    }
+                }
+            }
+            (
+                Self::Avg { sum, count },
+                Self::Avg {
+                    sum: other_sum,
+                    count: other_count,
+                },
+            ) => {
+                *sum += *other_sum;
+                *count += *other_count;
+            }
+            _ => {}
         }
     }
 
@@ -841,4 +975,121 @@ fn eval_program(programs: &[ScalarProgram], scalar: u32, row: &[Value]) -> Resul
         .get(scalar as usize)
         .ok_or_else(|| format!("vm: missing scalar program {scalar}"))?;
     program.eval_row(row, &[])
+}
+
+fn state_width(func: AggFunc) -> usize {
+    if func == AggFunc::Avg {
+        2
+    } else {
+        1
+    }
+}
+
+fn partial_hash_aggregate(
+    plan: &ExecutionPlan,
+    operator: &Operator,
+    input: Vec<Chunk>,
+) -> Result<Vec<Chunk>, VmError> {
+    let (group_keys, aggs) = aggregate_spec(operator)?;
+    let mut groups: BTreeMap<String, (Vec<Value>, Vec<AggState>)> = BTreeMap::new();
+    let mut saw_row = false;
+    for chunk in &input {
+        for index in 0..chunk.len() {
+            saw_row = true;
+            let row = chunk
+                .row(index)
+                .ok_or_else(|| "vm: row out of range".to_string())?;
+            let key_values = eval_programs(&plan.scalar_programs, &group_keys, &row)?;
+            let key = format!("{key_values:?}");
+            let entry = groups.entry(key).or_insert_with(|| {
+                (
+                    key_values,
+                    aggs.iter().map(|(func, _)| AggState::new(*func)).collect(),
+                )
+            });
+            for (state, (_, arg)) in entry.1.iter_mut().zip(aggs.iter()) {
+                let value = match arg {
+                    Some(scalar) => eval_program(&plan.scalar_programs, *scalar, &row)?,
+                    None => Value::Int(1),
+                };
+                state.update(&value);
+            }
+        }
+    }
+    if group_keys.is_empty() && !saw_row {
+        groups.insert(
+            String::new(),
+            (
+                Vec::new(),
+                aggs.iter().map(|(func, _)| AggState::new(*func)).collect(),
+            ),
+        );
+    }
+    let width: usize = aggs.iter().map(|(func, _)| state_width(*func)).sum();
+    let mut columns: Vec<Vec<Value>> = vec![Vec::new(); group_keys.len() + width];
+    for (key_values, states) in groups.values() {
+        for (index, value) in key_values.iter().enumerate() {
+            columns[index].push(value.clone());
+        }
+        let mut offset = group_keys.len();
+        for state in states {
+            for value in state.to_state_values() {
+                columns[offset].push(value);
+                offset += 1;
+            }
+        }
+    }
+    Ok(vec![Chunk::new(columns)?])
+}
+
+fn final_hash_aggregate(
+    _plan: &ExecutionPlan,
+    operator: &Operator,
+    input: Vec<Chunk>,
+) -> Result<Vec<Chunk>, VmError> {
+    let (group_keys, aggs) = aggregate_spec(operator)?;
+    let mut groups: BTreeMap<String, (Vec<Value>, Vec<AggState>)> = BTreeMap::new();
+    let mut saw_row = false;
+    for chunk in &input {
+        for index in 0..chunk.len() {
+            saw_row = true;
+            let row = chunk
+                .row(index)
+                .ok_or_else(|| "vm: row out of range".to_string())?;
+            let key_values = row[..group_keys.len()].to_vec();
+            let key = format!("{key_values:?}");
+            let entry = groups.entry(key).or_insert_with(|| {
+                (
+                    key_values,
+                    aggs.iter().map(|(func, _)| AggState::new(*func)).collect(),
+                )
+            });
+            let mut offset = group_keys.len();
+            for (state, (func, _)) in entry.1.iter_mut().zip(aggs.iter()) {
+                let width = state_width(*func);
+                let other = AggState::from_state_values(*func, &row[offset..offset + width])?;
+                state.merge(&other);
+                offset += width;
+            }
+        }
+    }
+    if group_keys.is_empty() && !saw_row {
+        groups.insert(
+            String::new(),
+            (
+                Vec::new(),
+                aggs.iter().map(|(func, _)| AggState::new(*func)).collect(),
+            ),
+        );
+    }
+    let mut columns: Vec<Vec<Value>> = vec![Vec::new(); group_keys.len() + aggs.len()];
+    for (key_values, states) in groups.values() {
+        for (index, value) in key_values.iter().enumerate() {
+            columns[index].push(value.clone());
+        }
+        for (index, state) in states.iter().enumerate() {
+            columns[group_keys.len() + index].push(state.finish());
+        }
+    }
+    Ok(vec![Chunk::new(columns)?])
 }

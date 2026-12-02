@@ -326,8 +326,8 @@ dendro.bc = LLVM bitstream 编码的 Dendro operator program；不是 LLVM IR。
 - src/scalar.rs：ScalarProgram/ScalarStep/Value，row evaluator（column/const/
   param/compare/arith/not/jump/return）；已编码进 bitcode 的 SCALAR record；
 - src/vm.rs：linear operator VM（Source → Filter/PolicyFilter/Project/Limit →
-  Sink）+ DAG VM（内置 hash join + hash aggregate）、Chunk/FlowControl/
-  Sink/Runtime、bitcode 执行入口；
+  Sink）+ DAG VM（内置 hash join + hash aggregate complete/partial1/final）、
+  Chunk/FlowControl/Sink/Runtime、bitcode 执行入口；
 - src/policy.rs：PolicyCommand/PolicySpec/PolicyCatalog/PolicySession；按
   table/command/role 解析 permissive/restrictive，并实现 PG 式 owner/force/
   bypass/row_security=off 决策；RLS policy 可进 ExecutionPlan、bitcode 和 VM
@@ -345,9 +345,10 @@ dendro.bc = LLVM bitstream 编码的 Dendro operator program；不是 LLVM IR。
   向量化/Arrow 尚未接；
 - FRAGMENT 里的 typed payload（表/索引/ranges/keys/agg spec）；
 
-- operator VM 有线性路径和 DAG 路径；HashJoin/HashAggregate 已内置，Stream
-  aggregate/Exchange 仍 Unsupported；VM 仍用 Value Chunk，Arrow RecordBatch
-  边界已在 arrow_chunk.rs 建立，但尚未替换执行器；
+- operator VM 有线性路径和 DAG 路径；HashJoin/HashAggregate 已内置，
+  complete/partial1/final 可用，partial2/dedup/stream aggregate/Exchange 仍
+  Unsupported；VM 仍用 Value Chunk，Arrow RecordBatch 边界已建立但尚未替换
+  执行器；
 - 跨节点 scheduler/exchange；
 - Cascades 的真实规则集与 cost 传播；
 - RLS 的 catalog 加载与绑定期自动注入尚未实现；当前有 PolicySpec/
