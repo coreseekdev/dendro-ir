@@ -1,0 +1,328 @@
+//! Distributed execution plan: fragments, operator DAGs, exchanges and sinks.
+//!
+//! This is the physical/distributed layer produced by exec.Factory and consumed
+//! by the bitcode emitter / operator-level VM.  Logical placement stays on the
+//! scan expression; this layer owns fragments, remote scans, exchange endpoints
+//! and physical properties.
+//!
+//! v0 invariant: operator ids follow array order and every input must reference
+//! an earlier operator in the same fragment.  That makes the DAG topologically
+//! ordered and rejects cycles until an explicit recursive operator is added.
+
+use crate::memo::PhysicalProperties;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct FragmentId(pub u32);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct OperatorId(pub u32);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PortRef {
+    pub operator: OperatorId,
+    pub port: u16,
+}
+
+impl PortRef {
+    pub const fn new(operator: OperatorId, port: u16) -> Self {
+        Self { operator, port }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SourceKind {
+    CurrentPoint,
+    CurrentRange,
+    MainColumnar,
+    HistoryScan,
+    RowFallback,
+    MainPlusDelta,
+    RemoteScan,
+    Values,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum JoinKind {
+    Hash,
+    Merge,
+    NestedLoop,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AggregateKind {
+    Hash,
+    Stream,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AggregateMode {
+    Complete,
+    Partial1,
+    Partial2,
+    Final,
+    Dedup,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ExchangeKind {
+    Broadcast,
+    Hash,
+    Gather,
+    Passthrough,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SinkKind {
+    Result,
+    Insert,
+    Update,
+    Delete,
+    Merge,
+    Upsert,
+    Returning,
+    Load,
+    Export,
+    Copy,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum IoKind {
+    Load,
+    Export,
+    Copy,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DmlKind {
+    Insert,
+    Update,
+    Delete,
+    Merge,
+    Upsert,
+    Returning,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ExecOp {
+    Source(SourceKind),
+    Filter,
+    Project,
+    Join(JoinKind),
+    Aggregate {
+        kind: AggregateKind,
+        mode: AggregateMode,
+    },
+    Sort,
+    Limit,
+    Exchange(ExchangeKind),
+    Sink(SinkKind),
+    Dml(DmlKind),
+    Io(IoKind),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Operator {
+    pub id: OperatorId,
+    pub op: ExecOp,
+    pub inputs: Vec<PortRef>,
+    pub outputs: Vec<PortRef>,
+    pub properties: Option<PhysicalProperties>,
+}
+
+impl Operator {
+    pub fn new(id: OperatorId, op: ExecOp) -> Self {
+        Self {
+            id,
+            op,
+            inputs: Vec::new(),
+            outputs: Vec::new(),
+            properties: None,
+        }
+    }
+
+    pub fn with_inputs(mut self, inputs: Vec<PortRef>) -> Self {
+        self.inputs = inputs;
+        self
+    }
+
+    pub fn with_outputs(mut self, outputs: Vec<PortRef>) -> Self {
+        self.outputs = outputs;
+        self
+    }
+
+    pub fn with_properties(mut self, properties: PhysicalProperties) -> Self {
+        self.properties = Some(properties);
+        self
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ExchangeSpec {
+    pub kind: ExchangeKind,
+    pub partition_keys: Vec<u32>,
+    pub source_fragment: FragmentId,
+    pub target_fragment: FragmentId,
+    pub source: OperatorId,
+    pub target: OperatorId,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Fragment {
+    pub id: FragmentId,
+    pub operators: Vec<Operator>,
+    pub sources: Vec<OperatorId>,
+    pub sinks: Vec<OperatorId>,
+    pub exchanges: Vec<ExchangeSpec>,
+}
+
+impl Fragment {
+    pub fn new(id: FragmentId) -> Self {
+        Self {
+            id,
+            operators: Vec::new(),
+            sources: Vec::new(),
+            sinks: Vec::new(),
+            exchanges: Vec::new(),
+        }
+    }
+
+    pub fn add_operator(&mut self, op: ExecOp) -> OperatorId {
+        let id = OperatorId(self.operators.len() as u32);
+        self.operators.push(Operator::new(id, op));
+        id
+    }
+
+    pub fn operator(&self, id: OperatorId) -> &Operator {
+        &self.operators[id.0 as usize]
+    }
+
+    pub fn operator_mut(&mut self, id: OperatorId) -> &mut Operator {
+        &mut self.operators[id.0 as usize]
+    }
+
+    pub fn validate(&self) -> Result<(), String> {
+        if self.id.0 as usize >= u32::MAX as usize {
+            return Err(format!("fragment {:?}: id overflow", self.id));
+        }
+        for (index, operator) in self.operators.iter().enumerate() {
+            if operator.id.0 as usize != index {
+                return Err(format!(
+                    "fragment {:?}: operator {index} has id {:?}",
+                    self.id, operator.id
+                ));
+            }
+            for input in &operator.inputs {
+                if input.operator.0 as usize >= self.operators.len() {
+                    return Err(format!(
+                        "fragment {:?}: operator {index} input references missing operator {:?}",
+                        self.id, input.operator
+                    ));
+                }
+                if input.operator.0 as usize >= index {
+                    return Err(format!(
+                        "fragment {:?}: operator {index} input {:?} is not topologically earlier",
+                        self.id, input.operator
+                    ));
+                }
+            }
+            for output in &operator.outputs {
+                if output.operator != operator.id {
+                    return Err(format!(
+                        "fragment {:?}: operator {index} output points at {:?}",
+                        self.id, output.operator
+                    ));
+                }
+            }
+        }
+        for source in &self.sources {
+            if source.0 as usize >= self.operators.len() {
+                return Err(format!("fragment {:?}: missing source {source:?}", self.id));
+            }
+        }
+        for sink in &self.sinks {
+            if sink.0 as usize >= self.operators.len() {
+                return Err(format!("fragment {:?}: missing sink {sink:?}", self.id));
+            }
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ExecutionPlan {
+    pub fragments: Vec<Fragment>,
+    pub root: FragmentId,
+}
+
+impl ExecutionPlan {
+    pub fn new(root: FragmentId) -> Self {
+        Self {
+            fragments: Vec::new(),
+            root,
+        }
+    }
+
+    pub fn add_fragment(&mut self, fragment: Fragment) -> FragmentId {
+        let id = FragmentId(self.fragments.len() as u32);
+        self.fragments.push(Fragment { id, ..fragment });
+        id
+    }
+
+    pub fn fragment(&self, id: FragmentId) -> &Fragment {
+        &self.fragments[id.0 as usize]
+    }
+
+    pub fn fragment_mut(&mut self, id: FragmentId) -> &mut Fragment {
+        &mut self.fragments[id.0 as usize]
+    }
+
+    pub fn validate(&self) -> Result<(), String> {
+        if self.root.0 as usize >= self.fragments.len() {
+            return Err(format!("root fragment {:?} is missing", self.root));
+        }
+        for (index, fragment) in self.fragments.iter().enumerate() {
+            if fragment.id.0 as usize != index {
+                return Err(format!(
+                    "fragment {index} has id {:?}, expected {}",
+                    fragment.id, index
+                ));
+            }
+            fragment.validate()?;
+            for exchange in &fragment.exchanges {
+                if exchange.source_fragment.0 as usize >= self.fragments.len() {
+                    return Err(format!(
+                        "fragment {index}: exchange source fragment {:?} is missing",
+                        exchange.source_fragment
+                    ));
+                }
+                if exchange.target_fragment.0 as usize >= self.fragments.len() {
+                    return Err(format!(
+                        "fragment {index}: exchange target fragment {:?} is missing",
+                        exchange.target_fragment
+                    ));
+                }
+                if exchange.source.0 as usize
+                    >= self.fragments[exchange.source_fragment.0 as usize]
+                        .operators
+                        .len()
+                {
+                    return Err(format!(
+                        "fragment {index}: exchange source operator {:?} is missing",
+                        exchange.source
+                    ));
+                }
+                if exchange.target.0 as usize
+                    >= self.fragments[exchange.target_fragment.0 as usize]
+                        .operators
+                        .len()
+                {
+                    return Err(format!(
+                        "fragment {index}: exchange target operator {:?} is missing",
+                        exchange.target
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+}

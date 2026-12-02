@@ -6,10 +6,14 @@
 //!
 //! Design and migration plan: `docs/DESIGN-ir-v2-ssa.md`.
 
+pub mod bitcode;
 pub mod caps;
+pub mod cascades;
 pub mod compat;
+pub mod exec_plan;
 mod caps_gen;
 pub mod legalize;
+pub mod memo;
 pub mod meta;
 pub mod model;
 pub mod ops;

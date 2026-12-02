@@ -1,0 +1,479 @@
+//! Dendro bitcode v0: LLVM-bitstream-style container for the operator VM.
+//!
+//! The container follows the LLVM bitstream principles (magic, 32-bit words,
+//! blocks, unabbreviated records, VBR operands) but defines dendro block IDs and
+//! record codes.  It is not LLVM IR and does not use LLVM's module blocks.
+//!
+//! v0 encodes an operator DAG per fragment.  Scalar programs, types, strings and
+//! annotations are deliberately deferred to later records; the container and
+//! reader/writer boundaries are in place so they can be added without changing
+//! the execution model.
+
+pub const MAGIC: [u8; 4] = [0x42, 0x43, 0xC0, 0xDE];
+pub const FORMAT_VERSION: u32 = 0;
+pub const ISA_VERSION: u32 = 0;
+
+const ROOT_BLOCK: u32 = 8;
+const REC_HEADER: u32 = 1;
+const REC_FRAGMENT: u32 = 2;
+const REC_OPERATOR: u32 = 3;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PortRefRecord {
+    pub operator: u32,
+    pub port: u16,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Opcode {
+    SourceCurrentPoint = 1,
+    SourceCurrentRange = 2,
+    SourceMainColumnar = 3,
+    SourceHistoryScan = 4,
+    SourceRowFallback = 5,
+    SourceMainPlusDelta = 6,
+    SourceRemoteScan = 7,
+    SourceValues = 8,
+    Filter = 20,
+    Project = 21,
+    JoinHash = 22,
+    JoinMerge = 23,
+    JoinNestedLoop = 24,
+    AggregateHash = 25,
+    AggregateStream = 26,
+    Sort = 27,
+    Limit = 28,
+    ExchangeBroadcast = 30,
+    ExchangeHash = 31,
+    ExchangeGather = 32,
+    ExchangePassthrough = 33,
+    SinkResult = 40,
+    SinkInsert = 41,
+    SinkUpdate = 42,
+    SinkDelete = 43,
+    SinkMerge = 44,
+    SinkUpsert = 45,
+    SinkReturning = 46,
+    SinkLoad = 47,
+    SinkExport = 48,
+    SinkCopy = 49,
+}
+
+impl Opcode {
+    pub fn as_u32(self) -> u32 {
+        self as u32
+    }
+
+    pub fn from_u32(value: u32) -> Result<Self, String> {
+        match value {
+            1 => Ok(Self::SourceCurrentPoint),
+            2 => Ok(Self::SourceCurrentRange),
+            3 => Ok(Self::SourceMainColumnar),
+            4 => Ok(Self::SourceHistoryScan),
+            5 => Ok(Self::SourceRowFallback),
+            6 => Ok(Self::SourceMainPlusDelta),
+            7 => Ok(Self::SourceRemoteScan),
+            8 => Ok(Self::SourceValues),
+            20 => Ok(Self::Filter),
+            21 => Ok(Self::Project),
+            22 => Ok(Self::JoinHash),
+            23 => Ok(Self::JoinMerge),
+            24 => Ok(Self::JoinNestedLoop),
+            25 => Ok(Self::AggregateHash),
+            26 => Ok(Self::AggregateStream),
+            27 => Ok(Self::Sort),
+            28 => Ok(Self::Limit),
+            30 => Ok(Self::ExchangeBroadcast),
+            31 => Ok(Self::ExchangeHash),
+            32 => Ok(Self::ExchangeGather),
+            33 => Ok(Self::ExchangePassthrough),
+            40 => Ok(Self::SinkResult),
+            41 => Ok(Self::SinkInsert),
+            42 => Ok(Self::SinkUpdate),
+            43 => Ok(Self::SinkDelete),
+            44 => Ok(Self::SinkMerge),
+            45 => Ok(Self::SinkUpsert),
+            46 => Ok(Self::SinkReturning),
+            47 => Ok(Self::SinkLoad),
+            48 => Ok(Self::SinkExport),
+            49 => Ok(Self::SinkCopy),
+            other => Err(format!("unknown bitcode opcode {other}")),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BitcodeOperator {
+    pub id: u32,
+    pub opcode: u32,
+    pub inputs: Vec<PortRefRecord>,
+    pub outputs: Vec<PortRefRecord>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BitcodeFragment {
+    pub id: u32,
+    pub operators: Vec<BitcodeOperator>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BitcodeProgram {
+    pub format_version: u32,
+    pub isa_version: u32,
+    pub fragments: Vec<BitcodeFragment>,
+}
+
+impl BitcodeProgram {
+    pub fn new() -> Self {
+        Self {
+            format_version: FORMAT_VERSION,
+            isa_version: ISA_VERSION,
+            fragments: Vec::new(),
+        }
+    }
+
+    pub fn validate(&self) -> Result<(), String> {
+        for (fragment_index, fragment) in self.fragments.iter().enumerate() {
+            if fragment.id != fragment_index as u32 {
+                return Err(format!(
+                    "fragment {fragment_index} has id {}, expected {fragment_index}",
+                    fragment.id
+                ));
+            }
+            for (operator_index, operator) in fragment.operators.iter().enumerate() {
+                if operator.id != operator_index as u32 {
+                    return Err(format!(
+                        "fragment {fragment_index}: operator {operator_index} has id {}",
+                        operator.id
+                    ));
+                }
+                Opcode::from_u32(operator.opcode)?;
+                for input in &operator.inputs {
+                    if input.operator >= operator.id {
+                        return Err(format!(
+                            "fragment {fragment_index}: operator {} input {} is not earlier",
+                            operator.id, input.operator
+                        ));
+                    }
+                    if input.operator as usize >= fragment.operators.len() {
+                        return Err(format!(
+                            "fragment {fragment_index}: operator {} input {} is missing",
+                            operator.id, input.operator
+                        ));
+                    }
+                }
+                for output in &operator.outputs {
+                    if output.operator != operator.id {
+                        return Err(format!(
+                            "fragment {fragment_index}: operator {} output points at {}",
+                            operator.id, output.operator
+                        ));
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+impl Default for BitcodeProgram {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Bit-level writer
+// ---------------------------------------------------------------------------
+
+struct BitWriter {
+    bytes: Vec<u8>,
+    bit: usize,
+    block_lengths: Vec<usize>,
+}
+
+impl BitWriter {
+    fn new() -> Self {
+        Self {
+            bytes: Vec::new(),
+            bit: 0,
+            block_lengths: Vec::new(),
+        }
+    }
+
+    fn write_bits(&mut self, value: u64, width: u32) {
+        for index in 0..width {
+            let bit = ((value >> index) & 1) as u8;
+            let byte = self.bit / 8;
+            if byte == self.bytes.len() {
+                self.bytes.push(0);
+            }
+            if bit != 0 {
+                self.bytes[byte] |= 1 << (self.bit % 8);
+            }
+            self.bit += 1;
+        }
+    }
+
+    fn align32(&mut self) {
+        while !self.bit.is_multiple_of(32) {
+            self.write_bits(0, 1);
+        }
+    }
+
+    fn write_vbr(&mut self, width: u32, mut value: u64) {
+        let payload = width - 1;
+        let mask = (1u64 << payload) - 1;
+        loop {
+            let chunk = value & mask;
+            value >>= payload;
+            let continuation = value != 0;
+            let encoded = if continuation {
+                chunk | (1u64 << payload)
+            } else {
+                chunk
+            };
+            self.write_bits(encoded, width);
+            if !continuation {
+                break;
+            }
+        }
+    }
+
+    fn write_record(&mut self, code: u32, operands: &[u32]) {
+        self.write_bits(3, 2); // UNABBREV_RECORD
+        self.write_vbr(6, u64::from(code));
+        self.write_vbr(6, operands.len() as u64);
+        for operand in operands {
+            self.write_vbr(6, u64::from(*operand));
+        }
+    }
+
+    fn enter_block(&mut self, block_id: u32) {
+        self.write_bits(1, 2); // ENTER_SUBBLOCK
+        self.write_vbr(8, u64::from(block_id));
+        self.write_vbr(4, 0); // new code length
+        self.align32();
+        self.block_lengths.push(self.bytes.len());
+        self.write_bits(0, 32); // placeholder
+    }
+
+    fn end_block(&mut self) {
+        self.write_bits(0, 2); // END_BLOCK
+        self.align32();
+        let position = self.block_lengths.pop().expect("balanced blocks");
+        let words = (self.bytes.len() - position - 4) / 4;
+        self.bytes[position..position + 4].copy_from_slice(&(words as u32).to_le_bytes());
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Bit-level reader
+// ---------------------------------------------------------------------------
+
+struct BitReader<'a> {
+    bytes: &'a [u8],
+    bit: usize,
+}
+
+impl<'a> BitReader<'a> {
+    fn new(bytes: &'a [u8]) -> Self {
+        Self { bytes, bit: 0 }
+    }
+
+    fn read_bits(&mut self, width: u32) -> Result<u64, String> {
+        let mut value = 0u64;
+        for index in 0..width {
+            let byte = self.bit / 8;
+            if byte >= self.bytes.len() {
+                return Err("bitcode: unexpected end of stream".to_string());
+            }
+            let bit = (self.bytes[byte] >> (self.bit % 8)) & 1;
+            value |= u64::from(bit) << index;
+            self.bit += 1;
+        }
+        Ok(value)
+    }
+
+    fn align32(&mut self) {
+        while !self.bit.is_multiple_of(32) {
+            self.bit += 1;
+        }
+    }
+
+    fn read_vbr(&mut self, width: u32) -> Result<u64, String> {
+        let payload = width - 1;
+        let mut value = 0u64;
+        let mut shift = 0u32;
+        loop {
+            let chunk = self.read_bits(width)?;
+            value |= (chunk & ((1u64 << payload) - 1)) << shift;
+            if chunk & (1u64 << payload) == 0 {
+                return Ok(value);
+            }
+            shift += payload;
+            if shift > 63 {
+                return Err("bitcode: VBR overflow".to_string());
+            }
+        }
+    }
+
+    fn read_record(&mut self) -> Result<Option<(u32, Vec<u32>)>, String> {
+        let abbrev = self.read_bits(2)?;
+        match abbrev {
+            0 => Ok(None),
+            1 => Err("bitcode: nested block not supported in v0".to_string()),
+            3 => {
+                let code = self.read_vbr(6)? as u32;
+                let count = self.read_vbr(6)? as usize;
+                let mut operands = Vec::with_capacity(count);
+                for _ in 0..count {
+                    operands.push(self.read_vbr(6)? as u32);
+                }
+                Ok(Some((code, operands)))
+            }
+            2 => Err("bitcode: abbreviated records not supported in v0".to_string()),
+            other => Err(format!("bitcode: unknown abbrev id {other}")),
+        }
+    }
+}
+
+pub fn encode(program: &BitcodeProgram) -> Result<Vec<u8>, String> {
+    program.validate()?;
+    let mut writer = BitWriter::new();
+    for byte in MAGIC {
+        writer.write_bits(u64::from(byte), 8);
+    }
+    writer.enter_block(ROOT_BLOCK);
+    writer.write_record(REC_HEADER, &[program.format_version, program.isa_version]);
+    for fragment in &program.fragments {
+        writer.write_record(REC_FRAGMENT, &[fragment.id]);
+        for operator in &fragment.operators {
+            let mut operands = vec![
+                fragment.id,
+                operator.id,
+                operator.opcode,
+                operator.inputs.len() as u32,
+            ];
+            for input in &operator.inputs {
+                operands.push(input.operator);
+                operands.push(u32::from(input.port));
+            }
+            operands.push(operator.outputs.len() as u32);
+            for output in &operator.outputs {
+                operands.push(output.operator);
+                operands.push(u32::from(output.port));
+            }
+            writer.write_record(REC_OPERATOR, &operands);
+        }
+    }
+    writer.end_block();
+    Ok(writer.bytes)
+}
+
+pub fn decode(bytes: &[u8]) -> Result<BitcodeProgram, String> {
+    if bytes.len() < MAGIC.len() || bytes[..MAGIC.len()] != MAGIC {
+        return Err("bitcode: bad magic".to_string());
+    }
+    let mut reader = BitReader::new(&bytes[MAGIC.len()..]);
+    let abbrev = reader.read_bits(2)?;
+    if abbrev != 1 {
+        return Err("bitcode: expected root block".to_string());
+    }
+    let block_id = reader.read_vbr(8)? as u32;
+    if block_id != ROOT_BLOCK {
+        return Err(format!("bitcode: unexpected root block {block_id}"));
+    }
+    let _code_len = reader.read_vbr(4)?;
+    reader.align32();
+    let _length_words = reader.read_bits(32)?;
+
+    let mut program = BitcodeProgram::new();
+    let mut current_fragment: Option<BitcodeFragment> = None;
+    while let Some((code, operands)) = reader.read_record()? {
+        match code {
+            REC_HEADER => {
+                if operands.len() != 2 {
+                    return Err("bitcode: malformed header".to_string());
+                }
+                program.format_version = operands[0];
+                program.isa_version = operands[1];
+                if program.format_version != FORMAT_VERSION {
+                    return Err(format!(
+                        "bitcode: unsupported format version {}",
+                        program.format_version
+                    ));
+                }
+                if program.isa_version != ISA_VERSION {
+                    return Err(format!(
+                        "bitcode: unsupported ISA version {}",
+                        program.isa_version
+                    ));
+                }
+            }
+            REC_FRAGMENT => {
+                if operands.len() != 1 {
+                    return Err("bitcode: malformed fragment".to_string());
+                }
+                if let Some(fragment) = current_fragment.take() {
+                    program.fragments.push(fragment);
+                }
+                current_fragment = Some(BitcodeFragment {
+                    id: operands[0],
+                    operators: Vec::new(),
+                });
+            }
+            REC_OPERATOR => {
+                let fragment = current_fragment
+                    .as_mut()
+                    .ok_or_else(|| "bitcode: operator before fragment".to_string())?;
+                let mut index = 0usize;
+                let next = |index: &mut usize| -> Result<u32, String> {
+                    let value = operands
+                        .get(*index)
+                        .copied()
+                        .ok_or_else(|| "bitcode: truncated operator".to_string())?;
+                    *index += 1;
+                    Ok(value)
+                };
+                let fragment_id = next(&mut index)?;
+                if fragment_id != fragment.id {
+                    return Err("bitcode: operator fragment mismatch".to_string());
+                }
+                let id = next(&mut index)?;
+                let opcode = next(&mut index)?;
+                let input_count = next(&mut index)? as usize;
+                let mut inputs = Vec::with_capacity(input_count);
+                for _ in 0..input_count {
+                    inputs.push(PortRefRecord {
+                        operator: next(&mut index)?,
+                        port: next(&mut index)? as u16,
+                    });
+                }
+                let output_count = next(&mut index)? as usize;
+                let mut outputs = Vec::with_capacity(output_count);
+                for _ in 0..output_count {
+                    outputs.push(PortRefRecord {
+                        operator: next(&mut index)?,
+                        port: next(&mut index)? as u16,
+                    });
+                }
+                if index != operands.len() {
+                    return Err("bitcode: trailing operator operands".to_string());
+                }
+                fragment.operators.push(BitcodeOperator {
+                    id,
+                    opcode,
+                    inputs,
+                    outputs,
+                });
+            }
+            other => return Err(format!("bitcode: unknown record {other}")),
+        }
+    }
+    if let Some(fragment) = current_fragment.take() {
+        program.fragments.push(fragment);
+    }
+    program.validate()?;
+    Ok(program)
+}

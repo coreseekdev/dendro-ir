@@ -9,3 +9,4 @@ HTAP IR 参考分析（TiDB/CockroachDB/DuckDB/Turso/FoundationDB）：docs/ANAL
 HTAP 设计期对齐审计：docs/ALIGNMENT-htap-ir-design.md；Allium spec：spec/htap-ir.allium。
 RLS 支持现状：docs/ANALYSIS-rls-support.md（PG/Cockroach 原生；MySQL/SQLite/DuckDB/TiDB 无）。
 Cascades/Memo + operator-level bitcode VM 设计：docs/DESIGN-ir-cascades-bitcode-vm.md。
+优化器/执行骨架：`src/memo.rs`、`src/cascades.rs`、`src/exec_plan.rs`、`src/bitcode.rs`。
