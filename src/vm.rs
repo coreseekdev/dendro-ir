@@ -518,6 +518,19 @@ fn eval_operator(
                 _ => runtime.aggregate(operator, input)?,
             }
         }
+        ExecOp::Sort => {
+            let input = single_input(plan, fragment, operator, runtime, cache, max_batches)?;
+            let keys = operator
+                .properties
+                .as_ref()
+                .map(|properties| properties.ordering.clone())
+                .unwrap_or_default();
+            if keys.is_empty() {
+                input
+            } else {
+                sort_chunks(input, &keys)?
+            }
+        }
         ExecOp::Exchange(_) => {
             // Locally, an exchange materialises every input stream; the network
             // transport is what actually moves rows between fragments.
@@ -1133,6 +1146,67 @@ fn final_hash_aggregate(
         }
     }
     Ok(vec![Chunk::new(columns)?])
+}
+
+/// Stable sort of every input row by the required ordering keys.
+fn sort_chunks(input: Vec<Chunk>, keys: &[crate::memo::SortKey]) -> Result<Vec<Chunk>, VmError> {
+    let mut rows: Vec<Vec<Value>> = Vec::new();
+    let mut width = 0usize;
+    for chunk in &input {
+        width = width.max(chunk.column_count());
+        for index in 0..chunk.len() {
+            rows.push(
+                chunk
+                    .row(index)
+                    .ok_or_else(|| "vm: row out of range".to_string())?,
+            );
+        }
+    }
+    rows.sort_by(|left, right| compare_rows(left, right, keys));
+    if rows.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut columns: Vec<Vec<Value>> = vec![Vec::with_capacity(rows.len()); width];
+    for row in rows {
+        for (index, column) in columns.iter_mut().enumerate() {
+            column.push(row.get(index).cloned().unwrap_or(Value::Null));
+        }
+    }
+    Ok(vec![Chunk::new(columns)?])
+}
+
+fn compare_rows(left: &[Value], right: &[Value], keys: &[crate::memo::SortKey]) -> std::cmp::Ordering {
+    for key in keys {
+        let left = left.get(key.column as usize).unwrap_or(&Value::Null);
+        let right = right.get(key.column as usize).unwrap_or(&Value::Null);
+        let ordering = match (left.is_null(), right.is_null()) {
+            (true, true) => std::cmp::Ordering::Equal,
+            (true, false) => {
+                if key.nulls_first {
+                    std::cmp::Ordering::Less
+                } else {
+                    std::cmp::Ordering::Greater
+                }
+            }
+            (false, true) => {
+                if key.nulls_first {
+                    std::cmp::Ordering::Greater
+                } else {
+                    std::cmp::Ordering::Less
+                }
+            }
+            (false, false) => compare_values(left, right),
+        };
+        let ordering = if key.descending {
+            ordering.reverse()
+        } else {
+            ordering
+        };
+        if ordering != std::cmp::Ordering::Equal {
+            return ordering;
+        }
+    }
+    std::cmp::Ordering::Equal
 }
 
 /// Partial2: merge partial1 states by group key, keeping the state layout.

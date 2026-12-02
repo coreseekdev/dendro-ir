@@ -353,8 +353,9 @@ dendro.bc = LLVM bitstream 编码的 Dendro operator program；不是 LLVM IR。
 
 2026-12-02 追加补齐：
 
-- VM：Exchange 算子（本地物化多输入）、Partial2 状态合并、Dedup 去重、
-  Stream aggregate（校验输入按 group key 有序）；DAG 与 Arrow DAG 都支持 Exchange；
+- VM：Exchange 算子（本地物化多输入）、Sort（按 required ordering，NULLS FIRST/LAST）、
+  Partial2 状态合并、Dedup 去重、Stream aggregate（校验输入按 group key 有序）；
+  DAG 与 Arrow DAG 都支持 Exchange；
 - Scalar：`as_column_compare`/`filter_column` 走列级快路径，Filter 不再逐行构造行缓冲；
 - payload：`ScanSpec`（表/索引/keys/键区间）typed 视图，位编码可 bitcode 往返；
 - cluster：心跳超时判定、节点失效后的 fragment failover（均衡到最空节点）；

@@ -196,3 +196,39 @@ fn exchange_concatenates_its_inputs() {
         .unwrap();
     assert_eq!(rows(&sink).len(), 4);
 }
+#[test]
+fn sort_orders_by_required_keys() {
+    let mut fragment = Fragment::new(FragmentId(0));
+    let source = fragment.add_operator(ExecOp::Source(SourceKind::Values));
+    let sort = fragment.add_operator(ExecOp::Sort);
+    fragment.operator_mut(sort).inputs = vec![PortRef::new(source, 0)];
+    fragment.operator_mut(sort).properties = Some(
+        dendro_ir::memo::PhysicalProperties::ordered(vec![dendro_ir::memo::SortKey {
+            column: 0,
+            descending: true,
+            nulls_first: false,
+        }]),
+    );
+    let sink = fragment.add_operator(ExecOp::Sink(SinkKind::Result));
+    fragment.operator_mut(sink).inputs = vec![PortRef::new(sort, 0)];
+    fragment.sources.push(source);
+    fragment.sinks.push(sink);
+    let mut plan = ExecutionPlan::new(FragmentId(0));
+    plan.add_fragment(fragment);
+
+    let input = Chunk::new(vec![vec![Value::Int(3), Value::Int(1), Value::Int(2)]]).unwrap();
+    let mut runtime = FixedRuntime(vec![input]);
+    let mut sink = Collect::default();
+    Vm::new()
+        .execute_dag(&plan, FragmentId(0), &mut runtime, &mut sink)
+        .unwrap();
+    assert_eq!(
+        rows(&sink),
+        vec![
+            vec![Value::Int(3)],
+            vec![Value::Int(2)],
+            vec![Value::Int(1)],
+        ]
+    );
+}
+
