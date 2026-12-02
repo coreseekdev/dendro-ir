@@ -598,7 +598,9 @@ fn parse_registry(sources: &[SourceFile]) -> Result<Registry> {
     Ok(Registry { type_keys, ops })
 }
 
-const TYPE_KEYS: [&str; 7] = ["any", "bool", "expr", "plan", "rel", "table", "token"];
+const TYPE_KEYS: [&str; 8] = [
+    "any", "bool", "expr", "plan", "rel", "scalar", "table", "token",
+];
 const TRAITS: [&str; 7] = [
     "Pure",
     "Effectful",
@@ -814,6 +816,9 @@ fn generate(sources: &[SourceFile], registry: &Registry) -> Result<String> {
         writeln!(out, "        name: {:?},", op.name).expect("writing to String cannot fail");
         emit_ports(&mut out, "operands", &op.arguments, &registry.type_keys)?;
         emit_ports(&mut out, "results", &op.results, &registry.type_keys)?;
+        writeln!(out, "        attrs: &[],").expect("writing to String cannot fail");
+        writeln!(out, "        regions: &[],").expect("writing to String cannot fail");
+        writeln!(out, "        successors: &[],").expect("writing to String cannot fail");
         emit_traits(&mut out, &op.traits)?;
         writeln!(
             out,
@@ -885,6 +890,7 @@ fn constraint_variant(ident: &str, type_keys: &BTreeMap<String, String>) -> Resu
         "any" => Ok("Any"),
         "plan" => Ok("Plan"),
         "rel" => Ok("Rel"),
+        "scalar" => Ok("Scalar"),
         "bool" => Ok("Bool"),
         "expr" => Ok("Expr"),
         "table" => Ok("Table"),

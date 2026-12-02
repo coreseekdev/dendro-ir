@@ -1,0 +1,17 @@
+[package]
+name = "dendro-tblgen"
+version = "0.1.0"
+edition = "2021"
+publish = false
+description = "Build-time LLVM TableGen backend for dendro-ir (no runtime dependency)"
+
+[dependencies]
+serde_json = "1"
+
+[[bin]]
+name = "dendro-tblgen"
+path = "src/main.rs"
+
+[lib]
+name = "dendro_tblgen"
+path = "src/lib.rs"

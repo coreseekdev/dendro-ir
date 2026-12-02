@@ -15,6 +15,7 @@ pub mod model;
 pub mod ops;
 mod ops_gen;
 pub mod pass;
+pub mod schema_gen;
 pub mod text;
 pub mod verify;
 
@@ -28,7 +29,9 @@ pub use model::{
     Attr, Block, BlockId, ColumnType, FuncId, Function, Module, OpId, Operation, Region, RegionId,
     RelType, Span, Type, Value, ValueDef, ValueId,
 };
-pub use ops::{lookup_op, ops, Constraint, OpInfo, Port, Portability, Trait};
+pub use ops::{
+    lookup_op, ops, AttrInfo, AttrKind, Constraint, OpInfo, Port, Portability, RegionInfo, Trait,
+};
 pub use pass::{Pass, PassManager, PassManagerError};
 pub use verify::{verify, VerifyError};
 

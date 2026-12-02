@@ -52,6 +52,7 @@ pub enum Constraint {
     Any,
     Plan,
     Rel,
+    Scalar,
     Bool,
     Expr,
     Table,
@@ -66,6 +67,13 @@ impl Constraint {
             Constraint::Any => true,
             Constraint::Plan => is_other(ty, "plan"),
             Constraint::Rel => matches!(ty, Type::Rel(_)),
+            Constraint::Scalar => {
+                is_other(ty, "expr")
+                    || matches!(
+                        ty,
+                        Type::I64 | Type::I32 | Type::Bool | Type::Text | Type::Decimal { .. }
+                    )
+            }
             Constraint::Bool => matches!(ty, Type::Bool),
             Constraint::Expr => is_other(ty, "expr"),
             Constraint::Table => matches!(ty, Type::Table(_)),
@@ -80,6 +88,7 @@ impl Constraint {
             Constraint::Any => "any type".to_string(),
             Constraint::Plan => "!plan".to_string(),
             Constraint::Rel => "!rel".to_string(),
+            Constraint::Scalar => "scalar".to_string(),
             Constraint::Bool => "!bool".to_string(),
             Constraint::Expr => "!expr".to_string(),
             Constraint::Table => "!table".to_string(),
@@ -108,12 +117,38 @@ pub struct Port {
     pub optional: bool,
 }
 
+/// Structured attribute schema, generated from `.td` attr constraints.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AttrKind {
+    Atom(&'static str),
+    List(&'static AttrKind),
+    Optional(&'static AttrKind),
+    Default(&'static AttrKind, &'static str),
+}
+
+/// One named attribute declared by an op.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AttrInfo {
+    pub name: &'static str,
+    pub kind: AttrKind,
+}
+
+/// One named region or successor declared by an op.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RegionInfo {
+    pub name: &'static str,
+    pub kind: &'static str,
+}
+
 /// Static description of one op, generated from its `.td` definition.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct OpInfo {
     pub name: &'static str,
     pub operands: &'static [Port],
     pub results: &'static [Port],
+    pub attrs: &'static [AttrInfo],
+    pub regions: &'static [RegionInfo],
+    pub successors: &'static [RegionInfo],
     pub traits: &'static [Trait],
     pub portability: Portability,
     pub assembly_format: &'static str,
