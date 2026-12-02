@@ -249,5 +249,71 @@ fn joined_cols(cols: &[u32]) -> String {
 pub fn with_normalization() -> Cascades {
     let mut cascades = with_enforcement();
     cascades.add_rule(ProjectOverProject);
+    cascades.add_rule(FilterOverFilter);
     cascades
+}
+
+/// Normalize Filter(Filter(x)) into one Filter with a conjoined predicate.
+/// Payload convention: payload["pred"] is the opaque predicate text.
+pub struct FilterOverFilter;
+
+impl Rule for FilterOverFilter {
+    fn name(&self) -> &str {
+        "normalize-filter-over-filter"
+    }
+
+    fn kind(&self) -> RuleKind {
+        RuleKind::Normalize
+    }
+
+    fn apply(&self, memo: &mut Memo, group: GroupId) -> Result<Vec<GroupId>, String> {
+        let outer = memo.group(group).exprs.iter().copied().find(|expr| {
+            let expression = memo.expr(*expr);
+            !expression.physical && expression.op == OpKind::Filter
+        });
+        let Some(outer) = outer else {
+            return Ok(Vec::new());
+        };
+        let outer_children = memo.expr(outer).children.clone();
+        if outer_children.len() != 1 {
+            return Ok(Vec::new());
+        }
+        let inner_group = outer_children[0];
+        let inner = memo.group(inner_group).exprs.iter().copied().find(|expr| {
+            let expression = memo.expr(*expr);
+            !expression.physical && expression.op == OpKind::Filter
+        });
+        let Some(inner) = inner else {
+            return Ok(Vec::new());
+        };
+        let inner_children = memo.expr(inner).children.clone();
+        if inner_children.len() != 1 {
+            return Ok(Vec::new());
+        }
+        let outer_pred = memo
+            .expr(outer)
+            .payload
+            .get("pred")
+            .cloned()
+            .unwrap_or_default();
+        let inner_pred = memo
+            .expr(inner)
+            .payload
+            .get("pred")
+            .cloned()
+            .unwrap_or_default();
+        let combined = if outer_pred.is_empty() {
+            inner_pred
+        } else if inner_pred.is_empty() {
+            outer_pred
+        } else {
+            format!("({outer_pred}) AND ({inner_pred})")
+        };
+        let logical = memo.group(group).logical.clone();
+        let normalized_group = memo.add_group(logical);
+        let mut expression = MemoExpr::logical(OpKind::Filter, inner_children);
+        expression.payload.insert("pred".to_string(), combined);
+        memo.add_expr(normalized_group, expression);
+        Ok(vec![normalized_group])
+    }
 }

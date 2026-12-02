@@ -108,3 +108,35 @@ fn normalize_project_over_project_composes_columns() {
     });
     assert!(found);
 }
+
+#[test]
+fn normalize_filter_over_filter_conjoins_predicates() {
+    let mut memo = Memo::new();
+    let scan = memo.add_group(LogicalProperties::new(vec![Type::I64]));
+    memo.add_expr(scan, MemoExpr::logical(OpKind::Scan, vec![]));
+    let inner = memo.add_group(LogicalProperties::new(vec![Type::I64]));
+    memo.add_expr(
+        inner,
+        MemoExpr::logical(OpKind::Filter, vec![scan]).with_payload("pred", "a"),
+    );
+    let outer = memo.add_group(LogicalProperties::new(vec![Type::I64]));
+    memo.add_expr(
+        outer,
+        MemoExpr::logical(OpKind::Filter, vec![inner]).with_payload("pred", "b"),
+    );
+
+    let cascades = with_normalization();
+    cascades.optimize(&mut memo, outer).unwrap();
+    let found = (0..memo.group_count()).any(|group| {
+        memo.group(dendro_ir::memo::GroupId(group as u32))
+            .exprs
+            .iter()
+            .any(|expr| {
+                let expression = memo.expr(*expr);
+                expression.op == OpKind::Filter
+                    && expression.children == vec![scan]
+                    && expression.payload.get("pred").map(String::as_str) == Some("(b) AND (a)")
+            })
+    });
+    assert!(found);
+}
