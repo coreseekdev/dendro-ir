@@ -16,6 +16,7 @@ pub mod ops;
 mod ops_gen;
 pub mod pass;
 pub mod schema_gen;
+pub mod schema_std_gen;
 pub mod text;
 pub mod verify;
 

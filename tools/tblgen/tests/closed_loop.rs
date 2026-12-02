@@ -106,3 +106,20 @@ fn dendro_ir_fixture_regenerates_byte_for_byte() {
         dendro_tblgen::render_dendro_ir(&schema, "ops.example.td").expect("dendro-ir render");
     assert_eq!(rendered, include_str!("../../../src/schema_gen.rs"));
 }
+
+#[test]
+fn std_fixture_regenerates_standalone_byte_for_byte() {
+    let json = include_str!("../fixtures/std.json");
+    let schema = dendro_tblgen::parse_schema(json).expect("std fixture parses");
+    let rendered = dendro_tblgen::render(&schema, "tools/tblgen/std.td");
+    assert_eq!(rendered, include_str!("../out/std.gen.rs"));
+}
+
+#[test]
+fn std_fixture_regenerates_dendro_ir_byte_for_byte() {
+    let json = include_str!("../fixtures/std.json");
+    let schema = dendro_tblgen::parse_schema(json).expect("std fixture parses");
+    let rendered =
+        dendro_tblgen::render_dendro_ir(&schema, "tools/tblgen/std.td").expect("dendro-ir render");
+    assert_eq!(rendered, include_str!("../../../src/schema_std_gen.rs"));
+}

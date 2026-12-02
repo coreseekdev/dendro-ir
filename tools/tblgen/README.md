@@ -21,6 +21,10 @@ first generated artifact wired into `dendro-ir`.
 cargo run -p dendro-tblgen
 cargo run -p dendro-tblgen -- --target dendro-ir
 
+# std dialect design draft
+cargo run -p dendro-tblgen -- --td std.td --out out/std.gen.rs
+cargo run -p dendro-tblgen -- --td std.td --target dendro-ir --out ../../src/schema_std_gen.rs
+
 # CI gate: fail if the committed output is stale
 cargo run -p dendro-tblgen -- --check
 cargo run -p dendro-tblgen -- --target dendro-ir --check
@@ -38,6 +42,8 @@ The generator invokes `llvm-tblgen` from `PATH`; override with
   `Variadic`, `ListAttr`, `region`, `successor`).
 - `ops.example.td` — four ops exercising operands, variadic types, typed
   attrs, list attrs, and a region.
+- `std.td` — first semantic std dialect draft (35 ops; see
+  `docs/DESIGN-ir-std.md`).
 - `fixtures/ops.example.json` — checked-in `llvm-tblgen --dump-json` output;
   the pure-Rust test does not need LLVM.
 - `out/ops.example.gen.rs` — checked-in standalone schema; `--check` compares
