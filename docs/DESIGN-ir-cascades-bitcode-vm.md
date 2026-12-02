@@ -313,8 +313,8 @@ dendro.bc = LLVM bitstream 编码的 Dendro operator program；不是 LLVM IR。
   missing group 校验；
 - src/cascades_rules.rs：默认 implementation rules（scan/filter/policy_filter/
   project/join/aggregate/sort/limit）+ EnforceProperties（Sort/Exchange
-  enforcer）+ ProjectOverProject/FilterOverFilter normalization，按 cardinality 生成
-  row-based cost；
+  enforcer）+ ProjectOverProject/FilterOverFilter normalization + FilterIntoScan pushdown
+  + JoinCommute exploration，按 cardinality 生成 row-based cost；
 - src/exec_plan.rs：ExecutionPlan/Fragment/Operator/PortRef/ExchangeSpec，
   DAG 拓扑顺序校验、exchange 端点校验；
 - src/bitcode.rs：LLVM-bitstream-style 容器（magic/block/record/VBR）、

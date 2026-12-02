@@ -74,3 +74,43 @@ fn owner_force_bypass_and_row_security_decisions() {
     catalog.set_table_security("plain", false, false);
     assert_eq!(catalog.decide("plain", &disabled), RlsDecision::Exempt);
 }
+
+#[test]
+fn resolve_for_respects_exemption_and_error() {
+    let mut catalog = PolicyCatalog::new();
+    catalog.add(
+        PolicySpec::new(1, "orders", PolicyCommand::Select)
+            .with_catalog_version("c1"),
+    );
+    catalog.set_table_security("orders", true, false);
+    let session = PolicySession {
+        role: "tenant".to_string(),
+        is_owner: false,
+        has_bypass: false,
+        row_security_enabled: true,
+    };
+    assert_eq!(
+        catalog
+            .resolve_for("orders", PolicyCommand::Select, &session)
+            .unwrap()
+            .policy_ids(),
+        vec![1]
+    );
+
+    let owner = PolicySession {
+        is_owner: true,
+        ..session.clone()
+    };
+    assert!(catalog
+        .resolve_for("orders", PolicyCommand::Select, &owner)
+        .unwrap()
+        .is_empty());
+
+    let disabled = PolicySession {
+        row_security_enabled: false,
+        ..session
+    };
+    assert!(catalog
+        .resolve_for("orders", PolicyCommand::Select, &disabled)
+        .is_err());
+}

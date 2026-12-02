@@ -1,5 +1,6 @@
 use dendro_ir::cascades_rules::{
-    default_implementation_rules, with_enforcement, with_normalization, with_pushdown,
+    default_implementation_rules, with_enforcement, with_exploration, with_normalization,
+    with_pushdown,
 };
 use dendro_ir::memo::{
     Cost, Distribution, LogicalProperties, Memo, MemoExpr, OpKind, PhysicalProperties, SortKey,
@@ -162,6 +163,35 @@ fn filter_into_scan_creates_predicate_scan() {
                 let expression = memo.expr(*expr);
                 expression.op == OpKind::Scan
                     && expression.payload.get("pred").map(String::as_str) == Some("x > 0")
+            })
+    });
+    assert!(found);
+}
+
+#[test]
+fn join_commute_swaps_children_and_pairs() {
+    let mut memo = Memo::new();
+    let left = memo.add_group(LogicalProperties::new(vec![Type::I64]));
+    let right = memo.add_group(LogicalProperties::new(vec![Type::I64]));
+    memo.add_expr(left, MemoExpr::logical(OpKind::Scan, vec![]));
+    memo.add_expr(right, MemoExpr::logical(OpKind::Scan, vec![]));
+    let join = memo.add_group(LogicalProperties::new(vec![Type::I64, Type::I64]));
+    memo.add_expr(
+        join,
+        MemoExpr::logical(OpKind::Join, vec![left, right]).with_payload("pairs", "0,1"),
+    );
+
+    let cascades = with_exploration();
+    cascades.optimize(&mut memo, join).unwrap();
+    let found = (0..memo.group_count()).any(|group| {
+        memo.group(dendro_ir::memo::GroupId(group as u32))
+            .exprs
+            .iter()
+            .any(|expr| {
+                let expression = memo.expr(*expr);
+                expression.op == OpKind::Join
+                    && expression.children == vec![right, left]
+                    && expression.payload.get("pairs").map(String::as_str) == Some("1,0")
             })
     });
     assert!(found);

@@ -161,6 +161,21 @@ impl PolicyCatalog {
     /// PostgreSQL-style eligibility: disabled RLS is exempt; owner is exempt
     /// unless FORCE; BYPASSRLS is exempt; row_security=off is an error when RLS
     /// would otherwise apply.
+    pub fn resolve_for(
+        &self,
+        table: &str,
+        command: PolicyCommand,
+        session: &PolicySession,
+    ) -> Result<ResolvedPolicies<'_>, String> {
+        match self.decide(table, session) {
+            RlsDecision::Exempt => Ok(ResolvedPolicies::default()),
+            RlsDecision::Error => Err(format!(
+                "row-level security is enforced but row_security is off for {table}"
+            )),
+            RlsDecision::Apply => Ok(self.resolve(table, command, &session.role)),
+        }
+    }
+
     pub fn decide(&self, table: &str, session: &PolicySession) -> RlsDecision {
         let Some(security) = self.tables.get(table) else {
             return RlsDecision::Exempt;

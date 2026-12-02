@@ -332,15 +332,10 @@ impl Rule for FilterIntoScan {
     }
 
     fn apply(&self, memo: &mut Memo, group: GroupId) -> Result<Vec<GroupId>, String> {
-        let filter = memo
-            .group(group)
-            .exprs
-            .iter()
-            .copied()
-            .find(|expr| {
-                let expression = memo.expr(*expr);
-                !expression.physical && expression.op == OpKind::Filter
-            });
+        let filter = memo.group(group).exprs.iter().copied().find(|expr| {
+            let expression = memo.expr(*expr);
+            !expression.physical && expression.op == OpKind::Filter
+        });
         let Some(filter) = filter else {
             return Ok(Vec::new());
         };
@@ -356,7 +351,12 @@ impl Rule for FilterIntoScan {
         if !has_scan {
             return Ok(Vec::new());
         }
-        let predicate = memo.expr(filter).payload.get("pred").cloned().unwrap_or_default();
+        let predicate = memo
+            .expr(filter)
+            .payload
+            .get("pred")
+            .cloned()
+            .unwrap_or_default();
         let logical = memo.group(group).logical.clone();
         let pushed_group = memo.add_group(logical);
         let mut scan = MemoExpr::logical(OpKind::Scan, Vec::new());
@@ -372,3 +372,66 @@ pub fn with_pushdown() -> Cascades {
     cascades
 }
 
+/// Join commutativity at the memo level. Payload convention:
+/// payload["pairs"] = "left_col,right_col,..."; the new group has swapped
+/// child order and reversed key pairs, with a swapped output schema.
+pub struct JoinCommute;
+
+impl Rule for JoinCommute {
+    fn name(&self) -> &str {
+        "explore-join-commute"
+    }
+
+    fn kind(&self) -> RuleKind {
+        RuleKind::Explore
+    }
+
+    fn apply(&self, memo: &mut Memo, group: GroupId) -> Result<Vec<GroupId>, String> {
+        let join = memo.group(group).exprs.iter().copied().find(|expr| {
+            let expression = memo.expr(*expr);
+            !expression.physical
+                && expression.op == OpKind::Join
+                && !expression.payload.contains_key("commuted")
+        });
+        let Some(join) = join else {
+            return Ok(Vec::new());
+        };
+        let children = memo.expr(join).children.clone();
+        if children.len() != 2 {
+            return Ok(Vec::new());
+        }
+        let left = children[0];
+        let right = children[1];
+        let mut columns = memo.group(right).logical.columns.clone();
+        columns.extend(memo.group(left).logical.columns.iter().cloned());
+        let mut logical = LogicalProperties::new(columns);
+        logical.cardinality = memo.group(group).logical.cardinality;
+        let swapped_group = memo.add_group(logical);
+        let mut expression = MemoExpr::logical(OpKind::Join, vec![right, left]);
+        if let Some(pairs) = memo.expr(join).payload.get("pairs") {
+            let values: Vec<&str> = pairs.split(',').collect();
+            if !values.len().is_multiple_of(2) {
+                return Err("join pairs payload must contain left/right pairs".to_string());
+            }
+            let mut swapped = Vec::with_capacity(values.len());
+            for pair in values.chunks(2) {
+                swapped.push(pair[1]);
+                swapped.push(pair[0]);
+            }
+            expression
+                .payload
+                .insert("pairs".to_string(), swapped.join(","));
+        }
+        expression
+            .payload
+            .insert("commuted".to_string(), "true".to_string());
+        memo.add_expr(swapped_group, expression);
+        Ok(vec![swapped_group])
+    }
+}
+
+pub fn with_exploration() -> Cascades {
+    let mut cascades = with_pushdown();
+    cascades.add_rule(JoinCommute);
+    cascades
+}
