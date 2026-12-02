@@ -119,6 +119,8 @@ pub struct ExchangeClient<T> {
     transport: T,
     max_attempts: usize,
     cancelled: bool,
+    max_in_flight: Option<usize>,
+    in_flight: usize,
 }
 
 impl<T: ExchangeTransport> ExchangeClient<T> {
@@ -127,7 +129,20 @@ impl<T: ExchangeTransport> ExchangeClient<T> {
             transport,
             max_attempts: max_attempts.max(1),
             cancelled: false,
+            max_in_flight: None,
+            in_flight: 0,
         }
+    }
+
+    /// Cap outstanding (sent but not yet received) chunks.  A send beyond the
+    /// cap fails immediately with a backpressure error instead of queueing.
+    pub fn with_max_in_flight(mut self, limit: usize) -> Self {
+        self.max_in_flight = Some(limit.max(1));
+        self
+    }
+
+    pub fn in_flight(&self) -> usize {
+        self.in_flight
     }
 
     pub fn cancel(&mut self) {
@@ -142,10 +157,21 @@ impl<T: ExchangeTransport> ExchangeClient<T> {
         if self.cancelled {
             return Err("exchange: cancelled".to_string());
         }
+        if let Some(limit) = self.max_in_flight {
+            if self.in_flight >= limit {
+                return Err(format!(
+                    "exchange: backpressure: {}/{limit} chunks in flight",
+                    self.in_flight
+                ));
+            }
+        }
         let mut last = None;
         for _ in 0..self.max_attempts {
             match self.transport.send(key, chunk) {
-                Ok(bytes) => return Ok(bytes),
+                Ok(bytes) => {
+                    self.in_flight += 1;
+                    return Ok(bytes);
+                }
                 Err(error) => last = Some(error),
             }
         }
@@ -159,7 +185,12 @@ impl<T: ExchangeTransport> ExchangeClient<T> {
         let mut last = None;
         for _ in 0..self.max_attempts {
             match self.transport.recv(key) {
-                Ok(chunk) => return Ok(chunk),
+                Ok(chunk) => {
+                    if chunk.is_some() {
+                        self.in_flight = self.in_flight.saturating_sub(1);
+                    }
+                    return Ok(chunk);
+                }
                 Err(error) => last = Some(error),
             }
         }

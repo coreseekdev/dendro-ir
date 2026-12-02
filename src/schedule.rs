@@ -52,6 +52,20 @@ impl Schedule {
         Ok(())
     }
 
+    /// Move an already-assigned fragment to another node (failover).
+    pub fn move_fragment(&mut self, fragment: FragmentId, node: NodeId) -> Result<(), String> {
+        if node.0 >= self.node_count {
+            return Err(format!(
+                "schedule: node {node:?} out of range (node_count {})",
+                self.node_count
+            ));
+        }
+        if self.assignments.insert(fragment, node).is_none() {
+            return Err(format!("schedule: fragment {fragment:?} is not assigned"));
+        }
+        Ok(())
+    }
+
     pub fn node(&self, fragment: FragmentId) -> Option<NodeId> {
         self.assignments.get(&fragment).copied()
     }

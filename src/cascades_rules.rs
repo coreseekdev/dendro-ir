@@ -145,19 +145,68 @@ impl Rule for EnforceProperties {
                 OpKind::Exchange
             };
             let rows = memo.group(group).logical.cardinality.unwrap_or(1000.0);
+            // Exchange pays for moving rows over the network; Sort pays CPU and
+            // a spill-sized IO component instead.
+            let cost = if op == OpKind::Exchange {
+                Cost::new(rows, rows * 0.05, 0.0, rows)
+            } else {
+                Cost::new(rows, rows * 0.2, rows * 0.1, 0.0)
+            };
             memo.add_expr(
                 enforcer_group,
-                MemoExpr::physical(
-                    op,
-                    vec![group],
-                    required.clone(),
-                    Cost::new(rows, rows * 0.1, 0.0, 0.0),
-                ),
+                MemoExpr::physical(op, vec![group], required.clone(), cost),
             );
             discovered.push(enforcer_group);
         }
         Ok(discovered)
     }
+}
+
+/// Add an index-scan alternative for logical scans that carry an index hint.
+/// Payload keys: `index` (presence marks the hint), `selectivity` (default 0.1).
+pub struct IndexScan;
+
+impl Rule for IndexScan {
+    fn name(&self) -> &str {
+        "implement-index-scan"
+    }
+
+    fn kind(&self) -> RuleKind {
+        RuleKind::Implement
+    }
+
+    fn apply(&self, memo: &mut Memo, group: GroupId) -> Result<Vec<GroupId>, String> {
+        let logical = memo.group(group).exprs.iter().copied().find(|expr| {
+            let expression = memo.expr(*expr);
+            !expression.physical && expression.op == OpKind::Scan && expression.payload.contains_key("index")
+        });
+        let Some(logical) = logical else {
+            return Ok(Vec::new());
+        };
+        let selectivity = memo
+            .expr(logical)
+            .payload
+            .get("selectivity")
+            .and_then(|value| value.parse::<f64>().ok())
+            .unwrap_or(0.1)
+            .clamp(0.0, 1.0);
+        let rows = memo.group(group).logical.cardinality.unwrap_or(1000.0);
+        let scanned = rows * selectivity;
+        let cost = Cost::new(rows, scanned, scanned * 0.2, 0.0);
+        memo.add_expr(
+            group,
+            MemoExpr::physical(OpKind::Scan, vec![], PhysicalProperties::any(), cost)
+                .with_payload("access", "index"),
+        );
+        Ok(Vec::new())
+    }
+}
+
+/// Default rules plus the index-scan alternative.
+pub fn with_index_scans() -> Cascades {
+    let mut cascades = default_implementation_rules();
+    cascades.add_rule(IndexScan);
+    cascades
 }
 
 pub fn with_enforcement() -> Cascades {

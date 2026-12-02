@@ -174,3 +174,52 @@ fn bounded_optimization_rejects_over_budget() {
     let (mut memo, cascades, root) = build();
     assert!(cascades.optimize_bounded(&mut memo, root, 0.5).is_err());
 }
+#[test]
+fn branch_and_bound_prunes_against_the_incumbent() {
+    struct DiamondRule;
+
+    impl Rule for DiamondRule {
+        fn name(&self) -> &str {
+            "diamond"
+        }
+        fn kind(&self) -> RuleKind {
+            RuleKind::Explore
+        }
+        fn apply(&self, memo: &mut Memo, group: GroupId) -> Result<Vec<GroupId>, String> {
+            let mut discovered = Vec::new();
+            memo.add_expr(
+                group,
+                MemoExpr::physical(
+                    OpKind::Scan,
+                    vec![],
+                    PhysicalProperties::any(),
+                    Cost::new(100.0, 2.0, 1.0, 0.0),
+                ),
+            );
+            if group == GroupId(0) {
+                let child = memo.add_group(LogicalProperties::new(vec![Type::I64]));
+                memo.add_expr(
+                    child,
+                    MemoExpr::physical(
+                        OpKind::RemoteScan,
+                        vec![],
+                        PhysicalProperties::any(),
+                        Cost::new(100.0, 500.0, 1.0, 0.0),
+                    ),
+                );
+                memo.add_expr(group, MemoExpr::logical(OpKind::Filter, vec![child]));
+                discovered.push(child);
+            }
+            Ok(discovered)
+        }
+    }
+
+    let mut memo = Memo::new();
+    let root = memo.add_group(LogicalProperties::new(vec![Type::I64]));
+    let mut cascades = Cascades::new();
+    cascades.add_rule(DiamondRule);
+    let stats = cascades.optimize_with_bound(&mut memo, root, None).unwrap();
+    assert_eq!(stats.root_cost, Some(3.0));
+    assert_eq!(stats.groups_pruned, 1);
+}
+

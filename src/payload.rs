@@ -1,0 +1,162 @@
+//! Typed views over an operator's payload words.
+//!
+//! Payloads travel as `Vec<u32>` so they survive the bitcode round-trip
+//! unchanged; these types give them a checked shape (table, index, key columns
+//! and key ranges for scans).  Aggregates already use their own payload layout
+//! in the VM.
+
+/// One end of a key range.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Bound {
+    Unbounded,
+    Inclusive(i64),
+    Exclusive(i64),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct KeyRange {
+    pub column: u32,
+    pub lower: Bound,
+    pub upper: Bound,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ScanSpec {
+    pub table: u32,
+    pub index: Option<u32>,
+    pub keys: Vec<u32>,
+    pub ranges: Vec<KeyRange>,
+}
+
+const NO_INDEX: u32 = u32::MAX;
+
+impl ScanSpec {
+    pub fn new(table: u32) -> Self {
+        Self {
+            table,
+            ..Self::default()
+        }
+    }
+
+    pub fn with_index(mut self, index: u32) -> Self {
+        self.index = Some(index);
+        self
+    }
+
+    pub fn with_keys(mut self, keys: impl IntoIterator<Item = u32>) -> Self {
+        self.keys = keys.into_iter().collect();
+        self
+    }
+
+    pub fn with_range(mut self, range: KeyRange) -> Self {
+        self.ranges.push(range);
+        self
+    }
+
+    pub fn encode(&self) -> Vec<u32> {
+        let mut out = vec![self.table, self.index.unwrap_or(NO_INDEX)];
+        out.push(self.keys.len() as u32);
+        out.extend(self.keys.iter().copied());
+        out.push(self.ranges.len() as u32);
+        for range in &self.ranges {
+            out.push(range.column);
+            out.push(bound_kind(range.lower));
+            out.push(bound_low(range.lower));
+            out.push(bound_high(range.lower));
+            out.push(bound_kind(range.upper));
+            out.push(bound_low(range.upper));
+            out.push(bound_high(range.upper));
+        }
+        out
+    }
+
+    pub fn decode(payload: &[u32]) -> Result<Self, String> {
+        if payload.len() < 3 {
+            return Err("payload: scan spec truncated".to_string());
+        }
+        let table = payload[0];
+        let index = (payload[1] != NO_INDEX).then_some(payload[1]);
+        let mut cursor = 2usize;
+        let key_count = payload[cursor] as usize;
+        cursor += 1;
+        if cursor + key_count > payload.len() {
+            return Err("payload: scan keys truncated".to_string());
+        }
+        let keys = payload[cursor..cursor + key_count].to_vec();
+        cursor += key_count;
+        if cursor >= payload.len() {
+            return Err("payload: scan ranges truncated".to_string());
+        }
+        let range_count = payload[cursor] as usize;
+        cursor += 1;
+        if cursor + range_count * 7 > payload.len() {
+            return Err("payload: scan ranges truncated".to_string());
+        }
+        let mut ranges = Vec::with_capacity(range_count);
+        for _ in 0..range_count {
+            let column = payload[cursor];
+            let lower = decode_bound(
+                payload[cursor + 1],
+                payload[cursor + 2],
+                payload[cursor + 3],
+            )?;
+            let upper = decode_bound(
+                payload[cursor + 4],
+                payload[cursor + 5],
+                payload[cursor + 6],
+            )?;
+            ranges.push(KeyRange {
+                column,
+                lower,
+                upper,
+            });
+            cursor += 7;
+        }
+        if cursor != payload.len() {
+            return Err("payload: scan spec has trailing words".to_string());
+        }
+        Ok(Self {
+            table,
+            index,
+            keys,
+            ranges,
+        })
+    }
+}
+
+fn bound_kind(bound: Bound) -> u32 {
+    match bound {
+        Bound::Unbounded => 0,
+        Bound::Inclusive(_) => 1,
+        Bound::Exclusive(_) => 2,
+    }
+}
+
+fn bound_low(bound: Bound) -> u32 {
+    match bound {
+        Bound::Unbounded => 0,
+        Bound::Inclusive(value) | Bound::Exclusive(value) => value as u64 as u32,
+    }
+}
+
+fn bound_high(bound: Bound) -> u32 {
+    match bound {
+        Bound::Unbounded => 0,
+        Bound::Inclusive(value) | Bound::Exclusive(value) => (value as u64 >> 32) as u32,
+    }
+}
+
+fn decode_bound(kind: u32, low: u32, high: u32) -> Result<Bound, String> {
+    match kind {
+        0 => Ok(Bound::Unbounded),
+        1 | 2 => {
+            let value = ((high as u64) << 32 | low as u64) as i64;
+            Ok(if kind == 1 {
+                Bound::Inclusive(value)
+            } else {
+                Bound::Exclusive(value)
+            })
+        }
+        other => Err(format!("payload: unknown bound kind {other}")),
+    }
+}

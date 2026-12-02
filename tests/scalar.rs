@@ -19,6 +19,28 @@ fn column_compare_and_return() {
 }
 
 #[test]
+fn filter_column_matches_row_evaluation() {
+    let program = ScalarProgram::new(vec![
+        ScalarStep::Column(0),
+        ScalarStep::Const(Value::Int(2)),
+        ScalarStep::Compare(CompareOp::Ge),
+        ScalarStep::Return,
+    ]);
+    let column = vec![Value::Int(1), Value::Int(2), Value::Null, Value::Int(5)];
+    let keep = program.filter_column(&column).expect("simple compare");
+    assert_eq!(keep, vec![false, true, false, true]);
+    // The vectorised predicate must agree with the row evaluator.
+    for (index, value) in column.iter().enumerate() {
+        let row = [value.clone()];
+        let expected = matches!(program.eval_row(&row, &[]).unwrap(), Value::Bool(true));
+        assert_eq!(keep[index], expected, "row {index}");
+    }
+
+    let complex = ScalarProgram::new(vec![ScalarStep::Not, ScalarStep::Return]);
+    assert!(complex.filter_column(&column).is_none());
+}
+
+#[test]
 fn arithmetic_and_params() {
     let program = ScalarProgram::new(vec![
         ScalarStep::Column(0),

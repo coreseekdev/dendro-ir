@@ -134,6 +134,30 @@ impl ScalarProgram {
         Self { steps, param_slots }
     }
 
+    /// Recognise the `Column(c) <op> Const(v) -> Return` shape used by most
+    /// filters.  The VM evaluates it column-at-a-time instead of materialising
+    /// one row buffer per record.
+    pub fn as_column_compare(&self) -> Option<(u32, &Value, CompareOp)> {
+        match self.steps.as_slice() {
+            [ScalarStep::Column(column), ScalarStep::Const(value), ScalarStep::Compare(op), ScalarStep::Return] => {
+                Some((*column, value, *op))
+            }
+            _ => None,
+        }
+    }
+
+    /// Vectorised predicate over one chunk column.  NULL comparisons are
+    /// treated as false, matching SQL filter semantics.
+    pub fn filter_column(&self, column: &[Value]) -> Option<Vec<bool>> {
+        let (_, constant, op) = self.as_column_compare()?;
+        Some(
+            column
+                .iter()
+                .map(|value| matches!(compare(op, value, constant), Value::Bool(true)))
+                .collect(),
+        )
+    }
+
     pub fn eval_row(&self, row: &[Value], params: &[Value]) -> Result<Value, String> {
         let mut stack: Vec<Value> = Vec::new();
         let mut pc = 0usize;

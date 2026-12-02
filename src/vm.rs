@@ -12,7 +12,8 @@
 use std::collections::{BTreeMap, HashMap};
 
 use crate::exec_plan::{
-    ExecOp, ExecutionPlan, Fragment, FragmentId, Operator, OperatorId, SourceKind,
+    AggregateKind, AggregateMode, ExecOp, ExecutionPlan, Fragment, FragmentId, Operator,
+    OperatorId, SourceKind,
 };
 use crate::scalar::{ScalarProgram, Value};
 
@@ -320,6 +321,15 @@ fn eval_filter(programs: &[ScalarProgram], scalar: u32, chunk: &Chunk) -> Result
     let program = programs
         .get(scalar as usize)
         .ok_or_else(|| format!("vm: missing scalar program {scalar}"))?;
+    // Fast path: evaluate a simple column comparison straight off the column,
+    // without building a row buffer per record.
+    if let Some((column, _, _)) = program.as_column_compare() {
+        if let Some(values) = chunk.column(column as usize) {
+            if let Some(keep) = program.filter_column(values) {
+                return chunk.filter_rows(&keep);
+            }
+        }
+    }
     let mut keep = Vec::with_capacity(chunk.len());
     for index in 0..chunk.len() {
         let row = chunk
@@ -486,22 +496,38 @@ fn eval_operator(
         }
         ExecOp::Aggregate { kind, mode } => {
             let input = single_input(plan, fragment, operator, runtime, cache, max_batches)?;
-            if *kind == crate::exec_plan::AggregateKind::Hash {
-                match mode {
-                    crate::exec_plan::AggregateMode::Complete => {
-                        builtin_hash_aggregate(plan, operator, input)?
-                    }
-                    crate::exec_plan::AggregateMode::Partial1 => {
-                        partial_hash_aggregate(plan, operator, input)?
-                    }
-                    crate::exec_plan::AggregateMode::Final => {
-                        final_hash_aggregate(plan, operator, input)?
-                    }
-                    _ => runtime.aggregate(operator, input)?,
+            match (kind, mode) {
+                (AggregateKind::Hash, AggregateMode::Complete) => {
+                    builtin_hash_aggregate(plan, operator, input)?
                 }
-            } else {
-                runtime.aggregate(operator, input)?
+                (AggregateKind::Hash, AggregateMode::Partial1) => {
+                    partial_hash_aggregate(plan, operator, input)?
+                }
+                (AggregateKind::Hash, AggregateMode::Partial2) => {
+                    merge_partial_aggregate(plan, operator, input)?
+                }
+                (AggregateKind::Hash, AggregateMode::Final) => {
+                    final_hash_aggregate(plan, operator, input)?
+                }
+                (AggregateKind::Hash, AggregateMode::Dedup) => {
+                    dedup_aggregate(plan, operator, input)?
+                }
+                (AggregateKind::Stream, AggregateMode::Complete) => {
+                    stream_aggregate(plan, operator, input)?
+                }
+                _ => runtime.aggregate(operator, input)?,
             }
+        }
+        ExecOp::Exchange(_) => {
+            // Locally, an exchange materialises every input stream; the network
+            // transport is what actually moves rows between fragments.
+            let mut out = Vec::new();
+            for input in &operator.inputs {
+                let chunks =
+                    eval_operator(plan, fragment, input.operator, runtime, cache, max_batches)?;
+                out.extend(chunks);
+            }
+            out
         }
         other => {
             return Err(format!(
@@ -1109,6 +1135,169 @@ fn final_hash_aggregate(
     Ok(vec![Chunk::new(columns)?])
 }
 
+/// Partial2: merge partial1 states by group key, keeping the state layout.
+fn merge_partial_aggregate(
+    _plan: &ExecutionPlan,
+    operator: &Operator,
+    input: Vec<Chunk>,
+) -> Result<Vec<Chunk>, VmError> {
+    let (group_keys, aggs) = aggregate_spec(operator)?;
+    let mut groups: BTreeMap<String, (Vec<Value>, Vec<AggState>)> = BTreeMap::new();
+    let mut saw_row = false;
+    for chunk in &input {
+        for index in 0..chunk.len() {
+            saw_row = true;
+            let row = chunk
+                .row(index)
+                .ok_or_else(|| "vm: row out of range".to_string())?;
+            let key_values = row[..group_keys.len()].to_vec();
+            let key = format!("{key_values:?}");
+            let entry = groups.entry(key).or_insert_with(|| {
+                (
+                    key_values.clone(),
+                    aggs.iter().map(|(func, _)| AggState::new(*func)).collect(),
+                )
+            });
+            let mut offset = group_keys.len();
+            for (state, (func, _)) in entry.1.iter_mut().zip(aggs.iter()) {
+                let width = state_width(*func);
+                let other = AggState::from_state_values(*func, &row[offset..offset + width])?;
+                state.merge(&other);
+                offset += width;
+            }
+        }
+    }
+    if group_keys.is_empty() && !saw_row {
+        groups.insert(
+            String::new(),
+            (
+                Vec::new(),
+                aggs.iter().map(|(func, _)| AggState::new(*func)).collect(),
+            ),
+        );
+    }
+    let width: usize = aggs.iter().map(|(func, _)| state_width(*func)).sum();
+    let mut columns: Vec<Vec<Value>> = vec![Vec::new(); group_keys.len() + width];
+    for (key_values, states) in groups.values() {
+        for (index, value) in key_values.iter().enumerate() {
+            columns[index].push(value.clone());
+        }
+        let mut offset = group_keys.len();
+        for state in states {
+            for value in state.to_state_values() {
+                columns[offset].push(value);
+                offset += 1;
+            }
+        }
+    }
+    Ok(vec![Chunk::new(columns)?])
+}
+
+/// Dedup: one row per distinct group key.  Aggregates are not allowed.
+fn dedup_aggregate(
+    plan: &ExecutionPlan,
+    operator: &Operator,
+    input: Vec<Chunk>,
+) -> Result<Vec<Chunk>, VmError> {
+    let (group_keys, aggs) = aggregate_spec(operator)?;
+    if !aggs.is_empty() {
+        return Err("vm: dedup aggregate cannot carry aggregate functions".to_string());
+    }
+    let mut keys: BTreeMap<String, Vec<Value>> = BTreeMap::new();
+    for chunk in &input {
+        for index in 0..chunk.len() {
+            let row = chunk
+                .row(index)
+                .ok_or_else(|| "vm: row out of range".to_string())?;
+            let key_values = eval_programs(&plan.scalar_programs, &group_keys, &row)?;
+            keys.entry(format!("{key_values:?}"))
+                .or_insert(key_values);
+        }
+    }
+    let mut columns: Vec<Vec<Value>> = vec![Vec::new(); group_keys.len()];
+    for values in keys.values() {
+        for (index, value) in values.iter().enumerate() {
+            columns[index].push(value.clone());
+        }
+    }
+    Ok(vec![Chunk::new(columns)?])
+}
+
+/// Stream aggregate: input must already be ordered by the group key.
+fn stream_aggregate(
+    plan: &ExecutionPlan,
+    operator: &Operator,
+    input: Vec<Chunk>,
+) -> Result<Vec<Chunk>, VmError> {
+    let (group_keys, aggs) = aggregate_spec(operator)?;
+    let mut columns: Vec<Vec<Value>> = vec![Vec::new(); group_keys.len() + aggs.len()];
+    let mut current: Option<(String, Vec<Value>, Vec<AggState>)> = None;
+    let mut saw_row = false;
+
+    fn flush(
+        current: Option<(String, Vec<Value>, Vec<AggState>)>,
+        group_keys: usize,
+        columns: &mut [Vec<Value>],
+    ) {
+        if let Some((_, key_values, states)) = current {
+            for (index, value) in key_values.iter().enumerate() {
+                columns[index].push(value.clone());
+            }
+            for (index, state) in states.iter().enumerate() {
+                columns[group_keys + index].push(state.finish());
+            }
+        }
+    }
+
+    for chunk in &input {
+        for index in 0..chunk.len() {
+            saw_row = true;
+            let row = chunk
+                .row(index)
+                .ok_or_else(|| "vm: row out of range".to_string())?;
+            let key_values = eval_programs(&plan.scalar_programs, &group_keys, &row)?;
+            let key = format!("{key_values:?}");
+            if let Some((_, previous_values, _)) = &current {
+                if previous_values != &key_values {
+                    let ordered = previous_values.iter().zip(key_values.iter()).all(|(left, right)| {
+                        compare_values(left, right) != std::cmp::Ordering::Greater
+                    });
+                    if !ordered {
+                        return Err(
+                            "vm: stream aggregate requires input ordered by group key"
+                                .to_string(),
+                        );
+                    }
+                    flush(current.take(), group_keys.len(), &mut columns);
+                }
+            }
+            let entry = current.get_or_insert_with(|| {
+                (
+                    key.clone(),
+                    key_values.clone(),
+                    aggs.iter().map(|(func, _)| AggState::new(*func)).collect(),
+                )
+            });
+            for (state, (_, arg)) in entry.2.iter_mut().zip(aggs.iter()) {
+                let value = match arg {
+                    Some(scalar) => eval_program(&plan.scalar_programs, *scalar, &row)?,
+                    None => Value::Int(1),
+                };
+                state.update(&value);
+            }
+        }
+    }
+    if group_keys.is_empty() && !saw_row {
+        current = Some((
+            String::new(),
+            Vec::new(),
+            aggs.iter().map(|(func, _)| AggState::new(*func)).collect(),
+        ));
+    }
+    flush(current, group_keys.len(), &mut columns);
+    Ok(vec![Chunk::new(columns)?])
+}
+
 impl Vm {
     pub fn execute_to_arrow(
         &self,
@@ -1358,6 +1547,21 @@ fn eval_operator_arrow(
         ExecOp::Aggregate { .. } => {
             let input = single_input_arrow(plan, fragment, operator, runtime, cache, max_batches)?;
             runtime.aggregate(operator, input)?
+        }
+        ExecOp::Exchange(_) => {
+            let mut out = Vec::new();
+            for input in &operator.inputs {
+                let chunks = eval_operator_arrow(
+                    plan,
+                    fragment,
+                    input.operator,
+                    runtime,
+                    cache,
+                    max_batches,
+                )?;
+                out.extend(chunks);
+            }
+            out
         }
         other => {
             return Err(format!(

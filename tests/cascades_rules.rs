@@ -1,6 +1,6 @@
 use dendro_ir::cascades_rules::{
-    default_implementation_rules, with_enforcement, with_exploration, with_normalization,
-    with_pushdown,
+    default_implementation_rules, with_enforcement, with_exploration, with_index_scans,
+    with_normalization, with_pushdown,
 };
 use dendro_ir::memo::{
     Cost, Distribution, LogicalProperties, Memo, MemoExpr, OpKind, PhysicalProperties, SortKey,
@@ -195,4 +195,55 @@ fn join_commute_swaps_children_and_pairs() {
             })
     });
     assert!(found);
+}
+
+#[test]
+fn index_scan_wins_over_full_scan() {
+    let mut memo = Memo::new();
+    let scan = memo.add_group(LogicalProperties::new(vec![Type::I64]).with_cardinality(1000.0));
+    memo.add_expr(
+        scan,
+        MemoExpr::logical(OpKind::Scan, vec![])
+            .with_payload("index", "idx_a")
+            .with_payload("selectivity", "0.05"),
+    );
+    let cascades = with_index_scans();
+    cascades.optimize(&mut memo, scan).unwrap();
+    assert_eq!(memo.best_cost(scan), Some(60.0));
+    let best = memo.group(scan).best.expect("physical scan");
+    assert_eq!(
+        memo.expr(best).payload.get("access").map(String::as_str),
+        Some("index")
+    );
+}
+
+#[test]
+fn exchange_enforcer_charges_network_cost() {
+    let mut memo = Memo::new();
+    let root = memo.add_group(LogicalProperties::new(vec![Type::I64]).with_cardinality(100.0));
+    memo.add_expr(root, MemoExpr::logical(OpKind::Scan, vec![]));
+    memo.add_expr(
+        root,
+        MemoExpr::physical(
+            OpKind::Scan,
+            vec![],
+            PhysicalProperties::any(),
+            Cost::new(100.0, 1.0, 0.0, 0.0),
+        )
+        .with_required(PhysicalProperties::distributed(Distribution::Hash(vec![0]))),
+    );
+    let cascades = with_enforcement();
+    cascades.optimize(&mut memo, root).unwrap();
+
+    let exchange = (0..memo.group_count()).find_map(|group| {
+        memo.group(dendro_ir::memo::GroupId(group as u32))
+            .exprs
+            .iter()
+            .find(|expr| memo.expr(**expr).op == OpKind::Exchange)
+            .copied()
+    });
+    let exchange = exchange.expect("exchange enforcer");
+    let cost = memo.expr(exchange).cost.expect("exchange cost");
+    assert!(cost.network > 0.0, "exchange must charge network: {cost:?}");
+    assert_eq!(cost.network, 100.0);
 }

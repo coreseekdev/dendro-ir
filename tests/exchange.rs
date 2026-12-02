@@ -112,3 +112,20 @@ fn tcp_exchange_roundtrip() {
     assert_eq!(received.to_value_chunk().unwrap(), chunk(9));
     assert!(transport.recv(hub_key).unwrap().is_none());
 }
+#[test]
+fn client_applies_backpressure() {
+    let hub = ExchangeHub::new();
+    let mut transport = ExchangeClient::new(hub, 1).with_max_in_flight(1);
+    let key = key();
+    let arrow = ArrowChunk::from_value_chunk(&chunk(4)).unwrap();
+    transport.send(key, &arrow).unwrap();
+    assert_eq!(transport.in_flight(), 1);
+    let error = transport
+        .send(key, &arrow)
+        .expect_err("second send must be rejected");
+    assert!(error.contains("backpressure"), "{error}");
+    assert!(transport.recv(key).unwrap().is_some());
+    assert_eq!(transport.in_flight(), 0);
+    transport.send(key, &arrow).unwrap();
+}
+

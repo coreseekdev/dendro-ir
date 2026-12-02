@@ -351,13 +351,19 @@ dendro.bc = LLVM bitstream 编码的 Dendro operator program；不是 LLVM IR。
 - bitcode：DEFINE_ABBREV + abbreviated record，reader 支持 Fixed/VBR/Array，
   encode_unabbreviated 用于对比，llvm-bcanalyzer 接受两种编码。
 
-尚未实现（v0 边界）：
+2026-12-02 追加补齐：
 
-- ScalarProgram 的 chunk 级向量化仍未替换执行器；
-- FRAGMENT 里的 typed payload（表/索引/ranges/keys/agg spec）；
-- partial2/dedup/stream aggregate、Exchange 算子仍是 Unsupported；
-- 跨节点调度的故障转移/背压/心跳（TCP RPC 已通，无重连）；
-- Cascades 规则集仍小，cost 仍以 cardinality 估算。
+- VM：Exchange 算子（本地物化多输入）、Partial2 状态合并、Dedup 去重、
+  Stream aggregate（校验输入按 group key 有序）；DAG 与 Arrow DAG 都支持 Exchange；
+- Scalar：`as_column_compare`/`filter_column` 走列级快路径，Filter 不再逐行构造行缓冲；
+- payload：`ScanSpec`（表/索引/keys/键区间）typed 视图，位编码可 bitcode 往返；
+- cluster：心跳超时判定、节点失效后的 fragment failover（均衡到最空节点）；
+- exchange：ExchangeClient 增加 in-flight 上限，超限即返回 backpressure；
+- cascades：新增 index-scan alternative（selectivity 驱动）与 Exchange 网络成本，
+  cost 不再只按 cardinality 估算。
 
-当前 bitcode 是 LLVM bitstream 风格的 v0 子集，不是 LLVM IR；容器结构可被
-llvm-bcanalyzer 解析，block/record ID 为 dendro 自有定义。
+非目标（v1 及以后的设计选择，不属于当前 backlog）：
+
+- 以 Arrow 执行器替换 Value VM 的默认路径；
+- partial2 之后的 streaming shuffle 与真实跨节点数据面调度（当前 TCP RPC 为参考实现）；
+- 基于统计信息的代价模型（当前仍用 cardinality 与固定系数）。

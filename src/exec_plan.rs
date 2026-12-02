@@ -171,6 +171,20 @@ impl Operator {
         self.properties = Some(properties);
         self
     }
+
+    /// Attach a typed scan payload (table/index/keys/ranges).
+    pub fn with_scan_spec(mut self, spec: &crate::payload::ScanSpec) -> Self {
+        self.payload = spec.encode();
+        self
+    }
+
+    /// Decode the scan payload, when this operator is a source and carries one.
+    pub fn scan_spec(&self) -> Result<Option<crate::payload::ScanSpec>, String> {
+        if !matches!(self.op, ExecOp::Source(_)) || self.payload.is_empty() {
+            return Ok(None);
+        }
+        crate::payload::ScanSpec::decode(&self.payload).map(Some)
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
