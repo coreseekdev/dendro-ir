@@ -6,10 +6,14 @@
 //! loop.  The bitcode program is decoded into an ExecutionPlan and executed
 //! through the same path.
 //!
-//! v0 supports a single linear chain: Source -> Filter/Project/Limit -> Sink.
-//! Joins, aggregates, exchanges and multi-input DAGs are explicit errors.
+//! The linear path supports Source -> Filter/Project/Limit -> Sink; the DAG
+//! path adds joins and aggregates through Runtime hooks.
 
-use crate::exec_plan::{ExecOp, ExecutionPlan, FragmentId, Operator, OperatorId, SourceKind};
+use std::collections::BTreeMap;
+
+use crate::exec_plan::{
+    ExecOp, ExecutionPlan, Fragment, FragmentId, Operator, OperatorId, SourceKind,
+};
 use crate::scalar::{ScalarProgram, Value};
 
 pub type VmError = String;
@@ -118,6 +122,23 @@ pub trait Runtime {
     fn open_source(&mut self, operator: &Operator) -> Result<Box<dyn ChunkSource>, VmError>;
     fn filter(&mut self, operator: &Operator, chunk: Chunk) -> Result<Chunk, VmError>;
     fn project(&mut self, operator: &Operator, chunk: Chunk) -> Result<Chunk, VmError>;
+
+    fn join(
+        &mut self,
+        _operator: &Operator,
+        _left: Vec<Chunk>,
+        _right: Vec<Chunk>,
+    ) -> Result<Vec<Chunk>, VmError> {
+        Err("vm: runtime does not implement join".to_string())
+    }
+
+    fn aggregate(
+        &mut self,
+        _operator: &Operator,
+        _input: Vec<Chunk>,
+    ) -> Result<Vec<Chunk>, VmError> {
+        Err("vm: runtime does not implement aggregate".to_string())
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -315,4 +336,170 @@ fn eval_project(
         columns.push(column);
     }
     Chunk::new(columns)
+}
+
+impl Vm {
+    /// Execute a fragment as a DAG, materializing each operator output.  This is
+    /// the reference path for multi-input operators; it is deliberately not
+    /// streaming across joins yet.
+    pub fn execute_dag(
+        &self,
+        plan: &ExecutionPlan,
+        fragment_id: FragmentId,
+        runtime: &mut dyn Runtime,
+        sink: &mut dyn Sink,
+    ) -> Result<VmStats, VmError> {
+        plan.validate()?;
+        let fragment = plan.fragment(fragment_id);
+        if fragment.sinks.len() != 1 {
+            return Err(format!(
+                "vm: fragment {:?} must have exactly one sink",
+                fragment_id
+            ));
+        }
+        let mut cache = BTreeMap::new();
+        let chunks = eval_operator(
+            plan,
+            fragment,
+            fragment.sinks[0],
+            runtime,
+            &mut cache,
+            self.max_batches,
+        )?;
+        let mut stats = VmStats::default();
+        for chunk in chunks {
+            stats.batches += 1;
+            stats.rows += chunk.len();
+            if sink.push(chunk)? == FlowControl::Stop {
+                break;
+            }
+        }
+        Ok(stats)
+    }
+}
+
+fn eval_operator(
+    plan: &ExecutionPlan,
+    fragment: &Fragment,
+    operator_id: OperatorId,
+    runtime: &mut dyn Runtime,
+    cache: &mut BTreeMap<OperatorId, Vec<Chunk>>,
+    max_batches: Option<usize>,
+) -> Result<Vec<Chunk>, VmError> {
+    if let Some(chunks) = cache.get(&operator_id) {
+        return Ok(chunks.clone());
+    }
+    let operator = fragment.operator(operator_id);
+    let chunks = match &operator.op {
+        ExecOp::Source(_) => {
+            let mut source = runtime.open_source(operator)?;
+            let mut chunks = Vec::new();
+            while let Some(chunk) = source.next()? {
+                if let Some(max) = max_batches {
+                    if chunks.len() >= max {
+                        return Err(format!("vm: exceeded {max} batches"));
+                    }
+                }
+                chunks.push(chunk);
+            }
+            chunks
+        }
+        ExecOp::Sink(_) => {
+            if operator.inputs.len() != 1 {
+                return Err("vm: sink must have one input".to_string());
+            }
+            eval_operator(
+                plan,
+                fragment,
+                operator.inputs[0].operator,
+                runtime,
+                cache,
+                max_batches,
+            )?
+        }
+        ExecOp::Filter | ExecOp::PolicyFilter(_) => {
+            let input = single_input(plan, fragment, operator, runtime, cache, max_batches)?;
+            let mut out = Vec::new();
+            for chunk in input {
+                let filtered = if let Some(scalar) = operator.scalars.first() {
+                    eval_filter(&plan.scalar_programs, *scalar, &chunk)?
+                } else {
+                    runtime.filter(operator, chunk)?
+                };
+                out.push(filtered);
+            }
+            out
+        }
+        ExecOp::Project => {
+            let input = single_input(plan, fragment, operator, runtime, cache, max_batches)?;
+            let mut out = Vec::new();
+            for chunk in input {
+                out.push(if !operator.scalars.is_empty() {
+                    eval_project(&plan.scalar_programs, &operator.scalars, &chunk)?
+                } else {
+                    runtime.project(operator, chunk)?
+                });
+            }
+            out
+        }
+        ExecOp::Limit => single_input(plan, fragment, operator, runtime, cache, max_batches)?,
+        ExecOp::Join(_) => {
+            if operator.inputs.len() != 2 {
+                return Err("vm: join requires two inputs".to_string());
+            }
+            let left = eval_operator(
+                plan,
+                fragment,
+                operator.inputs[0].operator,
+                runtime,
+                cache,
+                max_batches,
+            )?;
+            let right = eval_operator(
+                plan,
+                fragment,
+                operator.inputs[1].operator,
+                runtime,
+                cache,
+                max_batches,
+            )?;
+            runtime.join(operator, left, right)?
+        }
+        ExecOp::Aggregate { .. } => {
+            let input = single_input(plan, fragment, operator, runtime, cache, max_batches)?;
+            runtime.aggregate(operator, input)?
+        }
+        other => {
+            return Err(format!(
+                "vm: operator {:?} is not supported in the DAG VM",
+                other
+            ));
+        }
+    };
+    cache.insert(operator_id, chunks.clone());
+    Ok(chunks)
+}
+
+fn single_input(
+    plan: &ExecutionPlan,
+    fragment: &Fragment,
+    operator: &Operator,
+    runtime: &mut dyn Runtime,
+    cache: &mut BTreeMap<OperatorId, Vec<Chunk>>,
+    max_batches: Option<usize>,
+) -> Result<Vec<Chunk>, VmError> {
+    if operator.inputs.len() != 1 {
+        return Err(format!(
+            "vm: operator {:?} requires exactly one input",
+            operator.id
+        ));
+    }
+    eval_operator(
+        plan,
+        fragment,
+        operator.inputs[0].operator,
+        runtime,
+        cache,
+        max_batches,
+    )
 }
