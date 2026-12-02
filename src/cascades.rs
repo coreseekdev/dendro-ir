@@ -128,6 +128,9 @@ impl Cascades {
         worklist.insert(root);
         queued.insert(root);
         let mut steps = 0usize;
+        // Branch-and-bound incumbent: the cheapest complete root plan found so
+        // far tightens the prune limit as the search proceeds.
+        let mut incumbent = bound;
 
         while let Some(group) = worklist.pop_first() {
             if steps >= self.max_steps {
@@ -141,7 +144,7 @@ impl Cascades {
 
             // Prune before expanding.  Costs are non-negative and additive, so a
             // subtree over budget can never sit under an under-budget root.
-            if let (Some(limit), Some(cost)) = (bound, memo.best_cost(group)) {
+            if let (Some(limit), Some(cost)) = (incumbent, memo.best_cost(group)) {
                 if cost > limit {
                     stats.groups_pruned += 1;
                     continue;
@@ -166,12 +169,16 @@ impl Cascades {
             }
 
             // Refresh bests so parents see real subtree costs and the bound can
-            // prune as soon as a subtree exceeds it.
-            memo.choose_all_best_bounded(bound);
+            // prune as soon as a subtree exceeds it.  Once a complete root plan
+            // exists its cost becomes the new incumbent.
+            memo.choose_all_best_bounded(incumbent);
+            if let Some(cost) = memo.best_cost(root) {
+                incumbent = Some(incumbent.map_or(cost, |limit| limit.min(cost)));
+            }
 
             // Bound check on the group itself: when this subtree is already
             // over budget there is no point exploring its children.
-            if let (Some(limit), Some(cost)) = (bound, memo.best_cost(group)) {
+            if let (Some(limit), Some(cost)) = (incumbent, memo.best_cost(group)) {
                 if cost > limit {
                     stats.groups_pruned += 1;
                     continue;
@@ -185,7 +192,7 @@ impl Cascades {
             }
         }
 
-        memo.choose_all_best_bounded(bound);
+        memo.choose_all_best_bounded(incumbent);
         memo.validate()?;
         stats.root_cost = memo.best_cost(root);
         Ok(stats)

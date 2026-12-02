@@ -170,3 +170,45 @@ fn metadata_annotations_and_policies_round_trip() {
     let decoded = decode(&bytes).unwrap();
     assert_eq!(decoded, program);
 }
+
+#[test]
+fn abbreviations_shrink_the_stream() {
+    use dendro_ir::bitcode::encode_unabbreviated;
+
+    let mut program = BitcodeProgram::new();
+    program.fragments.push(BitcodeFragment {
+        id: 0,
+        operators: (0..64u32)
+            .map(|index| BitcodeOperator {
+                id: index,
+                opcode: Opcode::Filter as u32,
+                inputs: if index == 0 {
+                    Vec::new()
+                } else {
+                    vec![PortRefRecord {
+                        operator: index - 1,
+                        port: 0,
+                    }]
+                },
+                outputs: vec![PortRefRecord {
+                    operator: index,
+                    port: 0,
+                }],
+                payload: vec![index],
+                scalars: Vec::new(),
+            })
+            .collect(),
+    });
+
+    let abbreviated = encode(&program).unwrap();
+    let plain = encode_unabbreviated(&program).unwrap();
+    assert!(
+        abbreviated.len() < plain.len(),
+        "abbreviated {} bytes vs plain {}",
+        abbreviated.len(),
+        plain.len()
+    );
+    assert_eq!(decode(&abbreviated).unwrap(), program);
+    assert_eq!(decode(&plain).unwrap(), program);
+}
+

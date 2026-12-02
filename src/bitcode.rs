@@ -290,6 +290,10 @@ struct BitWriter {
     block_lengths: Vec<usize>,
     code_size: u32,
     code_sizes: Vec<u32>,
+    /// Record code -> abbrev id, per open block.
+    abbrevs: Vec<(u32, u32)>,
+    /// When false every record is written in the general (unabbreviated) form.
+    use_abbrevs: bool,
 }
 
 impl BitWriter {
@@ -300,6 +304,8 @@ impl BitWriter {
             block_lengths: Vec::new(),
             code_size: 2,
             code_sizes: Vec::new(),
+            abbrevs: Vec::new(),
+            use_abbrevs: true,
         }
     }
 
@@ -343,12 +349,42 @@ impl BitWriter {
     }
 
     fn write_record(&mut self, code: u32, operands: &[u32]) {
+        if self.use_abbrevs && self.code_size >= 4 {
+            let id = self.abbrev_for(code);
+            self.write_bits(u64::from(id), self.code_size);
+            self.write_vbr(6, operands.len() as u64);
+            for operand in operands {
+                self.write_vbr(6, u64::from(*operand));
+            }
+            return;
+        }
         self.write_bits(3, self.code_size); // UNABBREV_RECORD
         self.write_vbr(6, u64::from(code));
         self.write_vbr(6, operands.len() as u64);
         for operand in operands {
             self.write_vbr(6, u64::from(*operand));
         }
+    }
+
+    /// Abbreviation id for a record code, defined on first use.  The definition
+    /// is [Literal(code), Array(Vbr6)]: the record code vanishes from every
+    /// record and the operands travel as one length-prefixed VBR6 array.
+    fn abbrev_for(&mut self, code: u32) -> u32 {
+        if let Some((_, id)) = self.abbrevs.iter().find(|(known, _)| *known == code) {
+            return *id;
+        }
+        let id = 4 + self.abbrevs.len() as u32;
+        self.abbrevs.push((code, id));
+        self.write_bits(2, self.code_size); // DEFINE_ABBREV
+        self.write_vbr(5, 3); // operand descriptors
+        self.write_bits(1, 1); // literal code
+        self.write_vbr(8, u64::from(code));
+        self.write_bits(0, 1); // not literal
+        self.write_bits(3, 3); // Array
+        self.write_bits(0, 1); // element is encoded
+        self.write_bits(2, 3); // VBR
+        self.write_vbr(5, 6);
+        id
     }
 
     fn enter_block(&mut self, block_id: u32) {
@@ -366,6 +402,7 @@ impl BitWriter {
         self.write_bits(0, self.code_size); // END_BLOCK
         self.align32();
         self.code_size = self.code_sizes.pop().unwrap_or(2);
+        self.abbrevs.clear();
         let position = self.block_lengths.pop().expect("balanced blocks");
         let words = (self.bytes.len() - position - 4) / 4;
         self.bytes[position..position + 4].copy_from_slice(&(words as u32).to_le_bytes());
@@ -376,11 +413,21 @@ impl BitWriter {
 // Bit-level reader
 // ---------------------------------------------------------------------------
 
+#[derive(Clone, Debug)]
+enum AbbrevOp {
+    Literal(u64),
+    Fixed(u32),
+    Vbr(u32),
+    Array(Box<AbbrevOp>),
+}
+
 struct BitReader<'a> {
     bytes: &'a [u8],
     bit: usize,
     code_size: u32,
     code_sizes: Vec<u32>,
+    abbrevs: Vec<Vec<AbbrevOp>>,
+    abbrev_scopes: Vec<Vec<Vec<AbbrevOp>>>,
 }
 
 impl<'a> BitReader<'a> {
@@ -390,6 +437,8 @@ impl<'a> BitReader<'a> {
             bit: 0,
             code_size: 2,
             code_sizes: Vec::new(),
+            abbrevs: Vec::new(),
+            abbrev_scopes: Vec::new(),
         }
     }
 
@@ -435,6 +484,9 @@ impl<'a> BitReader<'a> {
         match abbrev {
             0 => {
                 self.code_size = self.code_sizes.pop().unwrap_or(2);
+                if let Some(scope) = self.abbrev_scopes.pop() {
+                    self.abbrevs = scope;
+                }
                 Ok(None)
             }
             1 => Err("bitcode: nested block not supported in v0".to_string()),
@@ -447,15 +499,105 @@ impl<'a> BitReader<'a> {
                 }
                 Ok(Some((code, operands)))
             }
-            2 => Err("bitcode: abbreviated records not supported in v0".to_string()),
-            other => Err(format!("bitcode: unknown abbrev id {other}")),
+            2 => {
+                self.read_abbrev()?;
+                self.read_record()
+            }
+            other => {
+                let index = (other as usize).checked_sub(4).ok_or_else(|| {
+                    format!("bitcode: unknown abbrev id {other}")
+                })?;
+                let ops = self
+                    .abbrevs
+                    .get(index)
+                    .cloned()
+                    .ok_or_else(|| format!("bitcode: unknown abbrev id {other}"))?;
+                self.read_abbreviated(&ops).map(Some)
+            }
         }
+    }
+
+    fn read_abbrev(&mut self) -> Result<(), String> {
+        let count = self.read_vbr(5)? as usize;
+        let mut ops: Vec<AbbrevOp> = Vec::with_capacity(count);
+        for _ in 0..count {
+            if self.read_bits(1)? != 0 {
+                ops.push(AbbrevOp::Literal(self.read_vbr(8)?));
+                continue;
+            }
+            match self.read_bits(3)? as u32 {
+                1 => ops.push(AbbrevOp::Fixed(self.read_vbr(5)? as u32)),
+                2 => ops.push(AbbrevOp::Vbr(self.read_vbr(5)? as u32)),
+                3 => ops.push(AbbrevOp::Array(Box::new(AbbrevOp::Literal(0)))),
+                other => {
+                    return Err(format!("bitcode: unsupported abbrev encoding {other}"));
+                }
+            }
+        }
+        let mut resolved: Vec<AbbrevOp> = Vec::with_capacity(ops.len());
+        let mut iter = ops.into_iter();
+        while let Some(op) = iter.next() {
+            match op {
+                AbbrevOp::Array(_) => {
+                    let element = iter.next().ok_or_else(|| {
+                        "bitcode: array abbrev without element".to_string()
+                    })?;
+                    match element {
+                        AbbrevOp::Fixed(_) | AbbrevOp::Vbr(_) => {
+                            resolved.push(AbbrevOp::Array(Box::new(element)));
+                        }
+                        _ => return Err("bitcode: invalid array element".to_string()),
+                    }
+                }
+                other => resolved.push(other),
+            }
+        }
+        self.abbrevs.push(resolved);
+        Ok(())
+    }
+
+    fn read_abbreviated(&mut self, ops: &[AbbrevOp]) -> Result<(u32, Vec<u32>), String> {
+        let mut values: Vec<u32> = Vec::new();
+        for op in ops {
+            match op {
+                AbbrevOp::Literal(value) => values.push(*value as u32),
+                AbbrevOp::Fixed(width) => values.push(self.read_bits(*width)? as u32),
+                AbbrevOp::Vbr(width) => values.push(self.read_vbr(*width)? as u32),
+                AbbrevOp::Array(element) => {
+                    let count = self.read_vbr(6)? as usize;
+                    for _ in 0..count {
+                        let value = match &**element {
+                            AbbrevOp::Fixed(width) => self.read_bits(*width)? as u32,
+                            AbbrevOp::Vbr(width) => self.read_vbr(*width)? as u32,
+                            _ => return Err("bitcode: unsupported array element".to_string()),
+                        };
+                        values.push(value);
+                    }
+                }
+            }
+        }
+        if values.is_empty() {
+            return Err("bitcode: abbrev record without code".to_string());
+        }
+        let code = values.remove(0);
+        Ok((code, values))
     }
 }
 
 pub fn encode(program: &BitcodeProgram) -> Result<Vec<u8>, String> {
+    encode_with(program, true)
+}
+
+/// General (unabbreviated) encoding.  Used to measure what abbreviations save
+/// and to cross-check the two encodings decode identically.
+pub fn encode_unabbreviated(program: &BitcodeProgram) -> Result<Vec<u8>, String> {
+    encode_with(program, false)
+}
+
+fn encode_with(program: &BitcodeProgram, use_abbrevs: bool) -> Result<Vec<u8>, String> {
     program.validate()?;
     let mut writer = BitWriter::new();
+    writer.use_abbrevs = use_abbrevs;
     for byte in MAGIC {
         writer.write_bits(u64::from(byte), 8);
     }

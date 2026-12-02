@@ -340,21 +340,24 @@ dendro.bc = LLVM bitstream 编码的 Dendro operator program；不是 LLVM IR。
   键控 FIFO 队列；ExchangeClient 提供 retry/cancel 抽象；
 - tests/memo.rs、tests/exec_plan.rs、tests/bitcode.rs。
 
-尚未实现：
+2026-12-02 补齐的部分：
 
-- ScalarProgram 已有 row evaluator、bitcode 编码和 VM 直接求值；chunk 级
-  向量化/Arrow 尚未接；
+- memo：Cost::plus/expr_total_cost/choose_best_bounded，最优计划按整棵子树成本比较；
+- cascades：SearchStats + branch-and-bound，超预算 group 连同子树跳过；
+- rls.rs：绑定期注入 PolicyFilter（permissive OR / restrictive AND），默认拒绝，
+  改写 sinks/consumers/exchange，plan 可 bitcode 往返并由 VM 执行；
+- exchange.rs：TcpExchangeServer/TcpExchangeTransport 提供真实网络 RPC；
+- vm.rs：ArrowVm::execute_dag，DAG 的 Join/Aggregate 走 Arrow 路径；
+- bitcode：DEFINE_ABBREV + abbreviated record，reader 支持 Fixed/VBR/Array，
+  encode_unabbreviated 用于对比，llvm-bcanalyzer 接受两种编码。
+
+尚未实现（v0 边界）：
+
+- ScalarProgram 的 chunk 级向量化仍未替换执行器；
 - FRAGMENT 里的 typed payload（表/索引/ranges/keys/agg spec）；
+- partial2/dedup/stream aggregate、Exchange 算子仍是 Unsupported；
+- 跨节点调度的故障转移/背压/心跳（TCP RPC 已通，无重连）；
+- Cascades 规则集仍小，cost 仍以 cardinality 估算。
 
-- operator VM 有线性路径和 DAG 路径；HashJoin/HashAggregate 已内置，
-  complete/partial1/final 可用，partial2/dedup/stream aggregate/Exchange 仍
-  Unsupported；VM 仍用 Value Chunk，Arrow RecordBatch 边界已建立但尚未替换
-  执行器；
-- 跨节点 scheduler/exchange；
-- Cascades 的真实规则集与 cost 传播；
-- RLS 的 catalog 加载与绑定期自动注入尚未实现；当前有 PolicySpec/
-  PolicyCatalog/resolve_for/决策/bitcode/VM 执行面。
-
-当前 bitcode 是“LLVM bitstream 风格”的 v0 子集，不是 LLVM IR；
-尚未与 llvm-bcanalyzer 互操作。后续若要兼容，需要补齐 abbrev 与
-标准 block 规则。
+当前 bitcode 是 LLVM bitstream 风格的 v0 子集，不是 LLVM IR；容器结构可被
+llvm-bcanalyzer 解析，block/record ID 为 dendro 自有定义。
