@@ -1,5 +1,8 @@
 use dendro_ir::arrow_chunk::ArrowChunk;
-use dendro_ir::exchange::{ExchangeClient, ExchangeHub, ExchangeKey, ExchangeTransport};
+use dendro_ir::exchange::{
+    ExchangeClient, ExchangeHub, ExchangeKey, ExchangeTransport, TcpExchangeServer,
+    TcpExchangeTransport,
+};
 use dendro_ir::scalar::Value;
 use dendro_ir::vm::Chunk;
 
@@ -95,4 +98,17 @@ fn client_retries_and_cancels() {
     client.cancel();
     assert!(client.is_cancelled());
     assert!(client.send(hub_key, &arrow).is_err());
+}
+
+#[test]
+fn tcp_exchange_roundtrip() {
+    let server = TcpExchangeServer::start().unwrap();
+    let mut transport = TcpExchangeTransport::new(server.addr());
+    let hub_key = key();
+    let arrow = ArrowChunk::from_value_chunk(&chunk(9)).unwrap();
+    let bytes = transport.send(hub_key, &arrow).unwrap();
+    assert!(bytes > 0);
+    let received = transport.recv(hub_key).unwrap().unwrap();
+    assert_eq!(received.to_value_chunk().unwrap(), chunk(9));
+    assert!(transport.recv(hub_key).unwrap().is_none());
 }

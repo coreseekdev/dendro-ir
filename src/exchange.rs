@@ -6,7 +6,10 @@
 //! message framing and key.
 
 use std::collections::{BTreeMap, VecDeque};
-use std::io::Cursor;
+use std::io::{Cursor, Read, Write};
+use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::sync::{Arc, Mutex};
+use std::thread::{self, JoinHandle};
 
 use arrow_array::RecordBatch;
 use arrow_ipc::reader::StreamReader;
@@ -167,3 +170,152 @@ impl<T: ExchangeTransport> ExchangeClient<T> {
         self.transport
     }
 }
+
+pub struct TcpExchangeServer {
+    addr: SocketAddr,
+    _handle: JoinHandle<()>,
+}
+
+impl TcpExchangeServer {
+    pub fn start() -> Result<Self, String> {
+        let listener =
+            TcpListener::bind("127.0.0.1:0").map_err(|error| format!("exchange tcp bind: {error}"))?;
+        let addr = listener
+            .local_addr()
+            .map_err(|error| format!("exchange tcp addr: {error}"))?;
+        let hub = Arc::new(Mutex::new(ExchangeHub::new()));
+        let handle = thread::spawn(move || {
+            for stream in listener.incoming().flatten() {
+                let hub = Arc::clone(&hub);
+                let _ = handle_tcp(stream, &hub);
+            }
+        });
+        Ok(Self {
+            addr,
+            _handle: handle,
+        })
+    }
+
+    pub fn addr(&self) -> SocketAddr {
+        self.addr
+    }
+}
+
+pub struct TcpExchangeTransport {
+    addr: SocketAddr,
+}
+
+impl TcpExchangeTransport {
+    pub fn new(addr: SocketAddr) -> Self {
+        Self { addr }
+    }
+}
+
+impl ExchangeTransport for TcpExchangeTransport {
+    fn send(&mut self, key: ExchangeKey, chunk: &ArrowChunk) -> Result<usize, String> {
+        let bytes = encode_batch(chunk.batch())?;
+        let response = request(self.addr, 0, key, &bytes)?;
+        if response.0 != 0 {
+            return Err(String::from_utf8_lossy(&response.1).into_owned());
+        }
+        Ok(bytes.len())
+    }
+
+    fn recv(&mut self, key: ExchangeKey) -> Result<Option<ArrowChunk>, String> {
+        let response = request(self.addr, 1, key, &[])?;
+        match response.0 {
+            0 => {
+                let batch = decode_batch(&response.1)?;
+                Ok(Some(ArrowChunk::new(batch, None)?))
+            }
+            1 => Ok(None),
+            _ => Err(String::from_utf8_lossy(&response.1).into_owned()),
+        }
+    }
+}
+
+fn handle_tcp(mut stream: TcpStream, hub: &Mutex<ExchangeHub>) -> Result<(), String> {
+    let mut op = [0u8; 1];
+    stream
+        .read_exact(&mut op)
+        .map_err(|error| format!("exchange tcp read op: {error}"))?;
+    let key = read_key(&mut stream)?;
+    let len = read_u32(&mut stream)? as usize;
+    let mut payload = vec![0u8; len];
+    stream
+        .read_exact(&mut payload)
+        .map_err(|error| format!("exchange tcp read payload: {error}"))?;
+    let result = match op[0] {
+        0 => {
+            let batch = decode_batch(&payload)?;
+            let chunk = ArrowChunk::new(batch, None)?;
+            let mut hub = hub.lock().map_err(|_| "exchange tcp lock".to_string())?;
+            hub.send(key, &chunk)?;
+            Ok((0u8, Vec::new()))
+        }
+        1 => {
+            let mut hub = hub.lock().map_err(|_| "exchange tcp lock".to_string())?;
+            match hub.recv(key)? {
+                Some(chunk) => Ok((0u8, encode_batch(chunk.batch())?)),
+                None => Ok((1u8, Vec::new())),
+            }
+        }
+        other => Err(format!("exchange tcp unknown op {other}")),
+    };
+    let (status, bytes) = match result {
+        Ok(value) => value,
+        Err(error) => (2u8, error.into_bytes()),
+    };
+    stream
+        .write_all(&[status])
+        .and_then(|_| stream.write_all(&(bytes.len() as u32).to_be_bytes()))
+        .and_then(|_| stream.write_all(&bytes))
+        .map_err(|error| format!("exchange tcp write: {error}"))
+}
+
+fn request(
+    addr: SocketAddr,
+    op: u8,
+    key: ExchangeKey,
+    payload: &[u8],
+) -> Result<(u8, Vec<u8>), String> {
+    let mut stream =
+        TcpStream::connect(addr).map_err(|error| format!("exchange tcp connect: {error}"))?;
+    stream
+        .write_all(&[op])
+        .and_then(|_| stream.write_all(&key.source_fragment.to_be_bytes()))
+        .and_then(|_| stream.write_all(&key.source_operator.to_be_bytes()))
+        .and_then(|_| stream.write_all(&key.target_fragment.to_be_bytes()))
+        .and_then(|_| stream.write_all(&key.target_operator.to_be_bytes()))
+        .and_then(|_| stream.write_all(&(payload.len() as u32).to_be_bytes()))
+        .and_then(|_| stream.write_all(payload))
+        .map_err(|error| format!("exchange tcp request: {error}"))?;
+    let mut status = [0u8; 1];
+    stream
+        .read_exact(&mut status)
+        .map_err(|error| format!("exchange tcp status: {error}"))?;
+    let len = read_u32(&mut stream)? as usize;
+    let mut bytes = vec![0u8; len];
+    stream
+        .read_exact(&mut bytes)
+        .map_err(|error| format!("exchange tcp response: {error}"))?;
+    Ok((status[0], bytes))
+}
+
+fn read_key(stream: &mut TcpStream) -> Result<ExchangeKey, String> {
+    Ok(ExchangeKey::new(
+        read_u32(stream)?,
+        read_u32(stream)?,
+        read_u32(stream)?,
+        read_u32(stream)?,
+    ))
+}
+
+fn read_u32(stream: &mut TcpStream) -> Result<u32, String> {
+    let mut bytes = [0u8; 4];
+    stream
+        .read_exact(&mut bytes)
+        .map_err(|error| format!("exchange tcp read u32: {error}"))?;
+    Ok(u32::from_be_bytes(bytes))
+}
+

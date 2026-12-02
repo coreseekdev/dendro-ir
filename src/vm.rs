@@ -1149,6 +1149,23 @@ pub trait ArrowRuntime {
         operator: &Operator,
         chunk: crate::arrow_chunk::ArrowChunk,
     ) -> Result<crate::arrow_chunk::ArrowChunk, VmError>;
+
+    fn join(
+        &mut self,
+        _operator: &Operator,
+        _left: Vec<crate::arrow_chunk::ArrowChunk>,
+        _right: Vec<crate::arrow_chunk::ArrowChunk>,
+    ) -> Result<Vec<crate::arrow_chunk::ArrowChunk>, VmError> {
+        Err("arrow vm: runtime does not implement join".to_string())
+    }
+
+    fn aggregate(
+        &mut self,
+        _operator: &Operator,
+        _input: Vec<crate::arrow_chunk::ArrowChunk>,
+    ) -> Result<Vec<crate::arrow_chunk::ArrowChunk>, VmError> {
+        Err("arrow vm: runtime does not implement aggregate".to_string())
+    }
 }
 
 #[derive(Default)]
@@ -1225,3 +1242,155 @@ impl ArrowVm {
         Ok(stats)
     }
 }
+
+impl ArrowVm {
+    pub fn execute_dag(
+        &self,
+        plan: &ExecutionPlan,
+        fragment_id: FragmentId,
+        runtime: &mut dyn ArrowRuntime,
+        sink: &mut dyn ArrowSink,
+    ) -> Result<VmStats, VmError> {
+        plan.validate()?;
+        let fragment = plan.fragment(fragment_id);
+        if fragment.sinks.len() != 1 {
+            return Err("arrow vm: fragment must have one sink".to_string());
+        }
+        let mut cache = BTreeMap::new();
+        let chunks = eval_operator_arrow(
+            plan,
+            fragment,
+            fragment.sinks[0],
+            runtime,
+            &mut cache,
+            self.max_batches,
+        )?;
+        let mut stats = VmStats::default();
+        for chunk in chunks {
+            stats.batches += 1;
+            stats.rows += chunk.len();
+            if sink.push(chunk)? == FlowControl::Stop {
+                break;
+            }
+        }
+        Ok(stats)
+    }
+}
+
+fn eval_operator_arrow(
+    plan: &ExecutionPlan,
+    fragment: &Fragment,
+    operator_id: OperatorId,
+    runtime: &mut dyn ArrowRuntime,
+    cache: &mut BTreeMap<OperatorId, Vec<crate::arrow_chunk::ArrowChunk>>,
+    max_batches: Option<usize>,
+) -> Result<Vec<crate::arrow_chunk::ArrowChunk>, VmError> {
+    if let Some(chunks) = cache.get(&operator_id) {
+        return Ok(chunks.clone());
+    }
+    let operator = fragment.operator(operator_id);
+    let chunks = match &operator.op {
+        ExecOp::Source(_) => {
+            let mut source = runtime.open_source(operator)?;
+            let mut chunks = Vec::new();
+            while let Some(chunk) = source.next()? {
+                if let Some(max) = max_batches {
+                    if chunks.len() >= max {
+                        return Err(format!("arrow vm: exceeded {max} batches"));
+                    }
+                }
+                chunks.push(chunk);
+            }
+            chunks
+        }
+        ExecOp::Sink(_) => {
+            if operator.inputs.len() != 1 {
+                return Err("arrow vm: sink must have one input".to_string());
+            }
+            eval_operator_arrow(
+                plan,
+                fragment,
+                operator.inputs[0].operator,
+                runtime,
+                cache,
+                max_batches,
+            )?
+        }
+        ExecOp::Filter | ExecOp::PolicyFilter(_) => {
+            let input = single_input_arrow(plan, fragment, operator, runtime, cache, max_batches)?;
+            let mut out = Vec::new();
+            for chunk in input {
+                out.push(runtime.filter(operator, chunk)?);
+            }
+            out
+        }
+        ExecOp::Project => {
+            let input = single_input_arrow(plan, fragment, operator, runtime, cache, max_batches)?;
+            let mut out = Vec::new();
+            for chunk in input {
+                out.push(runtime.project(operator, chunk)?);
+            }
+            out
+        }
+        ExecOp::Limit => single_input_arrow(plan, fragment, operator, runtime, cache, max_batches)?,
+        ExecOp::Join(_) => {
+            if operator.inputs.len() != 2 {
+                return Err("arrow vm: join requires two inputs".to_string());
+            }
+            let left = eval_operator_arrow(
+                plan,
+                fragment,
+                operator.inputs[0].operator,
+                runtime,
+                cache,
+                max_batches,
+            )?;
+            let right = eval_operator_arrow(
+                plan,
+                fragment,
+                operator.inputs[1].operator,
+                runtime,
+                cache,
+                max_batches,
+            )?;
+            runtime.join(operator, left, right)?
+        }
+        ExecOp::Aggregate { .. } => {
+            let input = single_input_arrow(plan, fragment, operator, runtime, cache, max_batches)?;
+            runtime.aggregate(operator, input)?
+        }
+        other => {
+            return Err(format!(
+                "arrow vm: operator {:?} is not supported in the Arrow DAG VM",
+                other
+            ));
+        }
+    };
+    cache.insert(operator_id, chunks.clone());
+    Ok(chunks)
+}
+
+fn single_input_arrow(
+    plan: &ExecutionPlan,
+    fragment: &Fragment,
+    operator: &Operator,
+    runtime: &mut dyn ArrowRuntime,
+    cache: &mut BTreeMap<OperatorId, Vec<crate::arrow_chunk::ArrowChunk>>,
+    max_batches: Option<usize>,
+) -> Result<Vec<crate::arrow_chunk::ArrowChunk>, VmError> {
+    if operator.inputs.len() != 1 {
+        return Err(format!(
+            "arrow vm: operator {:?} requires exactly one input",
+            operator.id
+        ));
+    }
+    eval_operator_arrow(
+        plan,
+        fragment,
+        operator.inputs[0].operator,
+        runtime,
+        cache,
+        max_batches,
+    )
+}
+
