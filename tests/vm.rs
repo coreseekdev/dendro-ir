@@ -1,8 +1,9 @@
+use dendro_ir::arrow_chunk::ArrowChunk;
 use dendro_ir::exec_plan::{
     ExecOp, ExecutionPlan, Fragment, FragmentId, Operator, PortRef, SinkKind, SourceKind,
 };
 use dendro_ir::scalar::Value;
-use dendro_ir::vm::{Chunk, ChunkSource, FlowControl, Runtime, Sink, Vm, VmError};
+use dendro_ir::vm::{ArrowSink, Chunk, ChunkSource, FlowControl, Runtime, Sink, Vm, VmError};
 
 struct TestSource {
     chunks: Vec<Chunk>,
@@ -247,4 +248,38 @@ fn vm_applies_policy_filter() {
         .unwrap();
     assert_eq!(stats.rows, 4);
     assert_eq!(sink.chunks.iter().map(Chunk::len).sum::<usize>(), 4);
+}
+
+#[derive(Default)]
+struct CollectArrowSink {
+    chunks: Vec<ArrowChunk>,
+}
+
+impl ArrowSink for CollectArrowSink {
+    fn push(&mut self, chunk: ArrowChunk) -> Result<FlowControl, VmError> {
+        self.chunks.push(chunk);
+        Ok(FlowControl::Continue)
+    }
+}
+
+#[test]
+fn vm_executes_to_arrow_sink() {
+    let plan = plan();
+    let mut runtime = TestRuntime;
+    let mut sink = CollectArrowSink::default();
+    let stats = Vm::new()
+        .execute_to_arrow(&plan, FragmentId(0), &mut runtime, &mut sink)
+        .unwrap();
+    assert_eq!(stats.rows, 4);
+    let rows: Vec<Vec<Value>> = sink
+        .chunks
+        .iter()
+        .flat_map(|chunk| {
+            let values = chunk.to_value_chunk().unwrap();
+            (0..values.len())
+                .map(move |index| values.row(index).unwrap())
+                .collect::<Vec<_>>()
+        })
+        .collect();
+    assert_eq!(rows.len(), 4);
 }

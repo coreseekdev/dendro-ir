@@ -334,9 +334,10 @@ dendro.bc = LLVM bitstream 编码的 Dendro operator program；不是 LLVM IR。
   PolicyFilter；
 - src/schedule.rs：fragment → node 的 round-robin 调度骨架与 exchange 端点校验；
 - src/arrow_chunk.rs：Value Chunk ↔ Arrow RecordBatch 边界，带可选 selection；
-  Bool/Int64/Float64/Utf8/Null 往返；
+  Bool/Int64/Float64/Utf8/Null 往返；VM 提供 ArrowVm 线性执行路径和
+  ArrowSink；
 - src/exchange.rs：ExchangeHub + Arrow IPC stream 编码/解码；fragment/operator
-  键控 FIFO 队列；
+  键控 FIFO 队列；ExchangeClient 提供 retry/cancel 抽象；
 - tests/memo.rs、tests/exec_plan.rs、tests/bitcode.rs。
 
 尚未实现：
@@ -352,7 +353,7 @@ dendro.bc = LLVM bitstream 编码的 Dendro operator program；不是 LLVM IR。
 - 跨节点 scheduler/exchange；
 - Cascades 的真实规则集与 cost 传播；
 - RLS 的 catalog 加载与绑定期自动注入尚未实现；当前有 PolicySpec/
-  PolicyCatalog/决策/bitcode/VM 执行面。
+  PolicyCatalog/resolve_for/决策/bitcode/VM 执行面。
 
 当前 bitcode 是“LLVM bitstream 风格”的 v0 子集，不是 LLVM IR；
 尚未与 llvm-bcanalyzer 互操作。后续若要兼容，需要补齐 abbrev 与

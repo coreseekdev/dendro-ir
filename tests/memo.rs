@@ -156,3 +156,21 @@ fn cascades_rejects_rules_returning_missing_groups() {
     cascades.add_rule(BadRule);
     assert!(cascades.optimize(&mut memo, root).is_err());
 }
+
+#[test]
+fn bounded_optimization_rejects_over_budget() {
+    let build = || {
+        let mut memo = Memo::new();
+        let root = memo.add_group(LogicalProperties::new(vec![Type::I64]));
+        memo.add_expr(root, MemoExpr::logical(OpKind::Scan, vec![]));
+        let mut cascades = Cascades::new();
+        cascades.add_rule(AddPhysicalScan);
+        (memo, cascades, root)
+    };
+
+    let (mut memo, cascades, root) = build();
+    cascades.optimize_bounded(&mut memo, root, 10.0).unwrap();
+
+    let (mut memo, cascades, root) = build();
+    assert!(cascades.optimize_bounded(&mut memo, root, 0.5).is_err());
+}

@@ -118,6 +118,21 @@ pub trait Sink {
     fn push(&mut self, chunk: Chunk) -> Result<FlowControl, VmError>;
 }
 
+pub trait ArrowSink {
+    fn push(&mut self, chunk: crate::arrow_chunk::ArrowChunk) -> Result<FlowControl, VmError>;
+}
+
+struct ArrowSinkAdapter<'a> {
+    sink: &'a mut dyn ArrowSink,
+}
+
+impl Sink for ArrowSinkAdapter<'_> {
+    fn push(&mut self, chunk: Chunk) -> Result<FlowControl, VmError> {
+        let arrow = crate::arrow_chunk::ArrowChunk::from_value_chunk(&chunk)?;
+        self.sink.push(arrow)
+    }
+}
+
 pub trait Runtime {
     fn open_source(&mut self, operator: &Operator) -> Result<Box<dyn ChunkSource>, VmError>;
     fn filter(&mut self, operator: &Operator, chunk: Chunk) -> Result<Chunk, VmError>;
@@ -1092,4 +1107,121 @@ fn final_hash_aggregate(
         }
     }
     Ok(vec![Chunk::new(columns)?])
+}
+
+impl Vm {
+    pub fn execute_to_arrow(
+        &self,
+        plan: &ExecutionPlan,
+        fragment_id: FragmentId,
+        runtime: &mut dyn Runtime,
+        sink: &mut dyn ArrowSink,
+    ) -> Result<VmStats, VmError> {
+        let mut adapter = ArrowSinkAdapter { sink };
+        self.execute(plan, fragment_id, runtime, &mut adapter)
+    }
+
+    pub fn execute_dag_to_arrow(
+        &self,
+        plan: &ExecutionPlan,
+        fragment_id: FragmentId,
+        runtime: &mut dyn Runtime,
+        sink: &mut dyn ArrowSink,
+    ) -> Result<VmStats, VmError> {
+        let mut adapter = ArrowSinkAdapter { sink };
+        self.execute_dag(plan, fragment_id, runtime, &mut adapter)
+    }
+}
+
+pub trait ArrowChunkSource {
+    fn next(&mut self) -> Result<Option<crate::arrow_chunk::ArrowChunk>, VmError>;
+}
+
+pub trait ArrowRuntime {
+    fn open_source(&mut self, operator: &Operator) -> Result<Box<dyn ArrowChunkSource>, VmError>;
+    fn filter(
+        &mut self,
+        operator: &Operator,
+        chunk: crate::arrow_chunk::ArrowChunk,
+    ) -> Result<crate::arrow_chunk::ArrowChunk, VmError>;
+    fn project(
+        &mut self,
+        operator: &Operator,
+        chunk: crate::arrow_chunk::ArrowChunk,
+    ) -> Result<crate::arrow_chunk::ArrowChunk, VmError>;
+}
+
+#[derive(Default)]
+pub struct ArrowVm {
+    max_batches: Option<usize>,
+}
+
+impl ArrowVm {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn with_max_batches(mut self, max_batches: usize) -> Self {
+        self.max_batches = Some(max_batches);
+        self
+    }
+
+    pub fn execute(
+        &self,
+        plan: &ExecutionPlan,
+        fragment_id: FragmentId,
+        runtime: &mut dyn ArrowRuntime,
+        sink: &mut dyn ArrowSink,
+    ) -> Result<VmStats, VmError> {
+        plan.validate()?;
+        let fragment = plan.fragment(fragment_id);
+        if fragment.sinks.len() != 1 {
+            return Err("arrow vm: fragment must have one sink".to_string());
+        }
+        let mut chain = linear_chain(fragment, fragment.sinks[0])?;
+        let _sink = chain
+            .pop()
+            .ok_or_else(|| "arrow vm: empty chain".to_string())?;
+        let source = chain
+            .first()
+            .ok_or_else(|| "arrow vm: empty chain".to_string())?;
+        let source_operator = fragment.operator(*source);
+        if !matches!(source_operator.op, ExecOp::Source(_)) {
+            return Err("arrow vm: chain does not start at Source".to_string());
+        }
+        let mut source = runtime.open_source(source_operator)?;
+        let mut stats = VmStats::default();
+        while let Some(chunk) = source.next()? {
+            if let Some(max) = self.max_batches {
+                if stats.batches >= max {
+                    return Err(format!("arrow vm: exceeded {max} batches"));
+                }
+            }
+            stats.batches += 1;
+            stats.rows += chunk.len();
+            let mut current = chunk;
+            for operator_id in chain.iter().skip(1) {
+                let operator = fragment.operator(*operator_id);
+                match &operator.op {
+                    ExecOp::Filter | ExecOp::PolicyFilter(_) => {
+                        current = runtime.filter(operator, current)?;
+                    }
+                    ExecOp::Project => {
+                        current = runtime.project(operator, current)?;
+                    }
+                    ExecOp::Limit => {}
+                    other => {
+                        return Err(format!(
+                            "arrow vm: operator {:?} is not supported in the linear Arrow VM",
+                            other
+                        ));
+                    }
+                }
+            }
+            if sink.push(current)? == FlowControl::Stop {
+                break;
+            }
+        }
+        Ok(stats)
+    }
 }

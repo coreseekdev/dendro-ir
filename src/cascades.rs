@@ -103,6 +103,24 @@ impl Cascades {
         memo.validate()
     }
 
+    /// Run the normal search, then enforce a hard cost budget on the root.
+    /// This is a reference branch-and-bound gate, not a full search prune.
+    pub fn optimize_bounded(
+        &self,
+        memo: &mut Memo,
+        root: GroupId,
+        max_cost: f64,
+    ) -> Result<(), String> {
+        self.optimize(memo, root)?;
+        match memo.best_cost(root) {
+            Some(cost) if cost <= max_cost => Ok(()),
+            Some(cost) => Err(format!(
+                "cascades: best cost {cost} exceeds bound {max_cost}"
+            )),
+            None => Err("cascades: no physical plan within bound".to_string()),
+        }
+    }
+
     pub fn rule_names(&self) -> Vec<&str> {
         self.rules.iter().map(|rule| rule.name()).collect()
     }

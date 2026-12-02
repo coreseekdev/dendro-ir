@@ -331,6 +331,13 @@ impl Memo {
         }
     }
 
+    pub fn best_cost(&self, group: GroupId) -> Option<f64> {
+        self.groups[group.0 as usize]
+            .best
+            .and_then(|best| self.exprs[best.0 as usize].cost)
+            .map(Cost::total)
+    }
+
     pub fn group(&self, id: GroupId) -> &Group {
         &self.groups[id.0 as usize]
     }

@@ -96,3 +96,74 @@ pub fn decode_batch(bytes: &[u8]) -> Result<RecordBatch, String> {
         .ok_or_else(|| "exchange: empty IPC stream".to_string())?
         .map_err(|error| format!("exchange: read: {error}"))
 }
+
+pub trait ExchangeTransport {
+    fn send(&mut self, key: ExchangeKey, chunk: &ArrowChunk) -> Result<usize, String>;
+    fn recv(&mut self, key: ExchangeKey) -> Result<Option<ArrowChunk>, String>;
+}
+
+impl ExchangeTransport for ExchangeHub {
+    fn send(&mut self, key: ExchangeKey, chunk: &ArrowChunk) -> Result<usize, String> {
+        ExchangeHub::send(self, key, chunk)
+    }
+
+    fn recv(&mut self, key: ExchangeKey) -> Result<Option<ArrowChunk>, String> {
+        ExchangeHub::recv(self, key)
+    }
+}
+
+pub struct ExchangeClient<T> {
+    transport: T,
+    max_attempts: usize,
+    cancelled: bool,
+}
+
+impl<T: ExchangeTransport> ExchangeClient<T> {
+    pub fn new(transport: T, max_attempts: usize) -> Self {
+        Self {
+            transport,
+            max_attempts: max_attempts.max(1),
+            cancelled: false,
+        }
+    }
+
+    pub fn cancel(&mut self) {
+        self.cancelled = true;
+    }
+
+    pub fn is_cancelled(&self) -> bool {
+        self.cancelled
+    }
+
+    pub fn send(&mut self, key: ExchangeKey, chunk: &ArrowChunk) -> Result<usize, String> {
+        if self.cancelled {
+            return Err("exchange: cancelled".to_string());
+        }
+        let mut last = None;
+        for _ in 0..self.max_attempts {
+            match self.transport.send(key, chunk) {
+                Ok(bytes) => return Ok(bytes),
+                Err(error) => last = Some(error),
+            }
+        }
+        Err(last.unwrap_or_else(|| "exchange: send failed".to_string()))
+    }
+
+    pub fn recv(&mut self, key: ExchangeKey) -> Result<Option<ArrowChunk>, String> {
+        if self.cancelled {
+            return Err("exchange: cancelled".to_string());
+        }
+        let mut last = None;
+        for _ in 0..self.max_attempts {
+            match self.transport.recv(key) {
+                Ok(chunk) => return Ok(chunk),
+                Err(error) => last = Some(error),
+            }
+        }
+        Err(last.unwrap_or_else(|| "exchange: recv failed".to_string()))
+    }
+
+    pub fn into_inner(self) -> T {
+        self.transport
+    }
+}

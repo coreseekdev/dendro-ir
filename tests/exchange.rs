@@ -1,5 +1,5 @@
 use dendro_ir::arrow_chunk::ArrowChunk;
-use dendro_ir::exchange::{ExchangeHub, ExchangeKey};
+use dendro_ir::exchange::{ExchangeClient, ExchangeHub, ExchangeKey, ExchangeTransport};
 use dendro_ir::scalar::Value;
 use dendro_ir::vm::Chunk;
 
@@ -57,4 +57,42 @@ fn exchange_preserves_fifo_order() {
             .unwrap(),
         chunk(2)
     );
+}
+
+struct FlakyTransport {
+    hub: ExchangeHub,
+    failures: usize,
+}
+
+impl ExchangeTransport for FlakyTransport {
+    fn send(&mut self, key: ExchangeKey, chunk: &ArrowChunk) -> Result<usize, String> {
+        if self.failures > 0 {
+            self.failures -= 1;
+            return Err("transient send failure".to_string());
+        }
+        self.hub.send(key, chunk)
+    }
+
+    fn recv(&mut self, key: ExchangeKey) -> Result<Option<ArrowChunk>, String> {
+        self.hub.recv(key)
+    }
+}
+
+#[test]
+fn client_retries_and_cancels() {
+    let hub_key = key();
+    let mut client = ExchangeClient::new(
+        FlakyTransport {
+            hub: ExchangeHub::new(),
+            failures: 2,
+        },
+        3,
+    );
+    let arrow = ArrowChunk::from_value_chunk(&chunk(7)).unwrap();
+    assert!(client.send(hub_key, &arrow).is_ok());
+    assert!(client.recv(hub_key).unwrap().is_some());
+
+    client.cancel();
+    assert!(client.is_cancelled());
+    assert!(client.send(hub_key, &arrow).is_err());
 }

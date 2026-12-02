@@ -286,6 +286,8 @@ struct BitWriter {
     bytes: Vec<u8>,
     bit: usize,
     block_lengths: Vec<usize>,
+    code_size: u32,
+    code_sizes: Vec<u32>,
 }
 
 impl BitWriter {
@@ -294,6 +296,8 @@ impl BitWriter {
             bytes: Vec::new(),
             bit: 0,
             block_lengths: Vec::new(),
+            code_size: 2,
+            code_sizes: Vec::new(),
         }
     }
 
@@ -337,7 +341,7 @@ impl BitWriter {
     }
 
     fn write_record(&mut self, code: u32, operands: &[u32]) {
-        self.write_bits(3, 2); // UNABBREV_RECORD
+        self.write_bits(3, self.code_size); // UNABBREV_RECORD
         self.write_vbr(6, u64::from(code));
         self.write_vbr(6, operands.len() as u64);
         for operand in operands {
@@ -346,17 +350,20 @@ impl BitWriter {
     }
 
     fn enter_block(&mut self, block_id: u32) {
-        self.write_bits(1, 2); // ENTER_SUBBLOCK
+        self.write_bits(1, self.code_size); // ENTER_SUBBLOCK
         self.write_vbr(8, u64::from(block_id));
-        self.write_vbr(4, 0); // new code length
+        self.write_vbr(4, 4); // new code length (abbrev id width)
+        self.code_sizes.push(self.code_size);
+        self.code_size = 4;
         self.align32();
         self.block_lengths.push(self.bytes.len());
         self.write_bits(0, 32); // placeholder
     }
 
     fn end_block(&mut self) {
-        self.write_bits(0, 2); // END_BLOCK
+        self.write_bits(0, self.code_size); // END_BLOCK
         self.align32();
+        self.code_size = self.code_sizes.pop().unwrap_or(2);
         let position = self.block_lengths.pop().expect("balanced blocks");
         let words = (self.bytes.len() - position - 4) / 4;
         self.bytes[position..position + 4].copy_from_slice(&(words as u32).to_le_bytes());
@@ -370,11 +377,18 @@ impl BitWriter {
 struct BitReader<'a> {
     bytes: &'a [u8],
     bit: usize,
+    code_size: u32,
+    code_sizes: Vec<u32>,
 }
 
 impl<'a> BitReader<'a> {
     fn new(bytes: &'a [u8]) -> Self {
-        Self { bytes, bit: 0 }
+        Self {
+            bytes,
+            bit: 0,
+            code_size: 2,
+            code_sizes: Vec::new(),
+        }
     }
 
     fn read_bits(&mut self, width: u32) -> Result<u64, String> {
@@ -415,9 +429,12 @@ impl<'a> BitReader<'a> {
     }
 
     fn read_record(&mut self) -> Result<Option<(u32, Vec<u32>)>, String> {
-        let abbrev = self.read_bits(2)?;
+        let abbrev = self.read_bits(self.code_size)?;
         match abbrev {
-            0 => Ok(None),
+            0 => {
+                self.code_size = self.code_sizes.pop().unwrap_or(2);
+                Ok(None)
+            }
             1 => Err("bitcode: nested block not supported in v0".to_string()),
             3 => {
                 let code = self.read_vbr(6)? as u32;
@@ -530,6 +547,8 @@ pub fn decode(bytes: &[u8]) -> Result<BitcodeProgram, String> {
         return Err(format!("bitcode: unexpected root block {block_id}"));
     }
     let _code_len = reader.read_vbr(4)?;
+    reader.code_sizes.push(reader.code_size);
+    reader.code_size = 4;
     reader.align32();
     let _length_words = reader.read_bits(32)?;
 
