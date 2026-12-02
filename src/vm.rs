@@ -469,9 +469,15 @@ fn eval_operator(
                 runtime.join(operator, left, right)?
             }
         }
-        ExecOp::Aggregate { .. } => {
+        ExecOp::Aggregate { kind, mode } => {
             let input = single_input(plan, fragment, operator, runtime, cache, max_batches)?;
-            runtime.aggregate(operator, input)?
+            if *kind == crate::exec_plan::AggregateKind::Hash
+                && *mode == crate::exec_plan::AggregateMode::Complete
+            {
+                builtin_hash_aggregate(plan, operator, input)?
+            } else {
+                runtime.aggregate(operator, input)?
+            }
         }
         other => {
             return Err(format!(
@@ -572,4 +578,267 @@ fn row_key(row: &[Value], indices: impl Iterator<Item = usize>) -> Result<String
         key.push('|');
     }
     Ok(key)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AggFunc {
+    Count,
+    Sum,
+    Min,
+    Max,
+    Avg,
+}
+
+impl AggFunc {
+    fn from_u32(value: u32) -> Result<Self, VmError> {
+        match value {
+            0 => Ok(Self::Count),
+            1 => Ok(Self::Sum),
+            2 => Ok(Self::Min),
+            3 => Ok(Self::Max),
+            4 => Ok(Self::Avg),
+            other => Err(format!("vm: unknown aggregate function {other}")),
+        }
+    }
+}
+
+enum AggState {
+    Count(i64),
+    Sum {
+        int: i64,
+        float: f64,
+        is_float: bool,
+        seen: bool,
+    },
+    Min(Option<Value>),
+    Max(Option<Value>),
+    Avg {
+        sum: f64,
+        count: i64,
+    },
+}
+
+impl AggState {
+    fn new(func: AggFunc) -> Self {
+        match func {
+            AggFunc::Count => Self::Count(0),
+            AggFunc::Sum => Self::Sum {
+                int: 0,
+                float: 0.0,
+                is_float: false,
+                seen: false,
+            },
+            AggFunc::Min => Self::Min(None),
+            AggFunc::Max => Self::Max(None),
+            AggFunc::Avg => Self::Avg { sum: 0.0, count: 0 },
+        }
+    }
+
+    fn update(&mut self, value: &Value) {
+        match self {
+            Self::Count(count) => {
+                if !value.is_null() {
+                    *count += 1;
+                }
+            }
+            Self::Sum {
+                int,
+                float,
+                is_float,
+                seen,
+            } => match value {
+                Value::Null => {}
+                Value::Int(value) => {
+                    if *is_float {
+                        *float += *value as f64;
+                    } else {
+                        *int += value;
+                    }
+                    *seen = true;
+                }
+                Value::Float(value) => {
+                    if !*is_float {
+                        *float = *int as f64;
+                        *is_float = true;
+                    }
+                    *float += value;
+                    *seen = true;
+                }
+                _ => {}
+            },
+            Self::Min(current) => {
+                if !value.is_null()
+                    && current
+                        .as_ref()
+                        .is_none_or(|existing| compare_values(value, existing).is_lt())
+                {
+                    *current = Some(value.clone());
+                }
+            }
+            Self::Max(current) => {
+                if !value.is_null()
+                    && current
+                        .as_ref()
+                        .is_none_or(|existing| compare_values(value, existing).is_gt())
+                {
+                    *current = Some(value.clone());
+                }
+            }
+            Self::Avg { sum, count } => match value {
+                Value::Null => {}
+                Value::Int(value) => {
+                    *sum += *value as f64;
+                    *count += 1;
+                }
+                Value::Float(value) => {
+                    *sum += value;
+                    *count += 1;
+                }
+                _ => {}
+            },
+        }
+    }
+
+    fn finish(&self) -> Value {
+        match self {
+            Self::Count(count) => Value::Int(*count),
+            Self::Sum {
+                int,
+                float,
+                is_float,
+                seen,
+            } => {
+                if !seen {
+                    Value::Null
+                } else if *is_float {
+                    Value::Float(*float)
+                } else {
+                    Value::Int(*int)
+                }
+            }
+            Self::Min(value) | Self::Max(value) => value.clone().unwrap_or(Value::Null),
+            Self::Avg { sum, count } => {
+                if *count == 0 {
+                    Value::Null
+                } else {
+                    Value::Float(*sum / *count as f64)
+                }
+            }
+        }
+    }
+}
+
+fn compare_values(left: &Value, right: &Value) -> std::cmp::Ordering {
+    match (left, right) {
+        (Value::Int(left), Value::Int(right)) => left.cmp(right),
+        (Value::Float(left), Value::Float(right)) => left.total_cmp(right),
+        (Value::Text(left), Value::Text(right)) => left.cmp(right),
+        _ => std::cmp::Ordering::Equal,
+    }
+}
+
+fn builtin_hash_aggregate(
+    plan: &ExecutionPlan,
+    operator: &Operator,
+    input: Vec<Chunk>,
+) -> Result<Vec<Chunk>, VmError> {
+    let (group_keys, aggs) = aggregate_spec(operator)?;
+    let mut groups: BTreeMap<String, (Vec<Value>, Vec<AggState>)> = BTreeMap::new();
+    let mut saw_row = false;
+    for chunk in &input {
+        for index in 0..chunk.len() {
+            saw_row = true;
+            let row = chunk
+                .row(index)
+                .ok_or_else(|| "vm: row out of range".to_string())?;
+            let key_values = eval_programs(&plan.scalar_programs, &group_keys, &row)?;
+            let key = format!("{key_values:?}");
+            let entry = groups.entry(key).or_insert_with(|| {
+                (
+                    key_values,
+                    aggs.iter().map(|(func, _)| AggState::new(*func)).collect(),
+                )
+            });
+            for (state, (_, arg)) in entry.1.iter_mut().zip(aggs.iter()) {
+                let value = match arg {
+                    Some(scalar) => eval_program(&plan.scalar_programs, *scalar, &row)?,
+                    None => Value::Int(1),
+                };
+                state.update(&value);
+            }
+        }
+    }
+    if group_keys.is_empty() && !saw_row {
+        groups.insert(
+            String::new(),
+            (
+                Vec::new(),
+                aggs.iter().map(|(func, _)| AggState::new(*func)).collect(),
+            ),
+        );
+    }
+    let mut columns: Vec<Vec<Value>> = vec![Vec::new(); group_keys.len() + aggs.len()];
+    for (key_values, states) in groups.values() {
+        for (index, value) in key_values.iter().enumerate() {
+            columns[index].push(value.clone());
+        }
+        for (index, state) in states.iter().enumerate() {
+            columns[group_keys.len() + index].push(state.finish());
+        }
+    }
+    Ok(vec![Chunk::new(columns)?])
+}
+
+type AggSpecs = Vec<(AggFunc, Option<u32>)>;
+
+fn aggregate_spec(operator: &Operator) -> Result<(Vec<u32>, AggSpecs), VmError> {
+    let payload = &operator.payload;
+    if payload.is_empty() {
+        return Err("vm: aggregate payload is empty".to_string());
+    }
+    let group_count = payload[0] as usize;
+    if payload.len() < 1 + group_count + 1 {
+        return Err("vm: aggregate payload truncated".to_string());
+    }
+    let group_keys = payload[1..1 + group_count].to_vec();
+    let mut index = 1 + group_count;
+    let agg_count = payload[index] as usize;
+    index += 1;
+    let mut aggs = Vec::with_capacity(agg_count);
+    for _ in 0..agg_count {
+        if index + 1 >= payload.len() {
+            return Err("vm: aggregate payload truncated".to_string());
+        }
+        let func = AggFunc::from_u32(payload[index])?;
+        let arg = if payload[index + 1] == u32::MAX {
+            None
+        } else {
+            Some(payload[index + 1])
+        };
+        aggs.push((func, arg));
+        index += 2;
+    }
+    if index != payload.len() {
+        return Err("vm: aggregate payload has trailing values".to_string());
+    }
+    Ok((group_keys, aggs))
+}
+
+fn eval_programs(
+    programs: &[ScalarProgram],
+    scalar_ids: &[u32],
+    row: &[Value],
+) -> Result<Vec<Value>, VmError> {
+    let mut values = Vec::with_capacity(scalar_ids.len());
+    for scalar in scalar_ids {
+        values.push(eval_program(programs, *scalar, row)?);
+    }
+    Ok(values)
+}
+
+fn eval_program(programs: &[ScalarProgram], scalar: u32, row: &[Value]) -> Result<Value, VmError> {
+    let program = programs
+        .get(scalar as usize)
+        .ok_or_else(|| format!("vm: missing scalar program {scalar}"))?;
+    program.eval_row(row, &[])
 }

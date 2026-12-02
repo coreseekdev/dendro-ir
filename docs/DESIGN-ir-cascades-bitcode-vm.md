@@ -324,7 +324,7 @@ dendro.bc = LLVM bitstream 编码的 Dendro operator program；不是 LLVM IR。
 - src/scalar.rs：ScalarProgram/ScalarStep/Value，row evaluator（column/const/
   param/compare/arith/not/jump/return）；已编码进 bitcode 的 SCALAR record；
 - src/vm.rs：linear operator VM（Source → Filter/PolicyFilter/Project/Limit →
-  Sink）+ DAG VM（内置 hash join；Aggregate 经 Runtime hook）、Chunk/FlowControl/
+  Sink）+ DAG VM（内置 hash join + hash aggregate）、Chunk/FlowControl/
   Sink/Runtime、bitcode 执行入口；
 - src/policy.rs：PolicyCommand/PolicySpec/PolicyCatalog；按 table/command/role
   解析 permissive/restrictive；RLS policy 可进 ExecutionPlan、bitcode 和 VM
@@ -338,9 +338,9 @@ dendro.bc = LLVM bitstream 编码的 Dendro operator program；不是 LLVM IR。
   向量化/Arrow 尚未接；
 - FRAGMENT 里的 typed payload（表/索引/ranges/keys/agg spec）；
 
-- operator VM 有线性路径和 DAG 路径；HashJoin 已内置，Aggregate 仍由 Runtime
-  hook 提供（参考实现）；Exchange 仍 Unsupported；Chunk 是 Value 列式参考
-  实现，尚未接 Arrow；
+- operator VM 有线性路径和 DAG 路径；HashJoin/HashAggregate 已内置，Stream
+  aggregate/Exchange 仍 Unsupported；Chunk 是 Value 列式参考实现，尚未接
+  Arrow；
 - 跨节点 scheduler/exchange；
 - Cascades 的真实规则集与 cost 传播；
 - RLS 的 catalog 解析/绑定期注入尚未实现；当前只有 PolicySpec/bitcode/VM 执行面。
