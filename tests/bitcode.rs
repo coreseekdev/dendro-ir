@@ -7,6 +7,7 @@ fn sample_program() -> BitcodeProgram {
     BitcodeProgram {
         format_version: FORMAT_VERSION,
         isa_version: ISA_VERSION,
+        scalar_programs: vec![],
         fragments: vec![
             BitcodeFragment {
                 id: 0,
@@ -20,6 +21,7 @@ fn sample_program() -> BitcodeProgram {
                             port: 0,
                         }],
                         payload: vec![],
+                        scalars: vec![],
                     },
                     BitcodeOperator {
                         id: 1,
@@ -33,6 +35,7 @@ fn sample_program() -> BitcodeProgram {
                             port: 0,
                         }],
                         payload: vec![],
+                        scalars: vec![],
                     },
                     BitcodeOperator {
                         id: 2,
@@ -43,6 +46,7 @@ fn sample_program() -> BitcodeProgram {
                         }],
                         outputs: vec![],
                         payload: vec![],
+                        scalars: vec![],
                     },
                 ],
             },
@@ -57,6 +61,7 @@ fn sample_program() -> BitcodeProgram {
                         port: 0,
                     }],
                     payload: vec![],
+                    scalars: vec![],
                 }],
             },
         ],
@@ -107,4 +112,25 @@ fn unknown_opcode_is_rejected() {
     let mut program = sample_program();
     program.fragments[0].operators[0].opcode = 9999;
     assert!(encode(&program).is_err());
+}
+
+#[test]
+fn scalar_programs_round_trip() {
+    use dendro_ir::scalar::{CompareOp, ScalarProgram, ScalarStep, Value};
+
+    let mut program = sample_program();
+    program.scalar_programs.push(
+        ScalarProgram::new(vec![
+            ScalarStep::Column(0),
+            ScalarStep::Const(Value::Int(10)),
+            ScalarStep::Compare(CompareOp::Gt),
+            ScalarStep::Return,
+        ])
+        .with_param_slots(vec![0, 2]),
+    );
+    program.fragments[0].operators[0].scalars = vec![0];
+
+    let bytes = encode(&program).unwrap();
+    let decoded = decode(&bytes).unwrap();
+    assert_eq!(decoded, program);
 }

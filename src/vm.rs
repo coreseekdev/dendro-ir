@@ -10,7 +10,7 @@
 //! Joins, aggregates, exchanges and multi-input DAGs are explicit errors.
 
 use crate::exec_plan::{ExecOp, ExecutionPlan, FragmentId, Operator, OperatorId, SourceKind};
-use crate::scalar::Value;
+use crate::scalar::{ScalarProgram, Value};
 
 pub type VmError = String;
 
@@ -183,8 +183,20 @@ impl Vm {
             for operator_id in chain.iter().skip(1) {
                 let operator = fragment.operator(*operator_id);
                 match &operator.op {
-                    ExecOp::Filter => current = runtime.filter(operator, current)?,
-                    ExecOp::Project => current = runtime.project(operator, current)?,
+                    ExecOp::Filter => {
+                        current = if let Some(scalar) = operator.scalars.first() {
+                            eval_filter(&plan.scalar_programs, *scalar, &current)?
+                        } else {
+                            runtime.filter(operator, current)?
+                        };
+                    }
+                    ExecOp::Project => {
+                        current = if !operator.scalars.is_empty() {
+                            eval_project(&plan.scalar_programs, &operator.scalars, &current)?
+                        } else {
+                            runtime.project(operator, current)?
+                        };
+                    }
                     ExecOp::Limit => {}
                     ExecOp::Sink(_) => {
                         return Err("vm: sink must be the last operator".to_string());
@@ -249,4 +261,41 @@ pub fn source_kind(operator: &Operator) -> Result<SourceKind, VmError> {
         ExecOp::Source(kind) => Ok(kind),
         _ => Err(format!("vm: operator {:?} is not a Source", operator.id)),
     }
+}
+
+fn eval_filter(programs: &[ScalarProgram], scalar: u32, chunk: &Chunk) -> Result<Chunk, VmError> {
+    let program = programs
+        .get(scalar as usize)
+        .ok_or_else(|| format!("vm: missing scalar program {scalar}"))?;
+    let mut keep = Vec::with_capacity(chunk.len());
+    for index in 0..chunk.len() {
+        let row = chunk
+            .row(index)
+            .ok_or_else(|| "vm: row out of range".to_string())?;
+        let value = program.eval_row(&row, &[])?;
+        keep.push(value.as_bool().unwrap_or(false));
+    }
+    chunk.filter_rows(&keep)
+}
+
+fn eval_project(
+    programs: &[ScalarProgram],
+    scalars: &[u32],
+    chunk: &Chunk,
+) -> Result<Chunk, VmError> {
+    let mut columns: Vec<Vec<Value>> = Vec::with_capacity(scalars.len());
+    for scalar in scalars {
+        let program = programs
+            .get(*scalar as usize)
+            .ok_or_else(|| format!("vm: missing scalar program {scalar}"))?;
+        let mut column = Vec::with_capacity(chunk.len());
+        for index in 0..chunk.len() {
+            let row = chunk
+                .row(index)
+                .ok_or_else(|| "vm: row out of range".to_string())?;
+            column.push(program.eval_row(&row, &[])?);
+        }
+        columns.push(column);
+    }
+    Chunk::new(columns)
 }

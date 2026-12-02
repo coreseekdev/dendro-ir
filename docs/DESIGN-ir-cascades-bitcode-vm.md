@@ -319,19 +319,20 @@ dendro.bc = LLVM bitstream 编码的 Dendro operator program；不是 LLVM IR。
 - src/exec_plan.rs：ExecutionPlan ↔ BitcodeProgram 的 v0 桥（exchange spec 仍
   显式拒绝，避免静默丢失）；
 - src/scalar.rs：ScalarProgram/ScalarStep/Value，row evaluator（column/const/
-  param/compare/arith/not/jump/return）；
+  param/compare/arith/not/jump/return）；已编码进 bitcode 的 SCALAR record；
 - src/vm.rs：linear operator VM（Source → Filter/Project/Limit → Sink）、
   Chunk/FlowControl/Sink/Runtime、bitcode 执行入口；
 - tests/memo.rs、tests/exec_plan.rs、tests/bitcode.rs。
 
 尚未实现：
 
-- ScalarProgram 的 bitcode block / scalar VM；
+- ScalarProgram 已有 row evaluator 和 bitcode 编码；chunk 级向量化/Arrow 尚未接；
 - FRAGMENT 里的 typed payload（表/索引/ranges/keys/agg spec）；
 - ANNOTATION/METADATA/POLICY block；
-- operator VM 只支持线性 Source → Filter/Project/Limit → Sink；Join/Aggregate/
-  Exchange/多输入 DAG 仍显式 Unsupported；Chunk 是 Value 列式参考实现，
-  尚未接 Arrow；
+- operator VM 只支持线性 Source → Filter/Project/Limit → Sink；Filter/Project
+  优先使用 operator.scalars 中的 ScalarProgram，缺省回退 Runtime；
+  Join/Aggregate/Exchange/多输入 DAG 仍显式 Unsupported；Chunk 是 Value
+  列式参考实现，尚未接 Arrow；
 - 跨节点 scheduler/exchange；
 - Cascades 的真实规则集与 cost 传播；
 - RLS PolicyFilter 与 Memo/bitcode 的接线。

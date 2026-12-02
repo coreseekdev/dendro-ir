@@ -10,6 +10,7 @@
 //! ordered and rejects cycles until an explicit recursive operator is added.
 
 use crate::memo::PhysicalProperties;
+use crate::scalar::ScalarProgram;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct FragmentId(pub u32);
@@ -126,6 +127,7 @@ pub struct Operator {
     pub op: ExecOp,
     pub inputs: Vec<PortRef>,
     pub outputs: Vec<PortRef>,
+    pub scalars: Vec<u32>,
     pub properties: Option<PhysicalProperties>,
 }
 
@@ -136,6 +138,7 @@ impl Operator {
             op,
             inputs: Vec::new(),
             outputs: Vec::new(),
+            scalars: Vec::new(),
             properties: None,
         }
     }
@@ -147,6 +150,11 @@ impl Operator {
 
     pub fn with_outputs(mut self, outputs: Vec<PortRef>) -> Self {
         self.outputs = outputs;
+        self
+    }
+
+    pub fn with_scalars(mut self, scalars: Vec<u32>) -> Self {
+        self.scalars = scalars;
         self
     }
 
@@ -248,10 +256,11 @@ impl Fragment {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct ExecutionPlan {
     pub fragments: Vec<Fragment>,
     pub root: FragmentId,
+    pub scalar_programs: Vec<ScalarProgram>,
 }
 
 impl ExecutionPlan {
@@ -259,7 +268,14 @@ impl ExecutionPlan {
         Self {
             fragments: Vec::new(),
             root,
+            scalar_programs: Vec::new(),
         }
+    }
+
+    pub fn add_scalar_program(&mut self, program: ScalarProgram) -> u32 {
+        let id = self.scalar_programs.len() as u32;
+        self.scalar_programs.push(program);
+        id
     }
 
     pub fn add_fragment(&mut self, fragment: Fragment) -> FragmentId {
@@ -288,6 +304,16 @@ impl ExecutionPlan {
                 ));
             }
             fragment.validate()?;
+            for operator in &fragment.operators {
+                for scalar in &operator.scalars {
+                    if *scalar as usize >= self.scalar_programs.len() {
+                        return Err(format!(
+                            "fragment {index}: operator {:?} references missing scalar {scalar}",
+                            operator.id
+                        ));
+                    }
+                }
+            }
             for exchange in &fragment.exchanges {
                 if exchange.source_fragment.0 as usize >= self.fragments.len() {
                     return Err(format!(
@@ -344,6 +370,7 @@ impl ExecutionPlan {
             }
         }
         let mut program = crate::bitcode::BitcodeProgram::new();
+        program.scalar_programs = self.scalar_programs.clone();
         for fragment in &self.fragments {
             let mut bitcode_fragment = crate::bitcode::BitcodeFragment {
                 id: fragment.id.0,
@@ -373,6 +400,7 @@ impl ExecutionPlan {
                             })
                             .collect(),
                         payload,
+                        scalars: operator.scalars.clone(),
                     });
             }
             program.fragments.push(bitcode_fragment);
@@ -384,6 +412,7 @@ impl ExecutionPlan {
     pub fn from_bitcode(program: &crate::bitcode::BitcodeProgram) -> Result<Self, String> {
         program.validate()?;
         let mut plan = ExecutionPlan::new(FragmentId(0));
+        plan.scalar_programs = program.scalar_programs.clone();
         for bitcode_fragment in &program.fragments {
             let mut fragment = Fragment::new(FragmentId(bitcode_fragment.id));
             for bitcode_operator in &bitcode_fragment.operators {
@@ -399,6 +428,7 @@ impl ExecutionPlan {
                     .iter()
                     .map(|port| PortRef::new(OperatorId(port.operator), port.port))
                     .collect();
+                operator.scalars = bitcode_operator.scalars.clone();
                 fragment.operators.push(operator);
             }
             fragment.sources = fragment

@@ -13,10 +13,13 @@ pub const MAGIC: [u8; 4] = [0x42, 0x43, 0xC0, 0xDE];
 pub const FORMAT_VERSION: u32 = 0;
 pub const ISA_VERSION: u32 = 0;
 
+use crate::scalar::{ArithOp, CompareOp, ScalarProgram, ScalarStep, Value};
+
 const ROOT_BLOCK: u32 = 8;
 const REC_HEADER: u32 = 1;
 const REC_FRAGMENT: u32 = 2;
 const REC_OPERATOR: u32 = 3;
+const REC_SCALAR: u32 = 4;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PortRefRecord {
@@ -109,6 +112,7 @@ pub struct BitcodeOperator {
     pub inputs: Vec<PortRefRecord>,
     pub outputs: Vec<PortRefRecord>,
     pub payload: Vec<u32>,
+    pub scalars: Vec<u32>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -117,10 +121,11 @@ pub struct BitcodeFragment {
     pub operators: Vec<BitcodeOperator>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct BitcodeProgram {
     pub format_version: u32,
     pub isa_version: u32,
+    pub scalar_programs: Vec<ScalarProgram>,
     pub fragments: Vec<BitcodeFragment>,
 }
 
@@ -129,6 +134,7 @@ impl BitcodeProgram {
         Self {
             format_version: FORMAT_VERSION,
             isa_version: ISA_VERSION,
+            scalar_programs: Vec::new(),
             fragments: Vec::new(),
         }
     }
@@ -149,6 +155,14 @@ impl BitcodeProgram {
                     ));
                 }
                 Opcode::from_u32(operator.opcode)?;
+                for scalar in &operator.scalars {
+                    if *scalar as usize >= self.scalar_programs.len() {
+                        return Err(format!(
+                            "fragment {fragment_index}: operator {} references missing scalar {scalar}",
+                            operator.id
+                        ));
+                    }
+                }
                 for input in &operator.inputs {
                     if input.operator >= operator.id {
                         return Err(format!(
@@ -347,6 +361,9 @@ pub fn encode(program: &BitcodeProgram) -> Result<Vec<u8>, String> {
     }
     writer.enter_block(ROOT_BLOCK);
     writer.write_record(REC_HEADER, &[program.format_version, program.isa_version]);
+    for scalar in &program.scalar_programs {
+        writer.write_record(REC_SCALAR, &encode_scalar_program(scalar));
+    }
     for fragment in &program.fragments {
         writer.write_record(REC_FRAGMENT, &[fragment.id]);
         for operator in &fragment.operators {
@@ -367,6 +384,8 @@ pub fn encode(program: &BitcodeProgram) -> Result<Vec<u8>, String> {
             }
             operands.push(operator.payload.len() as u32);
             operands.extend(operator.payload.iter().copied());
+            operands.push(operator.scalars.len() as u32);
+            operands.extend(operator.scalars.iter().copied());
             writer.write_record(REC_OPERATOR, &operands);
         }
     }
@@ -466,6 +485,11 @@ pub fn decode(bytes: &[u8]) -> Result<BitcodeProgram, String> {
                 for _ in 0..payload_count {
                     payload.push(next(&mut index)?);
                 }
+                let scalar_count = next(&mut index)? as usize;
+                let mut scalars = Vec::with_capacity(scalar_count);
+                for _ in 0..scalar_count {
+                    scalars.push(next(&mut index)?);
+                }
                 if index != operands.len() {
                     return Err("bitcode: trailing operator operands".to_string());
                 }
@@ -475,7 +499,13 @@ pub fn decode(bytes: &[u8]) -> Result<BitcodeProgram, String> {
                     inputs,
                     outputs,
                     payload,
+                    scalars,
                 });
+            }
+            REC_SCALAR => {
+                program
+                    .scalar_programs
+                    .push(decode_scalar_program(&operands)?);
             }
             other => return Err(format!("bitcode: unknown record {other}")),
         }
@@ -485,4 +515,178 @@ pub fn decode(bytes: &[u8]) -> Result<BitcodeProgram, String> {
     }
     program.validate()?;
     Ok(program)
+}
+
+const STEP_COLUMN: u32 = 1;
+const STEP_CONST_NULL: u32 = 2;
+const STEP_CONST_BOOL: u32 = 3;
+const STEP_CONST_INT: u32 = 4;
+const STEP_CONST_FLOAT: u32 = 5;
+const STEP_CONST_TEXT: u32 = 6;
+const STEP_PARAM: u32 = 7;
+const STEP_COMPARE: u32 = 8;
+const STEP_ARITH: u32 = 9;
+const STEP_NOT: u32 = 10;
+const STEP_JUMP: u32 = 11;
+const STEP_RETURN: u32 = 12;
+
+fn encode_scalar_program(program: &ScalarProgram) -> Vec<u32> {
+    let mut out = Vec::new();
+    out.push(program.param_slots.len() as u32);
+    for slot in &program.param_slots {
+        out.push(u32::from(*slot));
+    }
+    out.push(program.steps.len() as u32);
+    for step in &program.steps {
+        match step {
+            ScalarStep::Column(index) => {
+                out.push(STEP_COLUMN);
+                out.push(*index);
+            }
+            ScalarStep::Const(Value::Null) => out.push(STEP_CONST_NULL),
+            ScalarStep::Const(Value::Bool(value)) => {
+                out.push(STEP_CONST_BOOL);
+                out.push(u32::from(*value));
+            }
+            ScalarStep::Const(Value::Int(value)) => {
+                out.push(STEP_CONST_INT);
+                let bits = *value as u64;
+                out.push(bits as u32);
+                out.push((bits >> 32) as u32);
+            }
+            ScalarStep::Const(Value::Float(value)) => {
+                out.push(STEP_CONST_FLOAT);
+                let bits = value.to_bits();
+                out.push(bits as u32);
+                out.push((bits >> 32) as u32);
+            }
+            ScalarStep::Const(Value::Text(value)) => {
+                out.push(STEP_CONST_TEXT);
+                out.push(value.len() as u32);
+                out.extend(value.bytes().map(u32::from));
+            }
+            ScalarStep::Param(slot) => {
+                out.push(STEP_PARAM);
+                out.push(u32::from(*slot));
+            }
+            ScalarStep::Compare(op) => {
+                out.push(STEP_COMPARE);
+                out.push(match op {
+                    CompareOp::Eq => 0,
+                    CompareOp::Ne => 1,
+                    CompareOp::Lt => 2,
+                    CompareOp::Le => 3,
+                    CompareOp::Gt => 4,
+                    CompareOp::Ge => 5,
+                });
+            }
+            ScalarStep::Arith(op) => {
+                out.push(STEP_ARITH);
+                out.push(match op {
+                    ArithOp::Add => 0,
+                    ArithOp::Sub => 1,
+                    ArithOp::Mul => 2,
+                    ArithOp::Div => 3,
+                    ArithOp::Mod => 4,
+                });
+            }
+            ScalarStep::Not => out.push(STEP_NOT),
+            ScalarStep::JumpIfNotTrue(target) => {
+                out.push(STEP_JUMP);
+                out.push(*target);
+            }
+            ScalarStep::Return => out.push(STEP_RETURN),
+        }
+    }
+    out
+}
+
+struct ScalarCursor<'a> {
+    operands: &'a [u32],
+    index: usize,
+}
+
+impl<'a> ScalarCursor<'a> {
+    fn next(&mut self) -> Result<u32, String> {
+        let value = self
+            .operands
+            .get(self.index)
+            .copied()
+            .ok_or_else(|| "bitcode: truncated scalar program".to_string())?;
+        self.index += 1;
+        Ok(value)
+    }
+
+    fn finish(self) -> Result<(), String> {
+        if self.index == self.operands.len() {
+            Ok(())
+        } else {
+            Err("bitcode: trailing scalar operands".to_string())
+        }
+    }
+}
+
+fn decode_scalar_program(operands: &[u32]) -> Result<ScalarProgram, String> {
+    let mut cursor = ScalarCursor { operands, index: 0 };
+    let param_count = cursor.next()? as usize;
+    let mut param_slots = Vec::with_capacity(param_count);
+    for _ in 0..param_count {
+        param_slots.push(cursor.next()? as u16);
+    }
+    let step_count = cursor.next()? as usize;
+    let mut steps = Vec::with_capacity(step_count);
+    for _ in 0..step_count {
+        let opcode = cursor.next()?;
+        let step = match opcode {
+            STEP_COLUMN => ScalarStep::Column(cursor.next()?),
+            STEP_CONST_NULL => ScalarStep::Const(Value::Null),
+            STEP_CONST_BOOL => ScalarStep::Const(Value::Bool(cursor.next()? != 0)),
+            STEP_CONST_INT => {
+                let low = cursor.next()? as u64;
+                let high = cursor.next()? as u64;
+                ScalarStep::Const(Value::Int((high << 32 | low) as i64))
+            }
+            STEP_CONST_FLOAT => {
+                let low = cursor.next()? as u64;
+                let high = cursor.next()? as u64;
+                ScalarStep::Const(Value::Float(f64::from_bits(high << 32 | low)))
+            }
+            STEP_CONST_TEXT => {
+                let len = cursor.next()? as usize;
+                let mut bytes = Vec::with_capacity(len);
+                for _ in 0..len {
+                    bytes.push(cursor.next()? as u8);
+                }
+                ScalarStep::Const(Value::Text(
+                    String::from_utf8(bytes)
+                        .map_err(|error| format!("bitcode: invalid scalar text: {error}"))?,
+                ))
+            }
+            STEP_PARAM => ScalarStep::Param(cursor.next()? as u16),
+            STEP_COMPARE => ScalarStep::Compare(match cursor.next()? {
+                0 => CompareOp::Eq,
+                1 => CompareOp::Ne,
+                2 => CompareOp::Lt,
+                3 => CompareOp::Le,
+                4 => CompareOp::Gt,
+                5 => CompareOp::Ge,
+                other => return Err(format!("bitcode: unknown compare op {other}")),
+            }),
+            STEP_ARITH => ScalarStep::Arith(match cursor.next()? {
+                0 => ArithOp::Add,
+                1 => ArithOp::Sub,
+                2 => ArithOp::Mul,
+                3 => ArithOp::Div,
+                4 => ArithOp::Mod,
+                other => return Err(format!("bitcode: unknown arith op {other}")),
+            }),
+            STEP_NOT => ScalarStep::Not,
+            STEP_JUMP => ScalarStep::JumpIfNotTrue(cursor.next()?),
+            STEP_RETURN => ScalarStep::Return,
+            other => return Err(format!("bitcode: unknown scalar step {other}")),
+        };
+        steps.push(step);
+    }
+    cursor.finish()?;
+    Ok(ScalarProgram { steps, param_slots })
 }

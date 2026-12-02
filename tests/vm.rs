@@ -147,3 +147,64 @@ fn vm_rejects_non_linear_inputs() {
         .execute(&plan, FragmentId(0), &mut runtime, &mut sink)
         .is_err());
 }
+
+struct ScalarRuntime;
+
+impl Runtime for ScalarRuntime {
+    fn open_source(&mut self, _operator: &Operator) -> Result<Box<dyn ChunkSource>, VmError> {
+        TestRuntime.open_source(_operator)
+    }
+
+    fn filter(&mut self, _operator: &Operator, _chunk: Chunk) -> Result<Chunk, VmError> {
+        Err("scalar filter should not call runtime".to_string())
+    }
+
+    fn project(&mut self, _operator: &Operator, _chunk: Chunk) -> Result<Chunk, VmError> {
+        Err("scalar project should not call runtime".to_string())
+    }
+}
+
+#[test]
+fn vm_uses_scalar_programs_when_present() {
+    use dendro_ir::scalar::{CompareOp, ScalarProgram, ScalarStep, Value};
+
+    let mut plan = plan();
+    let filter_program = plan.add_scalar_program(ScalarProgram::new(vec![
+        ScalarStep::Column(0),
+        ScalarStep::Const(Value::Int(2)),
+        ScalarStep::Compare(CompareOp::Ge),
+        ScalarStep::Return,
+    ]));
+    let first_projection = plan.add_scalar_program(ScalarProgram::new(vec![
+        ScalarStep::Column(1),
+        ScalarStep::Return,
+    ]));
+    let second_projection = plan.add_scalar_program(ScalarProgram::new(vec![
+        ScalarStep::Column(0),
+        ScalarStep::Return,
+    ]));
+    let fragment = plan.fragment_mut(FragmentId(0));
+    fragment.operators[1].scalars = vec![filter_program];
+    fragment.operators[2].scalars = vec![first_projection, second_projection];
+
+    let mut runtime = ScalarRuntime;
+    let mut sink = CollectSink::default();
+    let stats = Vm::new()
+        .execute(&plan, FragmentId(0), &mut runtime, &mut sink)
+        .unwrap();
+    assert_eq!(stats.rows, 4);
+    let rows: Vec<Vec<Value>> = sink
+        .chunks
+        .iter()
+        .flat_map(|chunk| (0..chunk.len()).map(|index| chunk.row(index).unwrap()))
+        .collect();
+    assert_eq!(
+        rows,
+        vec![
+            vec![Value::Text("b".to_string()), Value::Int(2)],
+            vec![Value::Text("c".to_string()), Value::Int(3)],
+            vec![Value::Text("d".to_string()), Value::Int(4)],
+            vec![Value::Text("e".to_string()), Value::Int(5)],
+        ]
+    );
+}
