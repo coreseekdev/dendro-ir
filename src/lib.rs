@@ -9,6 +9,7 @@
 pub mod bitcode;
 pub mod caps;
 pub mod cascades;
+pub mod cascades_rules;
 pub mod compat;
 pub mod exec_plan;
 mod caps_gen;
