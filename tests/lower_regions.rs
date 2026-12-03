@@ -71,6 +71,7 @@ fn options() -> LowerOptions {
     LowerOptions {
         table_ids: BTreeMap::new(),
         columns: BTreeMap::new(),
+        ..LowerOptions::default()
     }
 }
 

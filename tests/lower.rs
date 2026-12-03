@@ -21,6 +21,7 @@ fn lower_options() -> LowerOptions {
     LowerOptions {
         table_ids: BTreeMap::from([("orders".to_string(), 7)]),
         columns: BTreeMap::from([(0u32, 0u32)]),
+        ..LowerOptions::default()
     }
 }
 

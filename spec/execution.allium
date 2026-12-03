@@ -253,6 +253,31 @@ entity ColumnStats {
     buckets: List<HistogramBucket>
 }
 
+entity UniqueConstraint {
+    columns: List<String>
+}
+
+entity ForeignKey {
+    columns: List<String>
+    references: String
+    referenced_columns: List<String>
+}
+
+entity CheckConstraint {
+    expression: String
+}
+
+entity TableConstraints {
+    unique: List<UniqueConstraint>
+    foreign_keys: List<ForeignKey>
+    checks: List<CheckConstraint>
+}
+
+entity TableDef {
+    name: String
+    constraints: TableConstraints
+}
+
 entity TableStats {
     rows: Integer
     columns: List<ColumnStats>
@@ -291,6 +316,7 @@ entity Contract {
     history: List<CatalogHistoryEntry>
     catalogs: List<MergePolicyCatalog>
     stats: List<TableStats>
+    tables: List<TableDef>
     keys: List<PlanKey>
     sessions: List<Session>
     flows: List<FlowSpec>

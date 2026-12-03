@@ -13,7 +13,9 @@ use crate::exec_plan::{
     Operator, OperatorId, PortRef, SinkKind, SourceKind,
 };
 use crate::memo::{PhysicalProperties, SortKey};
-use crate::model::{Attr, Module, Operation, ValueDef, ValueId};
+use crate::model::{
+    Attr, ColId, ColumnType, Module, Operation, RelType, Type, ValueDef, ValueId,
+};
 use crate::payload::ScanSpec;
 use crate::scalar::{ArithOp, CompareOp, ScalarProgram, ScalarStep, Value};
 
@@ -23,6 +25,10 @@ pub struct LowerOptions {
     pub table_ids: BTreeMap<String, u32>,
     /// ColId -> ordinal, supplied by the binder.
     pub columns: BTreeMap<u32, u32>,
+    /// ColId -> scalar type, used to build output schemas.
+    pub column_types: BTreeMap<u32, Type>,
+    /// Table id -> ordered ColIds, used to build scan schemas.
+    pub table_columns: BTreeMap<u32, Vec<u32>>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -175,6 +181,23 @@ impl Lowerer<'_> {
                 let id = OperatorId(self.fragment.operators.len() as u32);
                 let mut operator = Operator::new(id, ExecOp::Source(source))
                     .with_payload(spec.encode());
+                if let Some(columns) = self.options.table_columns.get(&spec.table) {
+                    let schema = columns
+                        .iter()
+                        .map(|column| ColumnType {
+                            id: Some(ColId(*column)),
+                            name: String::new(),
+                            ty: self
+                                .options
+                                .column_types
+                                .get(column)
+                                .cloned()
+                                .unwrap_or(Type::Other("unknown".to_string())),
+                            nullable: true,
+                        })
+                        .collect::<Vec<_>>();
+                    operator = operator.with_output(RelType::new(schema));
+                }
                 operator.outputs = vec![PortRef::new(id, 0)];
                 self.fragment.operators.push(operator);
                 self.bind(op, id);
@@ -184,6 +207,7 @@ impl Lowerer<'_> {
                 let predicate = self.operand_value(op, 1)?;
                 let program = self.program_id(self.compile(predicate)?);
                 let id = self.add(ExecOp::Filter, vec![input], vec![program]);
+                self.inherit_output(id, input);
                 self.bind(op, id);
             }
             "std.project" => {
@@ -194,6 +218,7 @@ impl Lowerer<'_> {
                     scalars.push(self.program_id(program));
                 }
                 let id = self.add(ExecOp::Project, vec![input], scalars);
+                self.project_output(id, op)?;
                 self.bind(op, id);
             }
             "std.join" => {
@@ -208,6 +233,7 @@ impl Lowerer<'_> {
                 }
                 let id = self.add(ExecOp::Join(JoinKind::Hash), vec![left, right], Vec::new());
                 self.fragment.operator_mut(id).payload = payload;
+                self.combine_outputs(id, left, right);
                 self.bind(op, id);
             }
             "std.sort" => {
@@ -223,6 +249,7 @@ impl Lowerer<'_> {
                     });
                 }
                 let id = self.add(ExecOp::Sort, vec![input], Vec::new());
+                self.inherit_output(id, input);
                 self.fragment.operator_mut(id).properties =
                     Some(PhysicalProperties::ordered(ordering));
                 self.bind(op, id);
@@ -244,6 +271,7 @@ impl Lowerer<'_> {
                 };
                 let id = self.add(ExecOp::Limit, vec![input], Vec::new());
                 self.fragment.operator_mut(id).payload = vec![limit, offset];
+                self.inherit_output(id, input);
                 self.bind(op, id);
             }
             "std.window" => self.lower_window(op)?,
@@ -317,6 +345,7 @@ impl Lowerer<'_> {
                     Vec::new(),
                 );
                 self.fragment.operator_mut(id).payload = payload;
+                self.inherit_output(id, input);
                 self.bind(op, id);
             }
             "std.setop" => {
@@ -343,11 +372,13 @@ impl Lowerer<'_> {
                 };
                 let all = matches!(op.attrs.get("all"), Some(Attr::Bool(true)));
                 let id = self.add(ExecOp::SetOp { kind, all }, vec![left, right], Vec::new());
+                self.inherit_output(id, left);
                 self.bind(op, id);
             }
             "std.distinct" => {
                 let input = self.operand(op, 0)?;
                 let id = self.add(ExecOp::Distinct, vec![input], Vec::new());
+                self.inherit_output(id, input);
                 self.bind(op, id);
             }
             // Expression ops produce no operator; they are compiled when a
@@ -398,9 +429,9 @@ impl Lowerer<'_> {
         let mut payload = vec![keys_len as u32];
         payload.extend(scalars.iter().take(keys_len).copied());
         payload.push(aggregates.len() as u32);
-        for (function, argument) in aggregates {
+        for (function, argument) in &aggregates {
             let argument = match argument {
-                Some(index) if index < scalars.len() => scalars[index],
+                Some(index) if *index < scalars.len() => scalars[*index],
                 Some(index) => {
                     return Err(LowerError::BadAttr {
                         op: op.name.clone(),
@@ -409,7 +440,7 @@ impl Lowerer<'_> {
                 }
                 None => u32::MAX,
             };
-            payload.push(function);
+            payload.push(*function);
             payload.push(argument);
         }
         let id = self.add(
@@ -421,8 +452,49 @@ impl Lowerer<'_> {
             scalars,
         );
         self.fragment.operator_mut(id).payload = payload;
+        let mut columns = Vec::new();
+        for index in 0..keys_len {
+            columns.push(self.column_for(op.operands[index + 1]));
+        }
+        for (position, (function, argument)) in aggregates.iter().enumerate() {
+            let ty = match *function {
+                0 => Type::I64,
+                4 => Type::Other("float".to_string()),
+                _ => argument
+                    .and_then(|index| op.operands.get(index + 1).copied())
+                    .and_then(|value| self.value_type(value).cloned())
+                    .unwrap_or(Type::Other("unknown".to_string())),
+            };
+            columns.push(ColumnType {
+                id: None,
+                name: format!("agg{position}"),
+                ty,
+                nullable: true,
+            });
+        }
+        self.fragment.operator_mut(id).output = Some(RelType::new(columns));
         self.bind(op, id);
         Ok(())
+    }
+
+    fn column_for(&self, value: ValueId) -> ColumnType {
+        let defining = self.defining_op(value).ok();
+        let column = defining.and_then(Operation::column_id);
+        let name = defining
+            .and_then(|operation| match operation.attrs.get("name") {
+                Some(Attr::Str(name)) => Some(name.clone()),
+                _ => None,
+            })
+            .unwrap_or_default();
+        ColumnType {
+            id: column,
+            name,
+            ty: self
+                .value_type(value)
+                .cloned()
+                .unwrap_or(Type::Other("unknown".to_string())),
+            nullable: true,
+        }
     }
 
     fn add(&mut self, op: ExecOp, inputs: Vec<PortRef>, scalars: Vec<u32>) -> OperatorId {
@@ -433,6 +505,47 @@ impl Lowerer<'_> {
         operator.outputs = vec![PortRef::new(id, 0)];
         self.fragment.operators.push(operator);
         id
+    }
+
+    fn inherit_output(&mut self, id: OperatorId, input: PortRef) {
+        if let Some(output) = self.fragment.operator(input.operator).output.clone() {
+            self.fragment.operator_mut(id).output = Some(output);
+        }
+    }
+
+    fn combine_outputs(&mut self, id: OperatorId, left: PortRef, right: PortRef) {
+        let left_output = self.fragment.operator(left.operator).output.clone();
+        let right_output = self.fragment.operator(right.operator).output.clone();
+        if let (Some(mut left), Some(right)) = (left_output, right_output) {
+            left.columns.extend(right.columns);
+            self.fragment.operator_mut(id).output = Some(left);
+        }
+    }
+
+    fn project_output(&mut self, id: OperatorId, op: &Operation) -> Result<(), LowerError> {
+        let mut columns = Vec::new();
+        for value in op.operands.iter().skip(1) {
+            let ty = self
+                .value_type(*value)
+                .cloned()
+                .unwrap_or(Type::Other("unknown".to_string()));
+            let defining = self.defining_op(*value).ok();
+            let column = defining.and_then(Operation::column_id);
+            let name = defining
+                .and_then(|operation| match operation.attrs.get("name") {
+                    Some(Attr::Str(name)) => Some(name.clone()),
+                    _ => None,
+                })
+                .unwrap_or_default();
+            columns.push(ColumnType {
+                id: column,
+                name,
+                ty,
+                nullable: true,
+            });
+        }
+        self.fragment.operator_mut(id).output = Some(RelType::new(columns));
+        Ok(())
     }
 
     fn bind(&mut self, op: &Operation, operator: OperatorId) {
@@ -487,7 +600,11 @@ impl Lowerer<'_> {
     fn compile(&self, value: ValueId) -> Result<ScalarProgram, LowerError> {
         let mut steps = self.expr_steps(value)?;
         steps.push(ScalarStep::Return);
-        Ok(ScalarProgram::new(steps))
+        let ty = self
+            .value_type(value)
+            .cloned()
+            .unwrap_or(crate::model::Type::Other("unknown".to_string()));
+        Ok(ScalarProgram::new(steps).with_result_type(ty))
     }
 
     fn expr_steps(&self, value: ValueId) -> Result<Vec<ScalarStep>, LowerError> {
@@ -812,6 +929,15 @@ impl Lowerer<'_> {
         }
         let id = self.add(ExecOp::Window, vec![input], Vec::new());
         self.fragment.operator_mut(id).payload = payload;
+        if let Some(mut output) = self.fragment.operator(input.operator).output.clone() {
+            output.columns.push(ColumnType {
+                id: None,
+                name: "window".to_string(),
+                ty: Type::I64,
+                nullable: false,
+            });
+            self.fragment.operator_mut(id).output = Some(output);
+        }
         self.bind(op, id);
         Ok(())
     }

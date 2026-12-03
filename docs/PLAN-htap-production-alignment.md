@@ -38,6 +38,15 @@ bitcode 往返保留类型；禁止 `Operator.output == None` 的新计划（leg
 
 非目标：完整 SQL 类型推导器（仅覆盖 IR 已建模类型）。
 
+状态（2026-12-03，已完成大部分）：
+
+- `ScalarProgram.result_type` 随降界记录，`ExecutionPlan::validate` 拒绝非 bool 谓词；
+- `LowerOptions` 增加 `column_types`/`table_columns`，scan/filter/project/join/sort/limit/
+  distinct/semi/setop/window/aggregate 都会写 `Operator.output`（values 源没有类型信息，保持 None）；
+- `meta::TableConstraints`（unique/foreign_keys/checks）进入 `TableDef`，serde 可持久化；
+- 测试：`tests/typecheck.rs`（5 例）覆盖谓词类型、schema 传播、约束往返；
+- 剩余：aggregate/window 的参数类型校验（目前只写输出 schema）、values 源的类型推断。
+
 ### H2 存储/快照契约
 
 范围：

@@ -438,6 +438,10 @@ pub struct TableDef {
     pub name: TableName,
     pub scope: Scope,
     pub columns: Vec<ColumnDef>,
+    /// Declared constraints; execution uses them for post-write checks and
+    /// planners use them for index/join decisions.
+    #[serde(default)]
+    pub constraints: TableConstraints,
     #[serde(default)]
     pub primary_key: Vec<String>,
     #[serde(default)]
@@ -452,6 +456,42 @@ pub struct TableDef {
     /// DISTINCT/连接消除等重写只能用 introspect 事实
     #[serde(default)]
     pub sources: Vec<String>,
+}
+
+/// Declared table constraints (IR-level metadata).
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct TableConstraints {
+    #[serde(default)]
+    pub unique: Vec<UniqueConstraint>,
+    #[serde(default)]
+    pub foreign_keys: Vec<ForeignKey>,
+    #[serde(default)]
+    pub checks: Vec<CheckConstraint>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UniqueConstraint {
+    #[serde(default)]
+    pub name: Option<String>,
+    pub columns: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ForeignKey {
+    #[serde(default)]
+    pub name: Option<String>,
+    pub columns: Vec<String>,
+    pub references: TableName,
+    pub referenced_columns: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CheckConstraint {
+    #[serde(default)]
+    pub name: Option<String>,
+    /// Expression text as bound by the frontend; the engine decides whether it
+    /// can be compiled to a scalar program.
+    pub expression: String,
 }
 
 impl TableDef {
@@ -984,6 +1024,7 @@ mod tests {
                 generated: false,
                 collation: None,
             }],
+            constraints: TableConstraints::default(),
             primary_key: vec!["id".into()],
             indexes: vec![],
             value_types: vec![],

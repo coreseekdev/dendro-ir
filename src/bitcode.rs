@@ -1319,5 +1319,9 @@ fn decode_scalar_program(operands: &[u32]) -> Result<ScalarProgram, String> {
         steps.push(step);
     }
     cursor.finish()?;
-    Ok(ScalarProgram { steps, param_slots })
+    Ok(ScalarProgram {
+        steps,
+        param_slots,
+        result_type: None,
+    })
 }

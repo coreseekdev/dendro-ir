@@ -21,6 +21,7 @@ fn options() -> LowerOptions {
     LowerOptions {
         table_ids: BTreeMap::new(),
         columns: BTreeMap::from([(0u32, 0u32), (1u32, 1u32)]),
+        ..LowerOptions::default()
     }
 }
 
@@ -492,6 +493,7 @@ fn as_of_scan_uses_the_history_source() {
     let options = LowerOptions {
         table_ids: BTreeMap::from([("t".to_string(), 3u32)]),
         columns: BTreeMap::new(),
+        ..LowerOptions::default()
     };
     let plan = lower(&module, &options).expect("lower scan");
     let source = plan

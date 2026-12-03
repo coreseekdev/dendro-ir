@@ -410,6 +410,23 @@ impl ExecutionPlan {
                             operator.id
                         ));
                     }
+                    // Predicates must be boolean.  Legacy/decoded programs may
+                    // not carry a result type, so only reject proven mismatches.
+                    if matches!(
+                        operator.op,
+                        ExecOp::Filter | ExecOp::PolicyFilter(_) | ExecOp::Join(_)
+                    ) && scalar == &operator.scalars[0]
+                    {
+                        if let Some(ty) = &self.scalar_programs[*scalar as usize].result_type {
+                            if !matches!(ty, crate::model::Type::Bool | crate::model::Type::Other(_))
+                            {
+                                return Err(format!(
+                                    "fragment {index}: operator {:?} predicate is {ty:?}, expected bool",
+                                    operator.id
+                                ));
+                            }
+                        }
+                    }
                 }
             }
             for exchange in &fragment.exchanges {

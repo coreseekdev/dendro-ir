@@ -84,6 +84,9 @@ pub enum ScalarStep {
 pub struct ScalarProgram {
     pub steps: Vec<ScalarStep>,
     pub param_slots: Vec<u16>,
+    /// Type returned by the program when the producer knows it (lowering does;
+    /// decoded legacy bitcode may not).
+    pub result_type: Option<crate::model::Type>,
 }
 
 impl ScalarProgram {
@@ -91,11 +94,17 @@ impl ScalarProgram {
         Self {
             steps,
             param_slots: Vec::new(),
+            result_type: None,
         }
     }
 
     pub fn with_param_slots(mut self, slots: Vec<u16>) -> Self {
         self.param_slots = slots;
+        self
+    }
+
+    pub fn with_result_type(mut self, ty: crate::model::Type) -> Self {
+        self.result_type = Some(ty);
         self
     }
 
@@ -141,7 +150,11 @@ impl ScalarProgram {
             }
         }
         steps.push(ScalarStep::Return);
-        Self { steps, param_slots }
+        Self {
+            steps,
+            param_slots,
+            result_type: None,
+        }
     }
 
     /// Recognise the `Column(c) <op> Const(v) -> Return` shape used by most
