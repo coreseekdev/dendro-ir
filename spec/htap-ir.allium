@@ -154,6 +154,10 @@ entity CatalogConflict {
     theirs: String
 }
 
+entity CatalogResolution {
+    table_id: Integer
+}
+
 entity TxnContext {
     branch: Branch
     base: Commit?
@@ -276,6 +280,11 @@ rule BranchStatementsNameABranch {
     when: stmt: BranchStatement.created
     requires: stmt.kind != show
     ensures: stmt.name != ""
+}
+
+rule CatalogResolutionsNameATable {
+    when: resolution: CatalogResolution.created
+    ensures: resolution.table_id >= 0
 }
 
 rule CatalogConflictsNameATable {

@@ -715,7 +715,7 @@ fn same_catalog_change_converges() {
 }
 
 #[test]
-fn conflicting_catalog_changes_abort_merge() {
+fn catalog_conflict_records_under_record_and_resolves() {
     let mut graph = CommitGraph::new();
     let mut session = session("main");
     execute(&mut graph, &mut session, &parse_ok("CREATE BRANCH feature")).unwrap();
@@ -724,20 +724,62 @@ fn conflicting_catalog_changes_abort_merge() {
         .set_merge_policy("feature", 1, MergePolicy::LastWriterWins)
         .unwrap();
 
-    let before = graph.head("main").unwrap();
-    let error = execute(&mut graph, &mut session, &parse_ok("MERGE BRANCH feature INTO main"))
-        .expect_err("different catalog entries conflict");
-    match error {
-        TxnError::CatalogConflicts(conflicts) => {
-            assert_eq!(conflicts.len(), 1);
-            assert_eq!(conflicts[0].table, 1);
-            assert_eq!(conflicts[0].base, MergePolicy::Abort);
-            assert_eq!(conflicts[0].ours, MergePolicy::Record);
-            assert_eq!(conflicts[0].theirs, MergePolicy::LastWriterWins);
+    let outcome = execute(&mut graph, &mut session, &parse_ok("MERGE BRANCH feature INTO main"))
+        .expect("Record policy records the catalog conflict");
+    assert_eq!(
+        outcome,
+        BranchOutcome::Command {
+            tag: "MERGE BRANCH (1 catalog conflicts)".to_string(),
+            affected: 1
         }
-        other => panic!("unexpected error: {other:?}"),
-    }
-    assert_eq!(graph.head("main"), Some(before), "nothing was committed");
+    );
+    let conflicts = graph.catalog_conflicts("main");
+    assert_eq!(conflicts.len(), 1);
+    assert_eq!(conflicts[0].table, 1);
+    assert_eq!(conflicts[0].base, MergePolicy::Abort);
+    assert_eq!(conflicts[0].ours, MergePolicy::Record);
+    assert_eq!(conflicts[0].theirs, MergePolicy::LastWriterWins);
+    assert_eq!(graph.merge_policy("main", 1), MergePolicy::Record, "ours stays");
+
+    let BranchOutcome::CatalogConflicts(rows) =
+        execute(&mut graph, &mut session, &parse_ok("SHOW CATALOG CONFLICTS")).unwrap()
+    else {
+        panic!("show catalog conflicts returns rows");
+    };
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].table, 1);
+    assert_eq!(rows[0].theirs, "LastWriterWins");
+
+    execute(&mut graph, &mut session, &parse_ok("RESOLVE CATALOG 1 WITH THEIRS")).unwrap();
+    assert!(graph.catalog_conflicts("main").is_empty());
+    assert_eq!(graph.merge_policy("main", 1), MergePolicy::LastWriterWins);
+}
+
+#[test]
+fn catalog_change_from_the_source_applies_when_only_it_changed() {
+    let mut graph = CommitGraph::new();
+    let mut session = session("main");
+    execute(&mut graph, &mut session, &parse_ok("CREATE BRANCH feature")).unwrap();
+    let root = graph.head("main").unwrap();
+    graph
+        .commit_changes_on(
+            "main",
+            vec![root],
+            "diverge",
+            vec![Change::insert(9, 1, vec![Value::Int(1)])],
+        )
+        .unwrap();
+    graph
+        .set_merge_policy("feature", 1, MergePolicy::LastWriterWins)
+        .unwrap();
+
+    execute(&mut graph, &mut session, &parse_ok("MERGE BRANCH feature INTO main")).unwrap();
+    assert_eq!(
+        graph.merge_policy("main", 1),
+        MergePolicy::LastWriterWins,
+        "one-sided catalog change applies without a conflict"
+    );
+    assert!(graph.catalog_conflicts("main").is_empty());
 }
 
 #[test]
@@ -1361,5 +1403,259 @@ fn show_conflicts_includes_the_base_image() {
     assert_eq!(rows[0].base.as_deref(), Some("[Int(5)]"));
     assert_eq!(rows[0].ours.as_deref(), Some("[Int(7)]"));
     assert_eq!(rows[0].theirs.as_deref(), Some("[Int(6)]"));
+}
+
+
+#[test]
+fn catalog_lww_picks_the_newer_policy_change() {
+    let mut graph = CommitGraph::new();
+    let mut session = session("main");
+    execute(&mut graph, &mut session, &parse_ok("CREATE BRANCH feature")).unwrap();
+    let main_change = graph
+        .set_merge_policy("main", 1, MergePolicy::Record)
+        .unwrap();
+    let feature_change = graph
+        .set_merge_policy("feature", 1, MergePolicy::LastWriterWins)
+        .unwrap();
+    // The target (feature) is LWW, so the newer policy change wins.
+    execute(&mut graph, &mut session, &parse_ok("MERGE BRANCH main INTO feature")).unwrap();
+    assert!(graph.catalog_conflicts("feature").is_empty());
+
+    let expected = if feature_change > main_change {
+        MergePolicy::LastWriterWins
+    } else {
+        MergePolicy::Record
+    };
+    assert_eq!(graph.merge_policy("feature", 1), expected);
+}
+
+#[test]
+fn catalog_resolve_can_set_an_explicit_policy() {
+    let mut graph = CommitGraph::new();
+    let mut session = session("main");
+    execute(&mut graph, &mut session, &parse_ok("CREATE BRANCH feature")).unwrap();
+    graph.set_merge_policy("main", 1, MergePolicy::Record).unwrap();
+    graph
+        .set_merge_policy("feature", 1, MergePolicy::LastWriterWins)
+        .unwrap();
+    execute(&mut graph, &mut session, &parse_ok("MERGE BRANCH feature INTO main")).unwrap();
+    assert_eq!(graph.catalog_conflicts("main").len(), 1);
+
+    execute(&mut graph, &mut session, &parse_ok("RESOLVE CATALOG 1 WITH ABORT")).unwrap();
+    assert!(graph.catalog_conflicts("main").is_empty());
+    assert_eq!(graph.merge_policy("main", 1), MergePolicy::Abort);
+
+    let error = execute(&mut graph, &mut session, &parse_ok("RESOLVE CATALOG 1 WITH THEIRS"))
+        .expect_err("already resolved");
+    assert!(matches!(error, TxnError::UnknownCatalogConflict { table: 1 }));
+}
+
+#[test]
+fn lww_resolves_insert_versus_insert_and_delete() {
+    // insert vs insert on a fresh key: the newer row wins.
+    let mut graph = CommitGraph::new();
+    let mut first = session("main");
+    execute(&mut graph, &mut first, &parse_ok("CREATE BRANCH feature")).unwrap();
+    let root = graph.head("main").unwrap();
+    graph
+        .commit_changes_on_at(
+            "main",
+            vec![root],
+            "older insert",
+            vec![Change::insert(1, 42, vec![Value::Int(1)])],
+            100,
+        )
+        .unwrap();
+    graph
+        .commit_changes_on_at(
+            "feature",
+            vec![root],
+            "newer insert",
+            vec![Change::insert(1, 42, vec![Value::Int(2)])],
+            200,
+        )
+        .unwrap();
+    graph
+        .set_merge_policy("feature", 1, MergePolicy::LastWriterWins)
+        .unwrap();
+    execute(&mut graph, &mut first, &parse_ok("MERGE BRANCH main INTO feature")).unwrap();
+    let head = graph.head("feature").unwrap();
+    assert_eq!(graph.row_at(head, 1, 42), Some(vec![Value::Int(2)]));
+    assert!(graph.conflicts("feature").is_empty());
+
+    // insert vs delete on a fresh key: the newer delete wins.
+    let mut graph = CommitGraph::new();
+    let mut context = session("main");
+    execute(&mut graph, &mut context, &parse_ok("CREATE BRANCH feature")).unwrap();
+    let root = graph.head("main").unwrap();
+    graph
+        .commit_changes_on_at(
+            "main",
+            vec![root],
+            "older insert",
+            vec![Change::insert(2, 7, vec![Value::Int(1)])],
+            100,
+        )
+        .unwrap();
+    graph
+        .commit_changes_on_at(
+            "feature",
+            vec![root],
+            "newer delete",
+            vec![Change::delete(2, 7, vec![Value::Int(0)])],
+            200,
+        )
+        .unwrap();
+    graph
+        .set_merge_policy("feature", 2, MergePolicy::LastWriterWins)
+        .unwrap();
+    execute(&mut graph, &mut context, &parse_ok("MERGE BRANCH main INTO feature")).unwrap();
+    let head = graph.head("feature").unwrap();
+    assert_eq!(graph.row_at(head, 2, 7), None);
+    assert!(graph.conflicts("feature").is_empty());
+}
+
+#[test]
+fn a_resolved_conflict_can_conflict_again() {
+    let mut graph = CommitGraph::new();
+    let mut session = session("main");
+    execute(&mut graph, &mut session, &parse_ok("CREATE BRANCH feature")).unwrap();
+    graph.set_merge_policy("feature", 1, MergePolicy::Record).unwrap();
+    let base = graph.head("main").unwrap();
+    graph
+        .commit_changes_on(
+            "main",
+            vec![base],
+            "main",
+            vec![Change::update(1, 1, vec![Value::Int(0)], vec![Value::Int(1)])],
+        )
+        .unwrap();
+    graph
+        .commit_changes_on(
+            "feature",
+            vec![graph.head("feature").unwrap()],
+            "feature",
+            vec![Change::update(1, 1, vec![Value::Int(0)], vec![Value::Int(2)])],
+        )
+        .unwrap();
+    execute(&mut graph, &mut session, &parse_ok("MERGE BRANCH main INTO feature")).unwrap();
+    execute(&mut graph, &mut session, &parse_ok("USE BRANCH feature")).unwrap();
+    execute(&mut graph, &mut session, &parse_ok("RESOLVE 1 1 WITH OURS")).unwrap();
+    assert!(graph.conflicts("feature").is_empty());
+
+    // A second branch changes the same row from the post-merge head.
+    execute(&mut graph, &mut session, &parse_ok("CREATE BRANCH other")).unwrap();
+    graph
+        .commit_changes_on(
+            "feature",
+            vec![graph.head("feature").unwrap()],
+            "feature again",
+            vec![Change::update(1, 1, vec![Value::Int(2)], vec![Value::Int(3)])],
+        )
+        .unwrap();
+    graph
+        .commit_changes_on(
+            "other",
+            vec![graph.head("other").unwrap()],
+            "other",
+            vec![Change::update(1, 1, vec![Value::Int(2)], vec![Value::Int(4)])],
+        )
+        .unwrap();
+    execute(&mut graph, &mut session, &parse_ok("MERGE BRANCH other INTO feature")).unwrap();
+    let conflicts = graph.conflicts("feature");
+    assert_eq!(conflicts.len(), 1, "the new divergence is a fresh conflict");
+    assert_eq!(conflicts[0].ours, Some(vec![Value::Int(3)]));
+    assert_eq!(conflicts[0].theirs, Some(vec![Value::Int(4)]));
+}
+
+#[test]
+fn show_conflicts_is_ordered_by_table_and_key() {
+    let mut graph = CommitGraph::new();
+    let mut session = session("main");
+    execute(&mut graph, &mut session, &parse_ok("CREATE BRANCH feature")).unwrap();
+    graph.set_merge_policy("feature", 1, MergePolicy::Record).unwrap();
+    graph.set_merge_policy("feature", 2, MergePolicy::Record).unwrap();
+    let base = graph.head("main").unwrap();
+    let ours = vec![
+        Change::update(2, 5, vec![Value::Int(0)], vec![Value::Int(1)]),
+        Change::update(1, 9, vec![Value::Int(0)], vec![Value::Int(1)]),
+        Change::update(2, 1, vec![Value::Int(0)], vec![Value::Int(1)]),
+    ];
+    let theirs = vec![
+        Change::update(2, 5, vec![Value::Int(0)], vec![Value::Int(2)]),
+        Change::update(1, 9, vec![Value::Int(0)], vec![Value::Int(2)]),
+        Change::update(2, 1, vec![Value::Int(0)], vec![Value::Int(2)]),
+    ];
+    graph.commit_changes_on("main", vec![base], "ours", ours).unwrap();
+    graph
+        .commit_changes_on("feature", vec![graph.head("feature").unwrap()], "theirs", theirs)
+        .unwrap();
+    execute(&mut graph, &mut session, &parse_ok("MERGE BRANCH main INTO feature")).unwrap();
+    execute(&mut graph, &mut session, &parse_ok("USE BRANCH feature")).unwrap();
+
+    let BranchOutcome::Conflicts(rows) =
+        execute(&mut graph, &mut session, &parse_ok("SHOW CONFLICTS")).unwrap()
+    else {
+        panic!("show conflicts returns rows");
+    };
+    let keys: Vec<(u32, i64)> = rows.iter().map(|row| (row.table, row.key)).collect();
+    assert_eq!(keys, vec![(1, 9), (2, 1), (2, 5)]);
+}
+
+#[test]
+fn as_of_reads_pre_merge_rows_and_policies() {
+    let mut graph = CommitGraph::new();
+    let mut session = session("main");
+    execute(&mut graph, &mut session, &parse_ok("CREATE BRANCH feature")).unwrap();
+    let root = graph.head("main").unwrap();
+    let main_old = graph
+        .commit_changes_on(
+            "main",
+            vec![root],
+            "old value",
+            vec![Change::insert(1, 1, vec![Value::Int(10)])],
+        )
+        .unwrap();
+    graph
+        .commit_changes_on(
+            "main",
+            vec![main_old],
+            "new value",
+            vec![Change::update(1, 1, vec![Value::Int(10)], vec![Value::Int(20)])],
+        )
+        .unwrap();
+    graph.set_merge_policy("feature", 1, MergePolicy::Record).unwrap();
+
+    // Snapshot before the merge: old row, default policy.
+    assert_eq!(graph.row_at(main_old, 1, 1), Some(vec![Value::Int(10)]));
+    assert_eq!(
+        graph.catalog_at_commit(main_old).get(1),
+        MergePolicy::Abort
+    );
+
+    // Diverged heads are needed for a real merge; add a feature-side change.
+    graph
+        .commit_changes_on(
+            "feature",
+            vec![graph.head("feature").unwrap()],
+            "feature value",
+            vec![Change::insert(1, 2, vec![Value::Int(30)])],
+        )
+        .unwrap();
+    execute(&mut graph, &mut session, &parse_ok("MERGE BRANCH feature INTO main")).unwrap();
+    assert_eq!(
+        graph.merge_policy("main", 1),
+        MergePolicy::Record,
+        "the policy arrives with the merge"
+    );
+    let head = graph.head("main").unwrap();
+    assert_eq!(graph.row_at(head, 1, 1), Some(vec![Value::Int(20)]));
+    assert_eq!(graph.row_at(head, 1, 2), Some(vec![Value::Int(30)]));
+    // The pre-merge snapshot is unchanged and still reachable.
+    assert_eq!(graph.row_at(main_old, 1, 1), Some(vec![Value::Int(10)]));
+    assert_eq!(
+        graph.catalog_at_commit(main_old).get(1),
+        MergePolicy::Abort
+    );
 }
 

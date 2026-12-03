@@ -298,9 +298,15 @@ REOPEN BRANCH <name>
   在 feature 上 `SET MERGE POLICY` 不影响 main。
 - **catalog 三方合并**：合并时对 `catalog_at(base/ours/theirs)` 做值级三方比较：
   只有一侧改变 → 取该侧；两侧改成同值 → 收敛为一条；两侧改成不同值 →
-  `TxnError::CatalogConflicts(Vec<CatalogConflict>{table,base,ours,theirs})`，整个 merge 不落地。
+  按该表的策略处理：`Record` 把冲突写入合并提交（`Commit.catalog_conflicts`），
+  `LAST_WRITER_WINS` 取更新的一次策略变更，`Abort` 分支保留为防御（当前三值策略下不可达，
+  因为冲突意味着 ours 已改过该表；严格拒绝请用 `merge_write_checked`）。
   合并后的 catalog 变更写入 merge 提交（`Commit.catalog`），所以源分支的策略会随 merge
   进入目标分支，并在后续 `catalog_at` 中生效。
+- **catalog 冲突解决**：`SHOW CATALOG CONFLICTS` 列出未决项；
+  `RESOLVE CATALOG <table> WITH OURS|THEIRS|ABORT|RECORD|LWW` 生成解决提交
+  （`CatalogResolution`），`OURS` 不写变更，其余写 `CatalogChange::SetMergePolicy`。
+  未决集合由 `CommitGraph::catalog_conflicts(branch)` 沿第一父链回放得到。
 - **LAST_WRITER_WINS**：新增第三档策略，按**产生该行变更的提交**的 `(at_ms, commit id)`
   确定性择一（不是按分支 tip，避免策略提交把时间戳带偏），冲突直接转成赢家的
   `Change`、不落冲突表。  时间戳缺失（0）或两侧相同则退化为按 commit id 决胜，
@@ -338,16 +344,17 @@ REOPEN BRANCH <name>
 | RESOLVE | OURS、THEIRS（更新）、THEIRS（删除）、DELETE、行字面量、未知冲突、部分解决 | `resolve_*`、`resolving_one_conflict_leaves_the_others_active` |
 | 按表策略 | 混合 Abort/Record 全量失败、策略切换、分支隔离 | `per_table_policy_mixes_abort_and_record`、`set_merge_policy_parses_and_applies` |
 | LWW | 时间缺失、时间并列、时间优先（id 顺序双向相反）、update vs delete（两向） | `lww_*` 4 例 + `lww_resolves_delete_versus_update` |
-| catalog 合并 | 源侧变更传递、同值收敛、冲突中止、ours 保留、不相交并集、安装 base+delta、合并后影响后续 merge | `catalog_*` 7 例 |
+| catalog 合并 | 源侧变更传递、同值收敛、冲突记录 + SHOW + RESOLVE、LWW 自动择新、显式设置策略、ours 保留、不相交并集、安装 base+delta、合并后影响后续 merge | `catalog_*` 12 例 |
 | 持久化 | 策略变更是 catalog 提交、serde 往返、install 幂等 | `merge_policy_is_a_versioned_catalog_commit`、`catalog_snapshot_roundtrips_through_serde`、`installed_base_catalog_composes_with_branch_deltas` |
+
+本轮已补齐（2026-12-03）：LWW 的 insert-vs-insert / insert-vs-delete、
+catalog 级 RESOLVE、解决后再次冲突的序列、多冲突 SHOW 的排序、合并与 AS OF 快照读的组合。
 
 已知未覆盖（非本轮范围）：
 
-- LWW 的 insert-vs-insert / insert-vs-delete（新键）语义；
-- catalog 冲突目前只能 abort，没有 catalog 级 RESOLVE；
-- 同一键“解决后再次被合并冲突”的重复冲突序列；
-- 多冲突 SHOW 的行顺序（当前由 BTreeMap 按 table/key 决定）未显式断言；
-- 合并策略/冲突与 AS OF 快照读的组合。
+- catalog 冲突在 `Abort` 策略下的显式中止（当前三值策略下该分支不可达，见 §12.4）；
+- `RESOLVE CATALOG` 的批量解决 / 一次解决多表（目前只支持逐表）；
+- 合并策略变更的审计查询（`AS OF` + catalog 变更日志）尚无专门的 SQL 面。
 
 ## 13. 统计版本 / 统计驱动编码 / 线性 Arrow Window / RANGE 偏移（2026-12-03）
 
