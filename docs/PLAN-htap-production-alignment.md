@@ -409,7 +409,8 @@ cascades_rules 覆盖计划形状。
 
 状态（2026-12-04，完成）：`src/security.rs`、`src/telemetry.rs`、bitcode 版本窗口；
 `Chunk::mask` + `MaskedSink` 把列掩码接到 sink 路径，`ExecutionProfile::export`
-把真实 profile 转成 metrics/span；测试 8 例。
+把真实 profile 转成 metrics/span；`TenantAdmission` 的 RAII guard 接入
+`FlowRunner::with_quota`，运行开始准入、结束自动释放；测试 10 例。
 
 ### 阶段依赖
 

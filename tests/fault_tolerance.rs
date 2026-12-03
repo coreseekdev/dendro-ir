@@ -6,7 +6,9 @@ use dendro_ir::exec_plan::{ExecOp, ExecutionPlan, Fragment, FragmentId, PortRef,
 use dendro_ir::fault::{
     Cluster, CreditWindow, Node, ResourceLimit, ResourceUsage, RetryPolicy, Task, TaskState,
 };
+use dendro_ir::flow::FlowRunner;
 use dendro_ir::schedule::{NodeId, Schedule};
+use dendro_ir::security::{QuotaError, TenantAdmission, TenantQuota};
 
 #[test]
 fn retry_budget_is_consumed_and_tasks_fail_when_exhausted() {
@@ -55,6 +57,58 @@ fn memory_and_spill_limits_are_enforced() {
     assert!(!usage.spill(20, limit), "would exceed spill budget");
     usage.release_memory(20);
     assert_eq!(usage.memory_bytes, 0);
+}
+
+fn single_fragment_plan() -> ExecutionPlan {
+    let mut fragment = Fragment::new(FragmentId(0));
+    let source = fragment.add_operator(ExecOp::Source(SourceKind::Values));
+    let sink = fragment.add_operator(ExecOp::Sink(SinkKind::Result));
+    fragment.operator_mut(sink).inputs = vec![PortRef::new(source, 0)];
+    fragment.sources.push(source);
+    fragment.sinks.push(sink);
+    let mut plan = ExecutionPlan::new(FragmentId(0));
+    plan.add_fragment(fragment);
+    plan
+}
+
+#[test]
+fn shared_tenant_admission_limits_concurrency_and_memory() {
+    let admission = TenantAdmission::new(TenantQuota::new("acme", 100, 1));
+    let guard = admission.admit(60).expect("first query");
+    assert_eq!(admission.usage().concurrency, 1);
+    assert_eq!(admission.usage().memory_bytes, 60);
+    assert_eq!(admission.admit(10).unwrap_err(), QuotaError::Concurrency);
+
+    drop(guard);
+    assert_eq!(admission.usage(), Default::default());
+
+    let memory = TenantAdmission::new(TenantQuota::new("acme", 100, 2));
+    let first = memory.admit(60).expect("concurrency available");
+    assert_eq!(memory.admit(50).unwrap_err(), QuotaError::Memory);
+    drop(first);
+}
+
+#[test]
+fn flow_runner_admits_and_releases_a_tenant_slot() {
+    let plan = single_fragment_plan();
+    let admission = TenantAdmission::new(TenantQuota::new("acme", 100, 1));
+    let held = admission.admit(10).expect("another query holds the slot");
+
+    let mut runner = FlowRunner::new().with_quota(admission.clone(), 20);
+    let error = runner
+        .run(&plan, None, |_, _| Ok(Vec::new()))
+        .expect_err("quota saturated");
+    assert!(error.contains("tenant quota"), "{error}");
+
+    drop(held);
+    runner
+        .run(&plan, None, |_, _| Ok(Vec::new()))
+        .expect("slot released");
+    assert_eq!(
+        runner.quota_usage(),
+        Some(Default::default()),
+        "the run releases its slot"
+    );
 }
 
 #[test]

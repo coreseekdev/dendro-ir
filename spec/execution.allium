@@ -522,6 +522,8 @@ entity Contract {
     resource_usages: List<ResourceUsage>
     quota_usages: List<QuotaUsage>
     quota_errors: List<QuotaError>
+    tenant_admissions: List<TenantAdmission>
+    quota_guards: List<QuotaGuard>
     compaction_jobs: List<CompactionJob>
     segment_sets: List<SegmentSet>
     clusters: List<Cluster>
@@ -795,6 +797,15 @@ entity TenantQuota {
 value QuotaUsage {
     memory_bytes: Integer
     concurrency: Integer
+}
+
+value TenantAdmission {
+    tenant: String
+    usage: QuotaUsage
+}
+
+value QuotaGuard {
+    memory_bytes: Integer
 }
 
 value QuotaError {

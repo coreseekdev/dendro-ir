@@ -1,6 +1,8 @@
 //! Security and multi-tenancy contract (H20): column masks, tenant quotas and
 //! audit events.
 
+use std::sync::{Arc, Mutex};
+
 use crate::plan_key::fnv1a64;
 use crate::scalar::Value;
 
@@ -106,6 +108,73 @@ impl TenantQuota {
     pub fn release(&self, usage: &mut QuotaUsage, memory_bytes: u64) {
         usage.concurrency = usage.concurrency.saturating_sub(1);
         usage.memory_bytes = usage.memory_bytes.saturating_sub(memory_bytes);
+    }
+}
+
+/// Shared tenant admission: all sessions of a tenant point at the same usage,
+/// so the quota is enforced across queries, not per runner.
+#[derive(Clone, Debug)]
+pub struct TenantAdmission {
+    quota: TenantQuota,
+    usage: Arc<Mutex<QuotaUsage>>,
+}
+
+impl TenantAdmission {
+    pub fn new(quota: TenantQuota) -> Self {
+        Self {
+            quota,
+            usage: Arc::new(Mutex::new(QuotaUsage::default())),
+        }
+    }
+
+    pub fn quota(&self) -> &TenantQuota {
+        &self.quota
+    }
+
+    pub fn usage(&self) -> QuotaUsage {
+        *self
+            .usage
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// Admit one query holding `memory_bytes` until the guard is dropped.
+    pub fn admit(&self, memory_bytes: u64) -> Result<QuotaGuard, QuotaError> {
+        let mut usage = self
+            .usage
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        self.quota.admit(&mut usage, memory_bytes)?;
+        Ok(QuotaGuard {
+            admission: self.clone(),
+            memory_bytes,
+        })
+    }
+}
+
+/// RAII admission slot: dropping it returns the concurrency and memory.
+#[derive(Debug)]
+pub struct QuotaGuard {
+    admission: TenantAdmission,
+    memory_bytes: u64,
+}
+
+impl QuotaGuard {
+    pub fn memory_bytes(&self) -> u64 {
+        self.memory_bytes
+    }
+}
+
+impl Drop for QuotaGuard {
+    fn drop(&mut self) {
+        let mut usage = self
+            .admission
+            .usage
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        self.admission
+            .quota
+            .release(&mut usage, self.memory_bytes);
     }
 }
 

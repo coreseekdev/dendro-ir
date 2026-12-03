@@ -125,6 +125,8 @@ pub struct FlowRunner {
     epoch: u64,
     completed: BTreeSet<FragmentId>,
     retry: Option<crate::fault::RetryPolicy>,
+    quota: Option<crate::security::TenantAdmission>,
+    memory_bytes: u64,
 }
 
 impl FlowRunner {
@@ -140,6 +142,32 @@ impl FlowRunner {
     pub fn with_retry(mut self, policy: crate::fault::RetryPolicy) -> Self {
         self.retry = Some(policy);
         self
+    }
+
+    /// Enforce a tenant quota for every run: one concurrency slot plus the
+    /// given memory estimate, released when the run returns.
+    pub fn with_quota(
+        mut self,
+        admission: crate::security::TenantAdmission,
+        memory_bytes: u64,
+    ) -> Self {
+        self.quota = Some(admission);
+        self.memory_bytes = memory_bytes;
+        self
+    }
+
+    pub fn quota_usage(&self) -> Option<crate::security::QuotaUsage> {
+        self.quota.as_ref().map(|admission| admission.usage())
+    }
+
+    fn admit(&self) -> Result<Option<crate::security::QuotaGuard>, String> {
+        match &self.quota {
+            Some(admission) => admission
+                .admit(self.memory_bytes)
+                .map(Some)
+                .map_err(|error| format!("flow: tenant quota rejected the run: {error:?}")),
+            None => Ok(None),
+        }
     }
 
     fn attempts(&self) -> u32 {
@@ -180,6 +208,7 @@ impl FlowRunner {
     where
         F: FnMut(FragmentId, Vec<ArrowChunk>) -> Result<Vec<ArrowChunk>, String>,
     {
+        let _admission = self.admit()?;
         let flows = plan_flows_with_schedule(plan, schedule)?;
         let order = fragment_order(plan, &flows)?;
         let mut outputs: BTreeMap<FragmentId, Vec<ArrowChunk>> = BTreeMap::new();
@@ -234,6 +263,7 @@ impl FlowRunner {
     where
         F: Fn(FragmentId, Vec<ArrowChunk>) -> Result<Vec<ArrowChunk>, String> + Sync,
     {
+        let _admission = self.admit()?;
         let flows = plan_flows_with_schedule(plan, schedule)?;
         let order = fragment_order(plan, &flows)?;
         let mut outputs: BTreeMap<FragmentId, Vec<ArrowChunk>> = BTreeMap::new();
