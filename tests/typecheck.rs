@@ -417,3 +417,37 @@ fn values_types_attribute_supplies_the_schema() {
     assert!(output.is_none(), "no types means no guessed schema");
 }
 
+
+#[test]
+fn values_types_example_maps_each_documented_token() {
+    let mut module = Module::new();
+    let (_func, entry) = module.add_function("q", vec![], plan_type());
+    let (_values, values) = module.add_op(
+        entry,
+        "std.values",
+        vec![],
+        vec![plan_type()],
+        attrs(&[("types", Attr::Str("i32,bool,float,decimal".to_string()))]),
+        vec![],
+    );
+    module.add_op(entry, "std.return", vec![values[0]], vec![], BTreeMap::new(), vec![]);
+    let plan = lower(&module, &LowerOptions::default()).expect("lower values");
+    let output = plan
+        .fragment(FragmentId(0))
+        .operators
+        .iter()
+        .find(|operator| matches!(operator.op, ExecOp::Source(SourceKind::Values)))
+        .and_then(|operator| operator.output.clone())
+        .expect("values schema");
+    assert_eq!(output.columns[0].ty, Type::I32);
+    assert_eq!(output.columns[1].ty, Type::Bool);
+    assert_eq!(output.columns[2].ty, Type::Other("float".to_string()));
+    assert_eq!(
+        output.columns[3].ty,
+        Type::Decimal {
+            precision: None,
+            scale: None
+        }
+    );
+}
+

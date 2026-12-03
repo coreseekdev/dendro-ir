@@ -40,7 +40,7 @@
 | Op | 操作数 | 结果 | 关键属性/region |
 |---|---|---|---|
 | `std.table` | — | `!table` | `name` |
-| `std.values` | — | `!rel` | `rows` |
+| `std.values` | — | `!rel` | `rows`, `types?`（显式列类型，见 §2.1.1） |
 | `std.scan` | `!table` | `!rel` | `as_of` |
 | `std.field` | `!rel` | `!scalar` | `index`, `name` |
 | `std.filter` | `!rel`, `!bool` | `!rel` | — |
@@ -55,6 +55,23 @@
 | `std.cte` | — | `!rel` | region `body`, `name` |
 | `std.subquery` | `!rel` (outer) | `!rel` | region `body` |
 | `std.recursive_cte` | `!rel` (base) | `!rel` | region `step`, `name` |
+
+#### 2.1.1 `std.values` 的显式类型
+
+内联 VALUES 的类型由前端 binder 提供，IR **不**从字面量推断（`"1"` 既可能是
+int 也可能是 text，`NULL` 没有类型）。`types` 是按列顺序的逗号分隔 token，
+支持 `i64/i32/bool/text/float/decimal`（未知 token 落入 `!other`）：
+
+```text
+// 两列 (i64, text)，两行
+%v = std.values {
+  rows = [["1", "alice"], ["2", "bob"]],
+  types = "i64,text"
+} : !rel<...>
+```
+
+降界结果：`Source(Values)` 带两列 schema（`c0: i64`、`c1: text`）；
+没有 `types` 时 schema 保持 unknown，由后续 binder/engine 决定，不做猜测。
 
 ### 2.2 标量表达式
 
