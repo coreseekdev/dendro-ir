@@ -107,3 +107,74 @@ fn rank_keeps_peers_and_dense_rank_does_not() {
     assert_eq!(dense[0][2], Value::Int(1));
     assert_eq!(dense[1][2], Value::Int(1));
 }
+
+#[test]
+fn nulls_sort_last_ascending() {
+    let chunk = Chunk::new(vec![
+        vec![Value::Int(1), Value::Int(1), Value::Int(1)],
+        vec![Value::Int(1), Value::Null, Value::Int(2)],
+    ])
+    .unwrap();
+    let rows = run(vec![1, 0, 1, 1, 1, 0], chunk);
+    assert_eq!(rows[0][1], Value::Int(1));
+    assert_eq!(rows[1][1], Value::Int(2));
+    assert_eq!(rows[2][1], Value::Null);
+    assert_eq!(rows[2][2], Value::Int(3), "NULL is ordered last");
+}
+
+#[test]
+fn nulls_sort_first_descending() {
+    let chunk = Chunk::new(vec![
+        vec![Value::Int(1), Value::Int(1), Value::Int(1)],
+        vec![Value::Int(1), Value::Null, Value::Int(2)],
+    ])
+    .unwrap();
+    let rows = run(vec![1, 0, 1, 1, 0, 0], chunk);
+    assert_eq!(rows[0][1], Value::Null);
+    assert_eq!(rows[1][1], Value::Int(2));
+    assert_eq!(rows[2][1], Value::Int(1));
+}
+
+#[test]
+fn rank_skips_gaps_and_dense_rank_does_not() {
+    let chunk = Chunk::new(vec![
+        vec![Value::Int(1), Value::Int(1), Value::Int(1)],
+        vec![Value::Int(10), Value::Int(10), Value::Int(20)],
+    ])
+    .unwrap();
+    let rank = run(vec![1, 0, 1, 1, 1, 1], chunk.clone());
+    assert_eq!(rank[0][2], Value::Int(1));
+    assert_eq!(rank[1][2], Value::Int(1));
+    assert_eq!(rank[2][2], Value::Int(3), "rank skips the tied position");
+
+    let dense = run(vec![1, 0, 1, 1, 1, 2], chunk);
+    assert_eq!(dense[2][2], Value::Int(2), "dense_rank does not skip");
+}
+
+#[test]
+fn null_partition_keys_group_together() {
+    let chunk = Chunk::new(vec![
+        vec![Value::Null, Value::Null, Value::Int(1)],
+        vec![Value::Int(5), Value::Int(6), Value::Int(7)],
+    ])
+    .unwrap();
+    // partition by col0, order by col1, row_number
+    let rows = run(vec![1, 0, 1, 1, 1, 0], chunk);
+    assert_eq!(rows[0][1], Value::Int(5));
+    assert_eq!(rows[1][1], Value::Int(6));
+    assert_eq!(rows[1][2], Value::Int(2), "NULLs are one partition");
+    assert_eq!(rows[2][1], Value::Int(7));
+    assert_eq!(rows[2][2], Value::Int(1), "new partition restarts");
+}
+
+#[test]
+fn empty_input_produces_no_chunks() {
+    let chunk = Chunk::new(vec![vec![]]).unwrap();
+    let mut runtime = FixedRuntime(vec![chunk]);
+    let mut sink = Collect::default();
+    Vm::new()
+        .execute_dag(&plan(vec![1, 0, 1, 1, 1, 0]), FragmentId(0), &mut runtime, &mut sink)
+        .unwrap();
+    let rows: usize = sink.0.iter().map(|chunk| chunk.len()).sum();
+    assert_eq!(rows, 0);
+}

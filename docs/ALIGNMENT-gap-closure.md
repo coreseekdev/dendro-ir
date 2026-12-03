@@ -179,3 +179,15 @@ G1 至此完成：单一 std 源 + 单一解析路径。后续若要彻底删除
 - **子查询去关联**：`cascades_rules::DecorrelateExists` 把 `Filter(exists|in_subquery)`
   改写为 `SemiJoin(outer, subquery)`（payload 标记 `decorrelated`），`with_decorrelation()` 组合使用；
   悬空的子查询 group 报错。测试 `tests/decorrelation.rs`（4 例）。
+
+## 10. 窗口分区语义修正 + spec 同步（2026-12-03）
+
+- **分区语义修正**：分区键从 `Debug` 字符串改为原始 `Vec<Value>`（NULL 键归为同一分区、不做字符串拼接）；
+  ORDER BY 按 PostgreSQL 默认处理 NULL（ASC 置后、DESC 置前），NULL 之间互为一个 peer；
+  peer 判定改为逐值比较（浮点按位比较，NaN 与自身相等）；空输入直接返回空结果。
+  测试 `tests/vm_window.rs` 增至 7 例（NULL 排序/分区、rank 跳号 vs dense_rank、空输入）。
+- **Allium spec 同步**：新增 Branch/Commit/Change/TxnContext、Flow、TableStats、PlanKey 实体；
+  PlanNode.kind 增加 semi_join/window/setop/distinct；ExecutionPlan 增加 flows/txn；
+  新增 6 条规则 + 5 条不变式（提交归属分支、flow 端点、统计有序、PlanKey 完整、屏障位于 scan 之上）；
+  已解决的历史 open question 删除，保留 4 条真实的未决问题（合并策略、窗口 frame、编码阈值、stats 版本）。
+  `tests/spec.rs` 在 allium 可用时断言零 error/warning 与零 analyse findings。

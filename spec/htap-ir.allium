@@ -6,10 +6,10 @@
 -- Includes:
 --   - one logical IR: PlanNode + schema/placement/coverage/snapshot/branch;
 --   - scalar program; execution Chunk; bitcode-ish binary encoding;
---   - plan cache key, catalog stats, policy filters.
+--   - plan cache key, catalog stats, policy filters;
+--   - git-like transactions: branches, commits, row-level changes;
+--   - distributed flows and their routers/streams.
 -- Excludes:
---   - concrete bitcode byte layout (open question);
---   - distributed exchange/MPP (not in the mono-repo v1 scope);
 --   - optimizer search internals (Cascades/Memo live in src/memo.rs and
 --     src/cascades.rs; the spec models the resulting ExecutionPlan).
 
@@ -39,7 +39,7 @@ value ScanAlt {
 
 entity PlanNode {
     id: Integer
-    kind: scan | filter | having | project | join | aggregate | sort | limit | values | subquery
+    kind: scan | filter | having | project | join | semi_join | aggregate | window | sort | limit | values | subquery | setop | distinct
     children: List<PlanNode>
     schema: List<ColBinding>
     placement: List<ScanAlt>
@@ -90,6 +90,8 @@ entity ExecutionPlan {
     plan: PlanNode
     distributed: Boolean
     exchanges: List<Exchange>
+    flows: List<Flow>
+    txn: TxnContext?
 }
 
 entity Exchange {
@@ -97,6 +99,64 @@ entity Exchange {
     partition_keys: List<Integer>
 }
 
+-- ------------------------------------------------------------
+-- Transactions and branches (git-like)
+-- ------------------------------------------------------------
+
+entity Branch {
+    name: String
+    head: Commit?
+}
+
+entity Commit {
+    id: String
+    branch: String
+    parents: List<Commit>
+    changes: List<Change>
+    message: String
+}
+
+entity Change {
+    table_id: Integer
+    key: Integer
+    op: insert | update | delete
+}
+
+entity TxnContext {
+    branch: Branch
+    base: Commit?
+    isolation: snapshot
+}
+
+-- ------------------------------------------------------------
+-- Flows (distributed data movement)
+-- ------------------------------------------------------------
+
+entity Flow {
+    source_fragment: Integer
+    target_fragment: Integer
+    router: single | hash | mirror | passthrough
+    stream: ordered | unordered
+}
+
+-- ------------------------------------------------------------
+-- Statistics and plan cache
+-- ------------------------------------------------------------
+
+entity TableStats {
+    rows: Integer
+    ndv: List<Integer>
+    min_key: Integer
+    max_key: Integer
+}
+
+entity PlanKey {
+    plan_hash: String
+    params: List<Integer>
+    catalog_version: Integer
+    branch: String
+    snapshot: Integer?
+}
 ------------------------------------------------------------
 -- Rules
 ------------------------------------------------------------
@@ -152,6 +212,36 @@ rule ChunkSelectionValid {
     ensures: chunk.selection_is_whole_or_subset
 }
 
+rule CommitPinsABranch {
+    when: commit: Commit.created
+    ensures: commit.branch != ""
+}
+
+rule TxnIsASnapshotRead {
+    when: txn: TxnContext.created
+    ensures: txn.isolation = snapshot
+}
+
+rule FlowConnectsFragments {
+    when: flow: Flow.created
+    ensures: flow.source_fragment >= 0 and flow.target_fragment >= 0
+}
+
+rule StatsAreOrdered {
+    when: stats: TableStats.created
+    ensures: stats.rows >= 0 and stats.min_key <= stats.max_key
+}
+
+rule PlanKeyPinsCatalogAndBranch {
+    when: key: PlanKey.created
+    ensures: key.catalog_version > 0 and key.branch != ""
+}
+
+rule BarrierStaysAboveScan {
+    when: policy: PolicyFilter.created
+    requires: policy.uses_barrier
+    ensures: policy.plan.kind = scan
+}
 ------------------------------------------------------------
 -- Invariants
 ------------------------------------------------------------
@@ -197,14 +287,35 @@ invariant ChunksHaveValidSelection {
         chunk.selection_is_whole_or_subset
 }
 
+invariant CommitsBelongToABranch {
+    for commit in Commits:
+        commit.branch != ""
+}
+
+invariant FlowsConnectFragments {
+    for flow in Flows:
+        flow.source_fragment >= 0 and flow.target_fragment >= 0
+}
+
+invariant PlanKeysAreComplete {
+    for key in PlanKeys:
+        key.catalog_version > 0 and key.branch != ""
+}
+
+invariant TablesHaveOrderedStats {
+    for stats in TableStats:
+        stats.rows >= 0 and stats.min_key <= stats.max_key
+}
+invariant BranchesHaveNames {
+    for branch in Branches:
+        branch.name != ""
+}
 ------------------------------------------------------------
 -- Open Questions
 ------------------------------------------------------------
 
-open question "分布式 exchange/partition 的 IR 形态：作为 ExecutionPlan 物理算子，还是 PlanNode.placement 的一部分？"
-open question "bitcode 布局：自定义 TLV/varint，还是复用 LLVM bitstream？op code/type table/常量池/字符串表如何定？"
-open question "bitcode 与文本 dendro.ir v1 的等价边界：哪些注解（snapshot/txn_head/dispatch）不入 bitcode？"
-open question "分布式下的 partition/exchange 物理属性是否加入 PlanNode.placement，还是独立 execution plan？"
-open question "RLS 注入点：绑定期 PolicyFilter+Barrier 还是执行期 wrapper？barrier 的 leakproof 规则如何编码？"
+open question "分支合并冲突的策略：拒绝并要求手工解决，还是提供 auto-merge（同键同 op 可合并）？"
+open question "窗口 frame 语义：只做排名函数，还是支持 ROWS/RANGE/GROUPS 与滑动聚合？"
+open question "列编码选择阈值：字典/bitpack 的切换点是否需要按统计而非固定比例？"
 open question "catalog stats 的版本键：manifest version 足够，还是需要独立 stats version？"
 open question "写-only/tombstone：UPDATE/DELETE 在 IR 中保留为逻辑 DML，还是降为 append-only mutation？"

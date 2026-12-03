@@ -1202,17 +1202,18 @@ fn builtin_window(operator: &Operator, input: Vec<Chunk>) -> Result<Vec<Chunk>, 
             );
         }
     }
+    if rows.is_empty() {
+        return Ok(Vec::new());
+    }
 
-    // Partition by key, preserving first-seen partition order.
-    let mut groups: Vec<(String, Vec<Vec<Value>>)> = Vec::new();
+    // Partition on the raw key values (not a formatted string), so NULL keys
+    // group together and no formatting can alias two partitions.
+    let mut groups: Vec<(Vec<Value>, Vec<Vec<Value>>)> = Vec::new();
     for row in rows {
-        let mut key = String::new();
-        for column in &partitions {
-            key.push_str(&format!(
-                "{:?}|",
-                row.get(*column as usize).unwrap_or(&Value::Null)
-            ));
-        }
+        let key: Vec<Value> = partitions
+            .iter()
+            .map(|column| row.get(*column as usize).cloned().unwrap_or(Value::Null))
+            .collect();
         match groups.iter_mut().find(|(existing, _)| *existing == key) {
             Some((_, bucket)) => bucket.push(row),
             None => groups.push((key, vec![row])),
@@ -1225,8 +1226,7 @@ fn builtin_window(operator: &Operator, input: Vec<Chunk>) -> Result<Vec<Chunk>, 
             for (column, ascending) in &order {
                 let left = left.get(*column).unwrap_or(&Value::Null);
                 let right = right.get(*column).unwrap_or(&Value::Null);
-                let ordering = compare_values(left, right);
-                let ordering = if *ascending { ordering } else { ordering.reverse() };
+                let ordering = compare_window_values(left, right, *ascending);
                 if ordering != std::cmp::Ordering::Equal {
                     return ordering;
                 }
@@ -1241,7 +1241,10 @@ fn builtin_window(operator: &Operator, input: Vec<Chunk>) -> Result<Vec<Chunk>, 
                 .iter()
                 .map(|(column, _)| row.get(*column).cloned().unwrap_or(Value::Null))
                 .collect();
-            let new_peer = peer.as_ref() != Some(&order_values);
+            // Peers are rows with equal ordering values; NULL equals NULL here.
+            let new_peer = peer
+                .as_ref()
+                .is_none_or(|previous| !window_values_equal(previous, &order_values));
             if new_peer {
                 rank = position as i64 + 1;
                 dense += 1;
@@ -1264,6 +1267,44 @@ fn builtin_window(operator: &Operator, input: Vec<Chunk>) -> Result<Vec<Chunk>, 
         }
     }
     Ok(vec![Chunk::new(columns)?])
+}
+
+/// ORDER BY comparison with PostgreSQL NULL placement: NULLS LAST for ASC,
+/// NULLS FIRST for DESC.  Two NULLs are peers.
+fn compare_window_values(left: &Value, right: &Value, ascending: bool) -> std::cmp::Ordering {
+    match (left.is_null(), right.is_null()) {
+        (true, true) => std::cmp::Ordering::Equal,
+        (true, false) => {
+            if ascending {
+                std::cmp::Ordering::Greater
+            } else {
+                std::cmp::Ordering::Less
+            }
+        }
+        (false, true) => {
+            if ascending {
+                std::cmp::Ordering::Less
+            } else {
+                std::cmp::Ordering::Greater
+            }
+        }
+        (false, false) => {
+            let ordering = compare_values(left, right);
+            if ascending {
+                ordering
+            } else {
+                ordering.reverse()
+            }
+        }
+    }
+}
+
+fn window_values_equal(left: &[Value], right: &[Value]) -> bool {
+    left.len() == right.len()
+        && left.iter().zip(right).all(|(a, b)| match (a, b) {
+            (Value::Float(x), Value::Float(y)) => x.to_bits() == y.to_bits(),
+            _ => a == b,
+        })
 }
 
 /// Stable sort of every input row by the required ordering keys.
