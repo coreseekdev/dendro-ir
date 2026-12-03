@@ -19,6 +19,9 @@ pub struct Commit {
     pub parents: Vec<CommitId>,
     pub branch: String,
     pub message: String,
+    /// Commit time in epoch milliseconds; 0 when the writer did not record one.
+    /// `AS OF <timestamp>` walks the first-parent chain using this field.
+    pub at_ms: u64,
     /// Row-level changes carried by this commit (git-like patch).
     pub changes: Vec<Change>,
 }
@@ -76,6 +79,10 @@ pub enum TxnError {
     DanglingParent(CommitId),
     /// Two branches changed the same row differently.
     Conflict { table: u32, key: i64 },
+    /// `main` cannot be dropped: it is the root of every branch.
+    ProtectedBranch(String),
+    /// An `AS OF` literal that is neither a commit id nor a timestamp.
+    BadAsOf(String),
 }
 
 impl std::fmt::Display for TxnError {
@@ -93,6 +100,11 @@ impl std::fmt::Display for TxnError {
             TxnError::Conflict { table, key } => {
                 write!(f, "merge conflict on table {table} key {key}")
             }
+            TxnError::ProtectedBranch(name) => write!(f, "cannot drop branch `{name}`"),
+            TxnError::BadAsOf(raw) => write!(
+                f,
+                "`AS OF {raw}` is neither a commit id nor a timestamp"
+            ),
         }
     }
 }
@@ -190,6 +202,17 @@ impl CommitGraph {
         message: &str,
         changes: Vec<Change>,
     ) -> Result<CommitId, TxnError> {
+        self.new_commit_at(parents, branch, message, changes, 0)
+    }
+
+    fn new_commit_at(
+        &mut self,
+        parents: Vec<CommitId>,
+        branch: &str,
+        message: &str,
+        changes: Vec<Change>,
+        at_ms: u64,
+    ) -> Result<CommitId, TxnError> {
         if !parents.is_empty() {
             for parent in &parents {
                 if !self.commits.contains_key(parent) {
@@ -215,6 +238,7 @@ impl CommitGraph {
             parents,
             branch: branch.to_string(),
             message: message.to_string(),
+            at_ms,
             changes,
         };
         self.commits.insert(id, commit);
@@ -430,4 +454,191 @@ impl CommitGraph {
             .ok_or_else(|| TxnError::UnknownBranch(txn.branch.clone()))?;
         self.new_commit(vec![head, other], &txn.branch, &message.into())
     }
+
+    /// Commit on a branch with an explicit timestamp (used by `CHECKPOINT AT`
+    /// and by `AS OF <timestamp>` tests).  Same fast-forward check as
+    /// [`Self::commit_on`].
+    pub fn commit_on_at(
+        &mut self,
+        branch: &str,
+        parents: Vec<CommitId>,
+        message: impl Into<String>,
+        at_ms: u64,
+    ) -> Result<CommitId, TxnError> {
+        let head = self
+            .branches
+            .get(branch)
+            .copied()
+            .ok_or_else(|| TxnError::UnknownBranch(branch.to_string()))?;
+        if !parents.contains(&head) {
+            return Err(TxnError::NonFastForward {
+                expected: head,
+                actual: parents.first().copied().unwrap_or(head),
+            });
+        }
+        let message = message.into();
+        self.new_commit_at(parents, branch, &message, Vec::new(), at_ms)
+    }
+
+    /// Drop a branch reference.  `main` is protected, like in git.
+    pub fn drop_branch(&mut self, name: &str) -> Result<(), TxnError> {
+        if name == "main" {
+            return Err(TxnError::ProtectedBranch(name.to_string()));
+        }
+        match self.branches.remove(name) {
+            Some(_) => Ok(()),
+            None => Err(TxnError::UnknownBranch(name.to_string())),
+        }
+    }
+
+    /// Move a branch forward to `target` without creating a commit (fast
+    /// forward).  Every commit reachable from `target` must extend the current
+    /// head.
+    pub fn fast_forward(&mut self, branch: &str, target: CommitId) -> Result<(), TxnError> {
+        let head = self
+            .branches
+            .get(branch)
+            .copied()
+            .ok_or_else(|| TxnError::UnknownBranch(branch.to_string()))?;
+        if !self.commits.contains_key(&target) {
+            return Err(TxnError::UnknownCommit(target));
+        }
+        if !self.is_ancestor(head, target) {
+            return Err(TxnError::NonFastForward {
+                expected: head,
+                actual: target,
+            });
+        }
+        self.branches.insert(branch.to_string(), target);
+        Ok(())
+    }
+
+    /// Resolve an `AS OF` literal to a commit:
+    ///
+    /// - a 16-digit hex commit id names that commit exactly;
+    /// - otherwise an epoch-millisecond or ISO-8601 UTC timestamp selects the
+    ///   newest first-parent commit at or before it (`Ok(None)` when the
+    ///   timestamp predates the branch root).
+    ///
+    /// Commits written without a timestamp are not addressable by time and are
+    /// skipped by the history walk.
+    pub fn resolve_as_of(
+        &self,
+        branch: &str,
+        raw: &str,
+    ) -> Result<Option<CommitId>, TxnError> {
+        let literal = raw.trim().trim_matches(|c| c == '\'' || c == '"');
+        // A 16-digit hex id is only taken as a commit when it exists; otherwise
+        // it may be an all-digit epoch timestamp, so fall through to the time
+        // walk (a typo then surfaces as `BadAsOf`).
+        if let Some(id) = CommitId::from_hex(literal) {
+            if self.commits.contains_key(&id) {
+                return Ok(Some(id));
+            }
+        }
+        let target =
+            parse_as_of_ms(literal).map_err(|_| TxnError::BadAsOf(literal.to_string()))?;
+        let mut current = self
+            .branches
+            .get(branch)
+            .copied()
+            .ok_or_else(|| TxnError::UnknownBranch(branch.to_string()))?;
+        loop {
+            let commit = self
+                .commits
+                .get(&current)
+                .ok_or(TxnError::UnknownCommit(current))?;
+            if commit.at_ms != 0 && commit.at_ms <= target {
+                return Ok(Some(current));
+            }
+            match commit.parents.first() {
+                Some(parent) => current = *parent,
+                None => return Ok(None),
+            }
+        }
+    }
+}
+
+impl CommitId {
+    /// 16-digit lowercase hex, the external form used by `SHOW BRANCHES`.
+    pub fn to_hex(self) -> String {
+        format!("{:016x}", self.0)
+    }
+
+    /// Parse a 16-digit hex commit id (optionally `0x`-prefixed).
+    pub fn from_hex(text: &str) -> Option<Self> {
+        let text = text.strip_prefix("0x").unwrap_or(text);
+        if text.len() != 16 || !text.chars().all(|c| c.is_ascii_hexdigit()) {
+            return None;
+        }
+        u64::from_str_radix(text, 16).ok().map(CommitId)
+    }
+}
+
+/// `AS OF` timestamp: epoch milliseconds (all digits) or
+/// `YYYY-MM-DD[ T]HH:MM[:SS[.mmm]]Z?`, interpreted as UTC.
+fn parse_as_of_ms(raw: &str) -> Result<u64, ()> {
+    let text = raw.trim();
+    if !text.is_empty() && text.chars().all(|c| c.is_ascii_digit()) {
+        return text.parse::<u64>().map_err(|_| ());
+    }
+    let text = text.strip_suffix('Z').unwrap_or(text);
+    let text = text.strip_suffix("+00:00").unwrap_or(text);
+    let (date, time) = match text.split_once(['T', ' ']) {
+        Some((date, time)) => (date, Some(time)),
+        None => (text, None),
+    };
+    let mut parts = date.split('-');
+    let (year, month, day) = match (parts.next(), parts.next(), parts.next(), parts.next()) {
+        (Some(y), Some(m), Some(d), None) => (y, m, d),
+        _ => return Err(()),
+    };
+    let year = year.parse::<i64>().map_err(|_| ())?;
+    let month = month.parse::<u32>().map_err(|_| ())?;
+    let day = day.parse::<u32>().map_err(|_| ())?;
+    if !(1..=12).contains(&month) || !(1..=31).contains(&day) {
+        return Err(());
+    }
+    let mut hour = 0i64;
+    let mut minute = 0i64;
+    let mut second = 0i64;
+    let mut millis = 0i64;
+    if let Some(time) = time {
+        let (clock, fraction) = match time.split_once('.') {
+            Some((clock, fraction)) => (clock, Some(fraction)),
+            None => (time, None),
+        };
+        let fields: Vec<&str> = clock.split(':').collect();
+        if fields.is_empty() || fields.len() > 3 {
+            return Err(());
+        }
+        let parse = |value: &str| value.parse::<i64>().map_err(|_| ());
+        hour = parse(fields[0])?;
+        if let Some(value) = fields.get(1) {
+            minute = parse(value)?;
+        }
+        if let Some(value) = fields.get(2) {
+            second = parse(value)?;
+        }
+        if let Some(fraction) = fraction {
+            if fraction.is_empty() || !fraction.chars().all(|c| c.is_ascii_digit()) {
+                return Err(());
+            }
+            let head: String = fraction.chars().take(3).collect();
+            millis = head.parse::<i64>().map_err(|_| ())? * 10i64.pow(3 - head.len() as u32);
+        }
+        if !(0..24).contains(&hour) || !(0..60).contains(&minute) || !(0..61).contains(&second) {
+            return Err(());
+        }
+    }
+    // Civil date to Unix days (Howard Hinnant, proleptic Gregorian).
+    let yy = if month <= 2 { year - 1 } else { year };
+    let era = if yy >= 0 { yy } else { yy - 399 } / 400;
+    let yoe = yy - era * 400;
+    let mp = (month as i64 + 9) % 12;
+    let doy = (153 * mp + 2) / 5 + day as i64 - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146_097 + doe - 719_468;
+    let ms = ((days * 86_400 + hour * 3600 + minute * 60 + second) * 1_000) + millis;
+    u64::try_from(ms).map_err(|_| ())
 }

@@ -1215,46 +1215,15 @@ fn final_hash_aggregate(
 /// (column, ascending).., function]` with function 0 = row_number, 1 = rank,
 /// 2 = dense_rank.  The result appends one integer column.
 fn builtin_window(operator: &Operator, input: Vec<Chunk>) -> Result<Vec<Chunk>, VmError> {
-    let payload = &operator.payload;
-    if payload.is_empty() {
-        return Err("vm: window payload is empty".to_string());
-    }
-    let mut index = 0usize;
-    let partition_count = payload[index] as usize;
-    index += 1;
-    if index + partition_count > payload.len() {
-        return Err("vm: window partition keys truncated".to_string());
-    }
-    let partitions = payload[index..index + partition_count].to_vec();
-    index += partition_count;
-    if index >= payload.len() {
-        return Err("vm: window order section missing".to_string());
-    }
-    let order_count = payload[index] as usize;
-    index += 1;
-    if index + order_count * 2 + 1 > payload.len() {
-        return Err("vm: window order keys truncated".to_string());
-    }
-    let mut order: Vec<(usize, bool)> = Vec::with_capacity(order_count);
-    for _ in 0..order_count {
-        let column = payload[index] as usize;
-        let ascending = payload[index + 1] != 0;
-        order.push((column, ascending));
-        index += 2;
-    }
-    let function = payload[index];
-    if function > 2 {
-        return Err(format!("vm: unknown window function {function}"));
-    }
-
+    let spec = crate::window::WindowSpec::parse(&operator.payload)?;
     let mut width = 0usize;
     let mut rows: Vec<Vec<Value>> = Vec::new();
     for chunk in &input {
         width = width.max(chunk.column_count());
-        for row in 0..chunk.len() {
+        for index in 0..chunk.len() {
             rows.push(
                 chunk
-                    .row(row)
+                    .row(index)
                     .ok_or_else(|| "vm: row out of range".to_string())?,
             );
         }
@@ -1262,106 +1231,17 @@ fn builtin_window(operator: &Operator, input: Vec<Chunk>) -> Result<Vec<Chunk>, 
     if rows.is_empty() {
         return Ok(Vec::new());
     }
-
-    // Partition on the raw key values (not a formatted string), so NULL keys
-    // group together and no formatting can alias two partitions.
-    let mut groups: Vec<(Vec<Value>, Vec<Vec<Value>>)> = Vec::new();
-    for row in rows {
-        let key: Vec<Value> = partitions
-            .iter()
-            .map(|column| row.get(*column as usize).cloned().unwrap_or(Value::Null))
-            .collect();
-        match groups.iter_mut().find(|(existing, _)| *existing == key) {
-            Some((_, bucket)) => bucket.push(row),
-            None => groups.push((key, vec![row])),
-        }
+    for row in &mut rows {
+        row.resize(width, Value::Null);
     }
-
-    let mut out_rows: Vec<Vec<Value>> = Vec::new();
-    for (_, mut bucket) in groups {
-        bucket.sort_by(|left, right| {
-            for (column, ascending) in &order {
-                let left = left.get(*column).unwrap_or(&Value::Null);
-                let right = right.get(*column).unwrap_or(&Value::Null);
-                let ordering = compare_window_values(left, right, *ascending);
-                if ordering != std::cmp::Ordering::Equal {
-                    return ordering;
-                }
-            }
-            std::cmp::Ordering::Equal
-        });
-        let mut dense = 0i64;
-        let mut peer: Option<Vec<Value>> = None;
-        let mut rank = 0i64;
-        for (position, mut row) in bucket.into_iter().enumerate() {
-            let order_values: Vec<Value> = order
-                .iter()
-                .map(|(column, _)| row.get(*column).cloned().unwrap_or(Value::Null))
-                .collect();
-            // Peers are rows with equal ordering values; NULL equals NULL here.
-            let new_peer = peer
-                .as_ref()
-                .is_none_or(|previous| !window_values_equal(previous, &order_values));
-            if new_peer {
-                rank = position as i64 + 1;
-                dense += 1;
-                peer = Some(order_values);
-            }
-            let value = match function {
-                0 => position as i64 + 1,
-                1 => rank,
-                _ => dense,
-            };
-            row.push(Value::Int(value));
-            out_rows.push(row);
-        }
-    }
-
-    let mut columns: Vec<Vec<Value>> = vec![Vec::with_capacity(out_rows.len()); width + 1];
-    for row in out_rows {
-        for (column_index, column) in columns.iter_mut().enumerate() {
-            column.push(row.get(column_index).cloned().unwrap_or(Value::Null));
+    let computed = crate::window::compute(rows, &spec)?;
+    let mut columns: Vec<Vec<Value>> = vec![Vec::with_capacity(computed.len()); width + 1];
+    for row in computed {
+        for (index, column) in columns.iter_mut().enumerate() {
+            column.push(row.get(index).cloned().unwrap_or(Value::Null));
         }
     }
     Ok(vec![Chunk::new(columns)?])
-}
-
-/// ORDER BY comparison with PostgreSQL NULL placement: NULLS LAST for ASC,
-/// NULLS FIRST for DESC.  Two NULLs are peers.
-fn compare_window_values(left: &Value, right: &Value, ascending: bool) -> std::cmp::Ordering {
-    match (left.is_null(), right.is_null()) {
-        (true, true) => std::cmp::Ordering::Equal,
-        (true, false) => {
-            if ascending {
-                std::cmp::Ordering::Greater
-            } else {
-                std::cmp::Ordering::Less
-            }
-        }
-        (false, true) => {
-            if ascending {
-                std::cmp::Ordering::Less
-            } else {
-                std::cmp::Ordering::Greater
-            }
-        }
-        (false, false) => {
-            let ordering = compare_values(left, right);
-            if ascending {
-                ordering
-            } else {
-                ordering.reverse()
-            }
-        }
-    }
-}
-
-fn window_values_equal(left: &[Value], right: &[Value]) -> bool {
-    left.len() == right.len()
-        && left.iter().zip(right).all(|(a, b)| match (a, b) {
-            (Value::Float(x), Value::Float(y)) => x.to_bits() == y.to_bits(),
-            _ => a == b,
-        })
 }
 
 /// Semi/anti join.  Payload: `[kind_code, anti_flag, left_col, right_col, ...]`.

@@ -10,6 +10,7 @@ pub mod adaptive;
 pub mod analyze;
 pub mod arrow_chunk;
 pub mod bitcode;
+pub mod branch;
 pub mod caps;
 pub mod cascades;
 pub mod cascades_rules;
@@ -43,6 +44,7 @@ pub mod text;
 pub mod txn;
 pub mod verify;
 pub mod vm;
+pub mod window;
 
 pub use caps::{lookup_target, LossKind, Support, TargetProfile};
 pub use compat::{compatible, Compatibility};

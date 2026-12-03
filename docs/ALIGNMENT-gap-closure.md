@@ -192,7 +192,7 @@ G1 至此完成：单一 std 源 + 单一解析路径。后续若要彻底删除
 - **Allium spec 同步**：新增 Branch/Commit/Change/TxnContext、Flow、TableStats、PlanKey 实体；
   PlanNode.kind 增加 semi_join/window/setop/distinct；ExecutionPlan 增加 flows/txn；
   新增 6 条规则 + 5 条不变式（提交归属分支、flow 端点、统计有序、PlanKey 完整、屏障位于 scan 之上）；
-  已解决的历史 open question 删除，保留 4 条真实的未决问题（合并策略、窗口 frame、编码阈值、stats 版本）。
+  已解决的历史 open question 删除（窗口 frame 已在 §12 解决），保留 3 条真实的未决问题（合并策略、编码阈值、stats 版本）。
   `tests/spec.rs` 在 allium 可用时断言零 error/warning 与零 analyse findings。
 
 ## 11. 会话级 plan cache + Arrow exchange/window 向量化（2026-12-03）
@@ -207,4 +207,57 @@ G1 至此完成：单一 std 源 + 单一解析路径。后续若要彻底删除
   NaN 行独立成组以匹配 `Value` 等值语义），组内用类型化比较排序（PG NULL 位置、浮点 total order、布尔视为 peer），
   peer 判定按浮点位模式，最后用 `take` 重排并追加 Int64 排名列。payload 不合法时返回 `None` 回退 runtime hook，
   因此“无 hook 必须失败”的既有约束保留。测试 `tests/arrow_window.rs`（8 例，与 Value VM 逐行对比）。
-- **范围说明**：线性 Arrow VM 仍不支持 Window（保持显式报错）；窗口 frame、NTILE/LEAD/LAG 未实现。
+- **范围说明**：线性 Arrow VM 仍不支持 Window（保持显式报错）；两个 VM 的窗口语义已统一到 `src/window.rs`（见 §12）。
+
+## 12. 窗口 frame / NTILE / LAG / LEAD + git 式分支语法（2026-12-03）
+
+### 12.1 窗口语义核心
+
+- 新增 `src/window.rs`：唯一的窗口语义实现，Value VM 与 Arrow 路径都走它
+  （Arrow 侧先把 chunk 物化成行、算完再转回 `RecordBatch`，因此两条路径逐行一致）。
+- payload 在原有 `[分区数, 分区列.., 排序列数, (列,升序).., 函数]` 之后追加尾段
+  `[frame_mode, start_kind, start_n, end_kind, end_n, arg_column, offset]`；
+  旧计划没有尾段时按 SQL 默认帧解释（有 ORDER 时 RANGE UNBOUNDED PRECEDING..CURRENT ROW，
+  无 ORDER 时整个分区），因此历史 bitcode/文本计划仍可执行。
+- 函数：0 row_number、1 rank、2 dense_rank、3 ntile、4 lag、5 lead、6 count、7 sum、8 avg、9 min、10 max。
+  `arg_column = u32::MAX` 表示无参数（排名、`count(*)`）；`offset` 是 NTILE 桶数或 LAG/LEAD 偏移。
+- frame：ROWS 全部边界组合；GROUPS 按 peer 组计数；RANGE 支持
+  UNBOUNDED PRECEDING / CURRENT ROW / UNBOUNDED FOLLOWING，**数值偏移的 RANGE 显式拒绝**
+  （前端改用 ROWS/GROUPS，不能静默近似）。空帧：count=0，其余为 NULL。
+- 语义细节：分区键用原始 `Value` 比较（NULL 同组、NaN 行各自成组以匹配 `Value` 等值语义）；
+  排序用 PG NULL 位置（ASC 置后、DESC 置前）；peer 判定按浮点位模式；布尔按 false<true 排序。
+- 降界：`std.window` 新增可选属性 `frame`（rows/range/groups）、`frame_start`/`frame_end`
+  （`unbounded_preceding` / `N preceding` / `current_row` / `N following` / `unbounded_following`）、
+  `arg`（expr 下标，lag/lead/聚合必填）、`offset`（ntile 必填且非 0，lag/lead 默认 1）。
+- 测试：`tests/vm_window.rs` 16 例、`tests/arrow_window.rs` 10 例（逐行对比）、
+  `tests/lower_ops.rs` 新增 frame 编码/默认帧/lag 缺参/range 偏移拒绝 3 例。
+
+### 12.2 git 式分支语句
+
+参照旧 dendro（`crates/dendro-core/src/sql/mod.rs` 的 branch 拦截层），在 IR 层提供
+语句解析与执行，SQL 前端只需在 sqlparser 之前调用：
+
+```text
+CREATE BRANCH [IF NOT EXISTS] <name> [FROM <branch>]
+DROP BRANCH [IF EXISTS] <name>
+USE BRANCH <name>
+SHOW BRANCHES
+MERGE BRANCH <from> INTO <into>
+CHECKPOINT [AS '<message>']
+REOPEN BRANCH <name>
+```
+
+- `src/branch.rs::parse` 识别上述语句（大小写不敏感、允许结尾分号、标识符可用引号/反引号），
+  未命中返回 `Ok(None)` 交回 SQL 解析器；`execute` 在 `CommitGraph` 上执行并驱动 `Session`。
+- 合并：祖先关系决定 up-to-date / fast-forward（移动引用，不造提交）/ 双父合并提交；
+  同行不同操作返回 `TxnError::Conflict`。`main` 不允许 DROP（`ProtectedBranch`）。
+  `USE BRANCH` 切换会话并清空计划缓存，旧分支的计划不会泄漏。
+  `REOPEN BRANCH` 只做存在性校验——本模型没有需要恢复的 fenced writer。
+- 时间旅行：`rewrite_time_travel` 从查询中剥离 `FOR SYSTEM_TIME AS OF '<...>'`，
+  `CommitGraph::resolve_as_of` 接受 16 位十六进制提交号、epoch 毫秒或 ISO-8601 UTC，
+  按第一父链找不晚于该时间的提交（早于根提交返回 `None`）；结果即 `ScanSpec::as_of` 快照
+  （`branch::snapshot_id`）。`Commit` 新增 `at_ms`（0 表示未记录时间，按时间检索时跳过）。
+- 测试：`tests/branch.rs` 8 例（解析全语句、创建/切换/删除、SHOW 行、fast-forward/up-to-date/双父合并、
+  冲突、CHECKPOINT、AS OF 提交与时间戳、时间旅行子句剥离）。
+- spec：`WindowFrame`、`PlanNode.frame`、`BranchStatement` 实体与
+  `BranchStatementsNameABranch` 规则已加入 `spec/htap-ir.allium`；窗口 frame 的 open question 关闭。

@@ -173,76 +173,21 @@ impl ArrowChunk {
         Ok(crate::plan_key::fnv1a64(seed.as_bytes()))
     }
 
-    /// Columnar `row_number` / `rank` / `dense_rank`.  Returns `None` when the
-    /// payload is not a window spec this path understands, so callers can fall
-    /// back to the runtime hook.
+    /// Window ranking and aggregate functions via the shared semantics in
+    /// crate::window.  Returns None when the payload is not a window spec this
+    /// path understands, so callers can fall back to the runtime hook.
     pub fn window(&self, operator: &crate::exec_plan::Operator) -> Option<Result<Self, String>> {
-        let spec = WindowSpec::parse(&operator.payload)?;
+        let spec = match crate::window::WindowSpec::parse(&operator.payload) {
+            Ok(spec) => spec,
+            Err(_) => return None,
+        };
         Some(self.window_spec(&spec))
     }
 
-    fn window_spec(&self, spec: &WindowSpec) -> Result<Self, String> {
-        let rows = self.len();
-        let mut groups: Vec<Vec<u32>> = Vec::new();
-        let mut lookup: std::collections::HashMap<Vec<CellKey>, usize> =
-            std::collections::HashMap::new();
-        for row in 0..rows {
-            let physical = self.physical_row(row)?;
-            let mut key = Vec::with_capacity(spec.partitions.len());
-            for column in &spec.partitions {
-                key.push(cell_key(&self.batch, physical, *column, true)?);
-            }
-            let index = match lookup.get(&key) {
-                Some(index) => *index,
-                None => {
-                    groups.push(Vec::new());
-                    let index = groups.len() - 1;
-                    lookup.insert(key, index);
-                    index
-                }
-            };
-            groups[index].push(row as u32);
-        }
-
-        let mut order_rows: Vec<u32> = Vec::with_capacity(rows);
-        let mut ranks: Vec<i64> = Vec::with_capacity(rows);
-        for mut members in groups {
-            members.sort_by(|left, right| {
-                compare_window_rows(&self.batch, *left as usize, *right as usize, &spec.order)
-            });
-            let mut dense = 0i64;
-            let mut rank = 0i64;
-            let mut peer: Option<Vec<CellKey>> = None;
-            for (position, row) in members.iter().enumerate() {
-                let physical = self.physical_row(*row as usize)?;
-                let mut key = Vec::with_capacity(spec.order.len());
-                for (column, _) in &spec.order {
-                    key.push(cell_key(&self.batch, physical, *column, false)?);
-                }
-                if peer.as_ref() != Some(&key) {
-                    rank = position as i64 + 1;
-                    dense += 1;
-                    peer = Some(key);
-                }
-                let value = match spec.function {
-                    0 => position as i64 + 1,
-                    1 => rank,
-                    _ => dense,
-                };
-                order_rows.push(*row);
-                ranks.push(value);
-            }
-        }
-
-        let taken = self.take_rows(&order_rows)?;
-        let schema = taken.batch.schema();
-        let mut fields: Vec<Field> = schema.fields().iter().map(|field| field.as_ref().clone()).collect();
-        fields.push(Field::new(fresh_name(&schema, taken.batch.num_columns()), DataType::Int64, false));
-        let mut columns: Vec<ArrayRef> = taken.batch.columns().to_vec();
-        columns.push(Arc::new(Int64Array::from(ranks)));
-        let batch = RecordBatch::try_new(Arc::new(Schema::new(fields)), columns)
-            .map_err(|error| format!("arrow chunk: window: {error}"))?;
-        ArrowChunk::new(batch, None)
+    fn window_spec(&self, spec: &crate::window::WindowSpec) -> Result<Self, String> {
+        let values = self.to_value_chunk()?;
+        let computed = crate::window::compute_chunk(&values, spec)?;
+        ArrowChunk::from_value_chunk(&computed)
     }
 
     fn physical_row(&self, row: usize) -> Result<usize, String> {
@@ -671,135 +616,3 @@ fn debug_cell(array: &ArrayRef, row: usize) -> Result<String, String> {
     ))
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
-enum CellKey {
-    Null,
-    Bool(bool),
-    Int(i64),
-    Float(u64),
-    Text(String),
-    /// A NaN row never equals another row under `Value` equality, so it gets a
-    /// partition of its own; peer comparison keeps the bit pattern instead.
-    Nan(usize),
-}
-
-fn cell_key(
-    batch: &RecordBatch,
-    row: usize,
-    column: usize,
-    nan_unique: bool,
-) -> Result<CellKey, String> {
-    let Some(array) = batch.columns().get(column) else {
-        return Ok(CellKey::Null);
-    };
-    if array.is_null(row) {
-        return Ok(CellKey::Null);
-    }
-    if let Some(values) = array.as_any().downcast_ref::<Int64Array>() {
-        return Ok(CellKey::Int(values.value(row)));
-    }
-    if let Some(values) = array.as_any().downcast_ref::<Float64Array>() {
-        let value = values.value(row);
-        if value.is_nan() {
-            if nan_unique {
-                return Ok(CellKey::Nan(row));
-            }
-            return Ok(CellKey::Float(value.to_bits()));
-        }
-        // -0.0 and 0.0 compare equal in the value model.
-        let canonical = if value == 0.0 { 0.0f64 } else { value };
-        return Ok(CellKey::Float(canonical.to_bits()));
-    }
-    if let Some(values) = array.as_any().downcast_ref::<StringArray>() {
-        return Ok(CellKey::Text(values.value(row).to_string()));
-    }
-    if let Some(values) = array.as_any().downcast_ref::<BooleanArray>() {
-        return Ok(CellKey::Bool(values.value(row)));
-    }
-    Err(format!(
-        "arrow chunk: cannot group on type {:?}",
-        array.data_type()
-    ))
-}
-
-/// Window ORDER BY comparison: PostgreSQL NULL placement, floats by total order,
-/// booleans treated as peers (the reference VM has no boolean ordering).
-fn compare_window_rows(
-    batch: &RecordBatch,
-    left: usize,
-    right: usize,
-    order: &[(usize, bool)],
-) -> std::cmp::Ordering {
-    for (column, ascending) in order {
-        let Some(array) = batch.columns().get(*column) else {
-            continue;
-        };
-        let left_value = sort_value(array, left);
-        let right_value = sort_value(array, right);
-        let ordering = match (&left_value, &right_value) {
-            (SortValue::Null, SortValue::Null) => std::cmp::Ordering::Equal,
-            (SortValue::Null, _) => std::cmp::Ordering::Greater,
-            (_, SortValue::Null) => std::cmp::Ordering::Less,
-            (SortValue::Int(a), SortValue::Int(b)) => a.cmp(b),
-            (SortValue::Float(a), SortValue::Float(b)) => a.total_cmp(b),
-            (SortValue::Text(a), SortValue::Text(b)) => a.cmp(b),
-            _ => std::cmp::Ordering::Equal,
-        };
-        let ordering = if *ascending {
-            ordering
-        } else {
-            ordering.reverse()
-        };
-        if ordering != std::cmp::Ordering::Equal {
-            return ordering;
-        }
-    }
-    std::cmp::Ordering::Equal
-}
-
-struct WindowSpec {
-    partitions: Vec<usize>,
-    order: Vec<(usize, bool)>,
-    function: u32,
-}
-
-impl WindowSpec {
-    /// Payload: `[partition_count, keys..., order_count, (col, asc)..., function]`.
-    fn parse(payload: &[u32]) -> Option<Self> {
-        let mut index = 0usize;
-        let partition_count = *payload.get(index)? as usize;
-        index += 1;
-        let partitions = payload
-            .get(index..index + partition_count)?
-            .iter()
-            .map(|column| *column as usize)
-            .collect();
-        index += partition_count;
-        let order_count = *payload.get(index)? as usize;
-        index += 1;
-        let mut order = Vec::with_capacity(order_count);
-        for _ in 0..order_count {
-            let column = *payload.get(index)? as usize;
-            let ascending = *payload.get(index + 1)? != 0;
-            order.push((column, ascending));
-            index += 2;
-        }
-        let function = *payload.get(index)?;
-        if function > 2 {
-            return None;
-        }
-        Some(Self {
-            partitions,
-            order,
-            function,
-        })
-    }
-}
-
-fn fresh_name(schema: &Schema, columns: usize) -> String {
-    let mut name = format!("c{columns}");
-    while schema.field_with_name(&name).is_ok() {
-        name.push('_');
-    }
-    name
-}

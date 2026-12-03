@@ -69,6 +69,14 @@ impl Session {
         self.cache.fetch(key, || plan.to_bitcode())
     }
 
+    /// Switch the session to another branch.  Cached plans belong to the old
+    /// branch, so the cache is dropped.
+    pub fn set_branch(&mut self, branch: impl Into<String>) {
+        self.branch = branch.into();
+        self.snapshot = None;
+        self.cache.clear();
+    }
+
     /// Drop every cached plan (catalog or branch changed).
     pub fn invalidate(&mut self) {
         self.cache.clear();

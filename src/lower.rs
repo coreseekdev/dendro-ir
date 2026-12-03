@@ -602,9 +602,17 @@ impl Lowerer<'_> {
         let order = parse_order(op)?;
         let function = match op.attrs.get("func") {
             Some(Attr::Str(value)) => match value.to_ascii_lowercase().as_str() {
-                "row_number" => 0,
-                "rank" => 1,
-                "dense_rank" => 2,
+                "row_number" => crate::window::FN_ROW_NUMBER,
+                "rank" => crate::window::FN_RANK,
+                "dense_rank" => crate::window::FN_DENSE_RANK,
+                "ntile" => crate::window::FN_NTILE,
+                "lag" => crate::window::FN_LAG,
+                "lead" => crate::window::FN_LEAD,
+                "count" => crate::window::FN_COUNT,
+                "sum" => crate::window::FN_SUM,
+                "avg" => crate::window::FN_AVG,
+                "min" => crate::window::FN_MIN,
+                "max" => crate::window::FN_MAX,
                 _ => {
                     return Err(LowerError::BadAttr {
                         op: op.name.clone(),
@@ -627,6 +635,7 @@ impl Lowerer<'_> {
             })?;
             payload.push(self.field_ordinal(value, &op.name)?);
         }
+        let ordered = !order.is_empty();
         payload.push(order.len() as u32);
         for (index, ascending) in order {
             let value = *exprs.get(index).ok_or_else(|| LowerError::BadAttr {
@@ -637,6 +646,106 @@ impl Lowerer<'_> {
             payload.push(u32::from(ascending));
         }
         payload.push(function);
+        // Frame tail: mode, start bound, end bound, argument column, offset.
+        let mode = match op.attrs.get("frame") {
+            Some(Attr::Str(value)) => match value.to_ascii_lowercase().as_str() {
+                "rows" => 1,
+                "range" => 2,
+                "groups" => 3,
+                _ => {
+                    return Err(LowerError::BadAttr {
+                        op: op.name.clone(),
+                        attr: "frame".to_string(),
+                    });
+                }
+            },
+            None => 2,
+            _ => {
+                return Err(LowerError::BadAttr {
+                    op: op.name.clone(),
+                    attr: "frame".to_string(),
+                });
+            }
+        };
+        let default_end = if ordered {
+            (4, 0)
+        } else {
+            (2, 0)
+        };
+        let (start_kind, start_n) = parse_bound(op, "frame_start", (0, 0))?;
+        let (end_kind, end_n) = parse_bound(op, "frame_end", default_end)?;
+        if start_kind == 4 || end_kind == 0 || (start_kind > 4) || (end_kind > 4) {
+            return Err(LowerError::BadAttr {
+                op: op.name.clone(),
+                attr: "frame".to_string(),
+            });
+        }
+        if mode == 2 && (matches!(start_kind, 1 | 3) || matches!(end_kind, 1 | 3)) {
+            return Err(LowerError::Unsupported {
+                op: op.name.clone(),
+                hint: "RANGE frames with numeric offsets are not supported; use ROWS or GROUPS"
+                    .to_string(),
+            });
+        }
+        crate::window::validate_bounds(start_kind, start_n, end_kind, end_n).map_err(|_| {
+            LowerError::BadAttr {
+                op: op.name.clone(),
+                attr: "frame".to_string(),
+            }
+        })?;
+        let arg = match op.attrs.get("arg") {
+            Some(Attr::Int(index)) => {
+                let index = *index;
+                if index < 0 || index as usize >= exprs.len() {
+                    return Err(LowerError::BadAttr {
+                        op: op.name.clone(),
+                        attr: "arg".to_string(),
+                    });
+                }
+                Some(index as u32)
+            }
+            None => None,
+            _ => {
+                return Err(LowerError::BadAttr {
+                    op: op.name.clone(),
+                    attr: "arg".to_string(),
+                });
+            }
+        };
+        let requires_arg = matches!(
+            function,
+            crate::window::FN_LAG
+                | crate::window::FN_LEAD
+                | crate::window::FN_SUM
+                | crate::window::FN_AVG
+                | crate::window::FN_MIN
+                | crate::window::FN_MAX
+        );
+        if requires_arg && arg.is_none() {
+            return Err(LowerError::BadAttr {
+                op: op.name.clone(),
+                attr: "arg".to_string(),
+            });
+        }
+        let offset = match op.attrs.get("offset") {
+            Some(Attr::Int(value)) if *value >= 0 => *value as u32,
+            Some(Attr::Int(_)) | Some(_) => {
+                return Err(LowerError::BadAttr {
+                    op: op.name.clone(),
+                    attr: "offset".to_string(),
+                });
+            }
+            None => 1,
+        };
+        if function == crate::window::FN_NTILE && offset == 0 {
+            return Err(LowerError::BadAttr {
+                op: op.name.clone(),
+                attr: "offset".to_string(),
+            });
+        }
+        payload.extend([mode, start_kind, start_n, end_kind, end_n]);
+        payload.push(arg.unwrap_or(crate::window::NO_ARG));
+        payload.push(offset);
         let id = self.add(ExecOp::Window, vec![input], Vec::new());
         self.fragment.operator_mut(id).payload = payload;
         self.bind(op, id);
@@ -806,6 +915,50 @@ fn parse_indices(op: &Operation, name: &str) -> Result<Vec<usize>, LowerError> {
         })?);
     }
     Ok(out)
+}
+
+/// Frame bound attribute: `unbounded_preceding`, `preceding:N`,
+/// `current_row`, `following:N`, `unbounded_following` (spaces and colons are
+/// interchangeable, case-insensitive).  Returns `(kind, amount)`.
+fn parse_bound(
+    op: &Operation,
+    name: &str,
+    default: (u32, u32),
+) -> Result<(u32, u32), LowerError> {
+    let Some(attr) = op.attrs.get(name) else {
+        return Ok(default);
+    };
+    let Attr::Str(spec) = attr else {
+        return Err(LowerError::BadAttr {
+            op: op.name.clone(),
+            attr: name.to_string(),
+        });
+    };
+    let text = spec.trim().to_ascii_lowercase().replace([' ', ':'], "_");
+    let parsed = match text.as_str() {
+        "unbounded_preceding" => Some((0, 0)),
+        "current_row" => Some((2, 0)),
+        "unbounded_following" => Some((4, 0)),
+        "preceding" => Some((1, 1)),
+        "following" => Some((3, 1)),
+        _ => {
+            if let Some(rest) = text.strip_prefix("preceding_") {
+                rest.parse::<u32>().ok().map(|amount| (1, amount))
+            } else if let Some(rest) = text.strip_prefix("following_") {
+                rest.parse::<u32>().ok().map(|amount| (3, amount))
+            } else if let Some(head) = text.strip_suffix("_preceding") {
+                head.parse::<u32>().ok().map(|amount| (1, amount))
+            } else if let Some(head) = text.strip_suffix("_following") {
+                head.parse::<u32>().ok().map(|amount| (3, amount))
+            } else {
+                None
+            }
+        }
+    };
+    parsed.ok_or_else(|| LowerError::BadAttr {
+        op: op.name.clone(),
+        attr: name.to_string(),
+    })
 }
 
 fn parse_order(op: &Operation) -> Result<Vec<(usize, bool)>, LowerError> {

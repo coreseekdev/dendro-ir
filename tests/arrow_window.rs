@@ -230,3 +230,82 @@ fn empty_input_produces_no_rows() {
     assert_eq!(run_value(vec![1, 0, 1, 1, 1, 0], vec![empty.clone()]).len(), 0);
     assert_eq!(run_arrow(vec![1, 0, 1, 1, 1, 0], vec![empty]).len(), 0);
 }
+
+const NO_ARG: u32 = u32::MAX;
+
+fn framed(
+    partition: &[u32],
+    order: &[(u32, bool)],
+    function: u32,
+    frame: (u32, u32, u32, u32, u32),
+    arg: u32,
+    offset: u32,
+) -> Vec<u32> {
+    let mut payload = vec![partition.len() as u32];
+    payload.extend_from_slice(partition);
+    payload.push(order.len() as u32);
+    for (column, ascending) in order {
+        payload.push(*column);
+        payload.push(u32::from(*ascending));
+    }
+    payload.push(function);
+    payload.push(frame.0);
+    payload.extend([frame.1, frame.2, frame.3, frame.4]);
+    payload.push(arg);
+    payload.push(offset);
+    payload
+}
+
+#[test]
+fn framed_aggregate_parity() {
+    let values = chunk(vec![
+        vec![Value::Int(1); 5],
+        vec![
+            Value::Float(10.0),
+            Value::Float(10.0),
+            Value::Float(20.0),
+            Value::Float(30.0),
+            Value::Float(40.0),
+        ],
+    ]);
+    let payloads = [
+        // sum, ROWS 1 PRECEDING .. CURRENT ROW
+        framed(&[0], &[(1, true)], 7, (1, 1, 1, 2, 0), 1, 1),
+        // avg, RANGE UNBOUNDED PRECEDING .. CURRENT ROW
+        framed(&[0], &[(1, true)], 8, (2, 0, 0, 2, 0), 1, 1),
+        // min / max over GROUPS 1 PRECEDING .. 1 FOLLOWING
+        framed(&[0], &[(1, true)], 9, (3, 1, 1, 3, 1), 1, 1),
+        framed(&[0], &[(1, true)], 10, (3, 1, 1, 3, 1), 1, 1),
+        // count(*) over the whole partition
+        framed(&[0], &[(1, true)], 6, (2, 0, 0, 4, 0), NO_ARG, 1),
+        // sum, ROWS BETWEEN CURRENT ROW AND 1 FOLLOWING
+        framed(&[0], &[(1, true)], 7, (1, 2, 0, 3, 1), 1, 1),
+    ];
+    for payload in payloads {
+        assert_parity(payload, vec![values.clone()]);
+    }
+}
+
+#[test]
+fn ntile_lag_lead_parity() {
+    let values = chunk(vec![
+        vec![Value::Int(1); 5],
+        vec![
+            Value::Int(10),
+            Value::Int(20),
+            Value::Int(30),
+            Value::Int(40),
+            Value::Int(50),
+        ],
+    ]);
+    let payloads = [
+        framed(&[0], &[(1, true)], 3, (2, 0, 0, 2, 0), NO_ARG, 2),
+        framed(&[0], &[(1, true)], 3, (2, 0, 0, 2, 0), NO_ARG, 5),
+        framed(&[0], &[(1, true)], 4, (2, 0, 0, 2, 0), 1, 1),
+        framed(&[0], &[(1, true)], 5, (2, 0, 0, 2, 0), 1, 2),
+    ];
+    for payload in payloads {
+        assert_parity(payload, vec![values.clone()]);
+    }
+}
+

@@ -241,3 +241,144 @@ fn limit_without_a_value_is_an_error() {
     assert!(error.to_string().contains("limit"), "{error}");
 }
 
+
+#[test]
+fn window_lowering_encodes_frame_and_argument() {
+    use dendro_ir::exec_plan::Fragment;
+
+    fn find_window(fragment: &Fragment) -> &dendro_ir::exec_plan::Operator {
+        let mut stack = fragment.sinks.clone();
+        while let Some(id) = stack.pop() {
+            let operator = fragment.operator(id);
+            if matches!(operator.op, ExecOp::Window) {
+                return operator;
+            }
+            stack.extend(operator.inputs.iter().map(|port| port.operator));
+        }
+        panic!("no window operator");
+    }
+
+    let mut module = Module::new();
+    let (_func, entry) = module.add_function("q", vec![], plan_type());
+    let (values, first) = values_and_field(entry, &mut module);
+    let (_second_op, second) = module.add_op(
+        entry,
+        "std.field",
+        vec![first],
+        vec![Type::I64],
+        attrs(&[("col_id", Attr::Int(1))]),
+        vec![],
+    );
+    let (_window_op, window) = module.add_op(
+        entry,
+        "std.window",
+        vec![values, first, second[0]],
+        vec![plan_type()],
+        attrs(&[
+            ("partition", Attr::Str("0".to_string())),
+            ("order", Attr::Str("1".to_string())),
+            ("func", Attr::Str("sum".to_string())),
+            ("arg", Attr::Int(1)),
+            ("frame", Attr::Str("rows".to_string())),
+            ("frame_start", Attr::Str("1 preceding".to_string())),
+            ("frame_end", Attr::Str("current row".to_string())),
+        ]),
+        vec![],
+    );
+    module.add_op(entry, "std.return", vec![window[0]], vec![], BTreeMap::new(), vec![]);
+
+    let plan = lower(&module, &options()).expect("lower window");
+    let payload = &find_window(plan.fragment(FragmentId(0))).payload;
+    assert_eq!(&payload[5..], &[7, 1, 1, 1, 2, 0, 1, 1]);
+
+    let chunk = Chunk::new(vec![
+        vec![Value::Int(1), Value::Int(1), Value::Int(1)],
+        vec![Value::Int(10), Value::Int(20), Value::Int(30)],
+    ])
+    .unwrap();
+    let rows = run(&plan, vec![chunk]);
+    assert_eq!(rows[0][2], Value::Int(10));
+    assert_eq!(rows[1][2], Value::Int(30));
+    assert_eq!(rows[2][2], Value::Int(50));
+}
+
+#[test]
+fn window_lowering_defaults_to_the_whole_partition_without_order() {
+    let mut module = Module::new();
+    let (_func, entry) = module.add_function("q", vec![], plan_type());
+    let (values, first) = values_and_field(entry, &mut module);
+    let (_window_op, window) = module.add_op(
+        entry,
+        "std.window",
+        vec![values, first],
+        vec![plan_type()],
+        attrs(&[
+            ("partition", Attr::Str("0".to_string())),
+            ("func", Attr::Str("count".to_string())),
+        ]),
+        vec![],
+    );
+    module.add_op(entry, "std.return", vec![window[0]], vec![], BTreeMap::new(), vec![]);
+    let plan = lower(&module, &options()).expect("lower window");
+    let chunk = Chunk::new(vec![vec![
+        Value::Int(1),
+        Value::Int(1),
+        Value::Int(2),
+    ]])
+    .unwrap();
+    let rows = run(&plan, vec![chunk]);
+    assert_eq!(rows[0][1], Value::Int(2));
+    assert_eq!(rows[1][1], Value::Int(2));
+    assert_eq!(rows[2][1], Value::Int(1));
+}
+
+#[test]
+fn window_lowering_requires_lag_argument_and_rejects_range_offsets() {
+    use dendro_ir::lower::LowerError;
+
+    let build = |extra: &[(&str, Attr)]| {
+        let mut module = Module::new();
+        let (_func, entry) = module.add_function("q", vec![], plan_type());
+        let (values, first) = values_and_field(entry, &mut module);
+        let mut all = vec![
+            ("partition", Attr::Str("0".to_string())),
+            ("order", Attr::Str("0".to_string())),
+            ("func", Attr::Str("lag".to_string())),
+        ];
+        all.extend_from_slice(extra);
+        let (_window_op, window) = module.add_op(
+            entry,
+            "std.window",
+            vec![values, first],
+            vec![plan_type()],
+            attrs(&all),
+            vec![],
+        );
+        module.add_op(entry, "std.return", vec![window[0]], vec![], BTreeMap::new(), vec![]);
+        lower(&module, &options())
+    };
+
+    let error = build(&[]).expect_err("lag needs an argument");
+    assert!(
+        matches!(&error, LowerError::BadAttr { attr, .. } if attr == "arg"),
+        "{error:?}"
+    );
+
+    let error = build(&[
+        ("arg", Attr::Int(0)),
+        ("frame", Attr::Str("range".to_string())),
+        ("frame_start", Attr::Str("1 preceding".to_string())),
+    ])
+    .expect_err("range offsets are unsupported");
+    assert!(matches!(error, LowerError::Unsupported { .. }), "{error:?}");
+
+    let error = build(&[
+        ("arg", Attr::Int(0)),
+        ("frame", Attr::Str("rows".to_string())),
+        ("frame_start", Attr::Str("1 following".to_string())),
+        ("frame_end", Attr::Str("current row".to_string())),
+    ])
+    .expect_err("start after end");
+    assert!(matches!(&error, LowerError::BadAttr { attr, .. } if attr == "frame"), "{error:?}");
+}
+

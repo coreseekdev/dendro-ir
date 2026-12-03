@@ -33,6 +33,12 @@ value ScanAlt {
     coverage: Coverage
 }
 
+value WindowFrame {
+    mode: rows | range | groups
+    start: unbounded_preceding | preceding | current_row | following | unbounded_following
+    end: unbounded_preceding | preceding | current_row | following | unbounded_following
+}
+
 ------------------------------------------------------------
 -- Entities
 ------------------------------------------------------------
@@ -47,6 +53,7 @@ entity PlanNode {
     txn_head: String?
     branch: String
     as_of: Integer?
+    frame: WindowFrame?
 }
 
 entity ScalarProgram {
@@ -123,6 +130,12 @@ entity TxnContext {
 -- ------------------------------------------------------------
 -- Flows (distributed data movement)
 -- ------------------------------------------------------------
+
+entity BranchStatement {
+    kind: create | drop | use | show | merge | checkpoint | reopen
+    name: String
+    target: String?
+}
 
 entity Flow {
     source_fragment: Integer
@@ -220,6 +233,12 @@ rule PlanKeyPinsCatalogAndBranch {
     ensures: key.catalog_version > 0 and key.branch != ""
 }
 
+rule BranchStatementsNameABranch {
+    when: stmt: BranchStatement.created
+    requires: stmt.kind != show
+    ensures: stmt.name != ""
+}
+
 rule BarrierStaysAboveScan {
     when: policy: PolicyFilter.created
     requires: policy.uses_barrier
@@ -288,7 +307,6 @@ invariant BranchesHaveNames {
 ------------------------------------------------------------
 
 open question "分支合并冲突的策略：拒绝并要求手工解决，还是提供 auto-merge（同键同 op 可合并）？"
-open question "窗口 frame 语义：只做排名函数，还是支持 ROWS/RANGE/GROUPS 与滑动聚合？"
 open question "列编码选择阈值：字典/bitpack 的切换点是否需要按统计而非固定比例？"
 open question "catalog stats 的版本键：manifest version 足够，还是需要独立 stats version？"
 open question "写-only/tombstone：UPDATE/DELETE 在 IR 中保留为逻辑 DML，还是降为 append-only mutation？"

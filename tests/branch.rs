@@ -1,0 +1,326 @@
+use dendro_ir::branch::{
+    execute, parse, rewrite_time_travel, BranchError, BranchOutcome, BranchStatement,
+};
+use dendro_ir::session::Session;
+use dendro_ir::txn::{Change, ChangeOp, CommitGraph, TxnError};
+
+fn session(branch: &str) -> Session {
+    Session::new("catalog-1", branch, 4)
+}
+
+fn parse_ok(sql: &str) -> BranchStatement {
+    parse(sql).unwrap().unwrap_or_else(|| panic!("not a branch statement: {sql}"))
+}
+
+#[test]
+fn parses_every_branch_statement() {
+    assert_eq!(
+        parse_ok("CREATE BRANCH feature FROM main"),
+        BranchStatement::Create {
+            name: "feature".to_string(),
+            from: Some("main".to_string()),
+            if_not_exists: false,
+        }
+    );
+    assert_eq!(
+        parse_ok("create branch if not exists \"f 2\""),
+        BranchStatement::Create {
+            name: "f 2".to_string(),
+            from: None,
+            if_not_exists: true,
+        }
+    );
+    assert_eq!(
+        parse_ok("DROP BRANCH IF EXISTS old;"),
+        BranchStatement::Drop {
+            name: "old".to_string(),
+            if_exists: true,
+        }
+    );
+    assert_eq!(
+        parse_ok("USE BRANCH \"feature\""),
+        BranchStatement::Use {
+            name: "feature".to_string(),
+        }
+    );
+    assert_eq!(parse_ok("SHOW BRANCHES"), BranchStatement::Show);
+    assert_eq!(
+        parse_ok("MERGE BRANCH feature INTO main"),
+        BranchStatement::Merge {
+            from: "feature".to_string(),
+            into: "main".to_string(),
+        }
+    );
+    assert_eq!(
+        parse_ok("CHECKPOINT AS 'before load'"),
+        BranchStatement::Checkpoint {
+            message: Some("before load".to_string()),
+        }
+    );
+    assert_eq!(
+        parse_ok("CHECKPOINT"),
+        BranchStatement::Checkpoint { message: None }
+    );
+    assert_eq!(
+        parse_ok("REOPEN BRANCH main"),
+        BranchStatement::Reopen {
+            name: "main".to_string(),
+        }
+    );
+
+    assert!(parse("SELECT 1").unwrap().is_none());
+    assert!(matches!(
+        parse("MERGE BRANCH feature").unwrap_err(),
+        BranchError::Syntax(_)
+    ));
+    assert!(matches!(
+        parse("USE BRANCH").unwrap_err(),
+        BranchError::Syntax(_)
+    ));
+}
+
+#[test]
+fn create_use_and_drop_branches() {
+    let mut graph = CommitGraph::new();
+    let mut session = session("main");
+
+    let outcome = execute(
+        &mut graph,
+        &mut session,
+        &parse_ok("CREATE BRANCH feature FROM main"),
+    )
+    .expect("bootstrap main and create feature");
+    assert_eq!(
+        outcome,
+        BranchOutcome::Command {
+            tag: "CREATE BRANCH".to_string(),
+            affected: 0
+        }
+    );
+    assert_eq!(graph.branch_names(), vec!["feature", "main"]);
+    assert_eq!(graph.head("feature"), graph.head("main"), "branch starts at the parent head");
+
+    // IF NOT EXISTS is a no-op, a plain duplicate is an error.
+    execute(
+        &mut graph,
+        &mut session,
+        &BranchStatement::Create {
+            name: "feature".to_string(),
+            from: Some("main".to_string()),
+            if_not_exists: true,
+        },
+    )
+    .expect("idempotent create");
+    let error = execute(
+        &mut graph,
+        &mut session,
+        &BranchStatement::Create {
+            name: "feature".to_string(),
+            from: None,
+            if_not_exists: false,
+        },
+    )
+    .expect_err("duplicate branch");
+    assert!(matches!(error, TxnError::BranchExists(name) if name == "feature"));
+
+    // USE BRANCH moves the session.
+    execute(&mut graph, &mut session, &parse_ok("USE BRANCH feature")).unwrap();
+    assert_eq!(session.branch(), "feature");
+    let error = execute(&mut graph, &mut session, &parse_ok("USE BRANCH nope"))
+        .expect_err("unknown branch");
+    assert!(matches!(error, TxnError::UnknownBranch(_)));
+
+    // main is protected, a missing branch honours IF EXISTS.
+    let error = execute(&mut graph, &mut session, &parse_ok("DROP BRANCH main"))
+        .expect_err("main is protected");
+    assert!(matches!(error, TxnError::ProtectedBranch(_)));
+    execute(&mut graph, &mut session, &parse_ok("DROP BRANCH IF EXISTS nope")).unwrap();
+    execute(&mut graph, &mut session, &parse_ok("USE BRANCH main")).unwrap();
+    execute(&mut graph, &mut session, &parse_ok("DROP BRANCH feature")).unwrap();
+    assert_eq!(graph.branch_names(), vec!["main"]);
+}
+
+#[test]
+fn show_branches_lists_heads_and_parents() {
+    let mut graph = CommitGraph::new();
+    let mut session = session("main");
+    execute(&mut graph, &mut session, &parse_ok("CREATE BRANCH feature")).unwrap();
+    execute(&mut graph, &mut session, &parse_ok("USE BRANCH feature")).unwrap();
+    execute(&mut graph, &mut session, &parse_ok("CHECKPOINT AS 'c1'")).unwrap();
+
+    let outcome = execute(&mut graph, &mut session, &parse_ok("SHOW BRANCHES")).unwrap();
+    let BranchOutcome::Rows(rows) = outcome else {
+        panic!("show returns rows");
+    };
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[0].branch, "feature");
+    assert_eq!(rows[0].commit, graph.head("feature").unwrap().to_hex());
+    assert_eq!(rows[0].parent, graph.head("main").map(|id| id.to_hex()));
+    assert_eq!(rows[1].branch, "main");
+    assert_eq!(rows[1].parent, None, "root commit has no parent");
+}
+
+#[test]
+fn merge_fast_forwards_or_creates_a_merge_commit() {
+    let mut graph = CommitGraph::new();
+    let mut session = session("main");
+    execute(&mut graph, &mut session, &parse_ok("CREATE BRANCH feature")).unwrap();
+
+    // Fast-forward: main has no commit of its own.
+    execute(&mut graph, &mut session, &parse_ok("USE BRANCH feature")).unwrap();
+    let feature_tip = graph
+        .commit_on("feature", vec![graph.head("feature").unwrap()], "feature work")
+        .unwrap();
+    let outcome = execute(&mut graph, &mut session, &parse_ok("MERGE BRANCH feature INTO main")).unwrap();
+    assert_eq!(graph.head("main"), Some(feature_tip));
+    assert_eq!(
+        outcome,
+        BranchOutcome::Command {
+            tag: "MERGE BRANCH (fast-forward)".to_string(),
+            affected: 0
+        }
+    );
+
+    // Up to date: merging the ancestor back does nothing.
+    let outcome = execute(&mut graph, &mut session, &parse_ok("MERGE BRANCH main INTO feature")).unwrap();
+    assert_eq!(
+        outcome,
+        BranchOutcome::Command {
+            tag: "MERGE BRANCH (up to date)".to_string(),
+            affected: 0
+        }
+    );
+
+    // Diverged: both sides commit, the result is a two-parent merge.
+    execute(&mut graph, &mut session, &parse_ok("USE BRANCH main")).unwrap();
+    let main_change = Change {
+        table: 1,
+        key: 1,
+        op: ChangeOp::Insert,
+    };
+    let main_tip = graph
+        .commit_changes_on("main", vec![graph.head("main").unwrap()], "main work", vec![main_change])
+        .unwrap();
+    execute(&mut graph, &mut session, &parse_ok("USE BRANCH feature")).unwrap();
+    let feature_change = Change {
+        table: 1,
+        key: 2,
+        op: ChangeOp::Insert,
+    };
+    let feature_tip = graph
+        .commit_changes_on(
+            "feature",
+            vec![graph.head("feature").unwrap()],
+            "more feature work",
+            vec![feature_change],
+        )
+        .unwrap();
+    let outcome = execute(&mut graph, &mut session, &parse_ok("MERGE BRANCH main INTO feature")).unwrap();
+    assert_eq!(
+        outcome,
+        BranchOutcome::Command {
+            tag: "MERGE BRANCH".to_string(),
+            affected: 0
+        }
+    );
+    let merged = graph.head("feature").unwrap();
+    assert_ne!(merged, main_tip);
+    assert_ne!(merged, feature_tip);
+    let commit = graph.commit(merged).unwrap();
+    assert_eq!(commit.parents, vec![feature_tip, main_tip]);
+    assert_eq!(graph.changes_of(merged).len(), 2);
+}
+
+#[test]
+fn merge_reports_row_conflicts() {
+    let mut graph = CommitGraph::new();
+    let mut session = session("main");
+    execute(&mut graph, &mut session, &parse_ok("CREATE BRANCH feature")).unwrap();
+    let base = graph.head("main").unwrap();
+    graph
+        .commit_changes_on("main", vec![base], "a", vec![Change { table: 1, key: 7, op: ChangeOp::Update }])
+        .unwrap();
+    graph
+        .commit_changes_on("feature", vec![base], "b", vec![Change { table: 1, key: 7, op: ChangeOp::Delete }])
+        .unwrap();
+    let error = execute(&mut graph, &mut session, &parse_ok("MERGE BRANCH main INTO feature"))
+        .expect_err("same row, different op");
+    assert!(matches!(error, TxnError::Conflict { table: 1, key: 7 }));
+}
+
+#[test]
+fn checkpoint_commits_on_the_session_branch() {
+    let mut graph = CommitGraph::new();
+    let mut session = session("main");
+    execute(&mut graph, &mut session, &parse_ok("CREATE BRANCH feature")).unwrap();
+    execute(&mut graph, &mut session, &parse_ok("USE BRANCH feature")).unwrap();
+    let before = graph.head("feature").unwrap();
+    execute(&mut graph, &mut session, &parse_ok("CHECKPOINT AS 'after bulk load'")).unwrap();
+    let after = graph.head("feature").unwrap();
+    assert_ne!(before, after);
+    let commit = graph.commit(after).unwrap();
+    assert_eq!(commit.message, "after bulk load");
+    assert_eq!(commit.parents, vec![before]);
+    assert_eq!(graph.head("main"), Some(before), "other branches stay put");
+
+    let error = execute(&mut graph, &mut session, &parse_ok("REOPEN BRANCH nope"))
+        .expect_err("unknown branch");
+    assert!(matches!(error, TxnError::UnknownBranch(_)));
+    execute(&mut graph, &mut session, &parse_ok("REOPEN BRANCH feature")).unwrap();
+}
+
+#[test]
+fn as_of_resolves_commits_and_timestamps() {
+    let mut graph = CommitGraph::new();
+    let mut session = session("main");
+    execute(&mut graph, &mut session, &parse_ok("CREATE BRANCH feature")).unwrap();
+    let base = graph.head("main").unwrap();
+    let first = graph.commit_on_at("main", vec![base], "t1", 1_000).unwrap();
+    let second = graph.commit_on_at("main", vec![first], "t2", 2_000).unwrap();
+
+    assert_eq!(graph.resolve_as_of("main", "1500").unwrap(), Some(first));
+    assert_eq!(graph.resolve_as_of("main", "2500").unwrap(), Some(second));
+    assert_eq!(graph.resolve_as_of("main", "500").unwrap(), None);
+    assert_eq!(graph.resolve_as_of("main", &second.to_hex()).unwrap(), Some(second));
+    assert_eq!(
+        graph.resolve_as_of("main", "1970-01-01T00:00:01.500Z").unwrap(),
+        Some(first),
+        "ISO-8601 UTC timestamps are accepted"
+    );
+    assert!(matches!(
+        graph.resolve_as_of("main", "not-a-time").unwrap_err(),
+        TxnError::BadAsOf(_)
+    ));
+    assert!(
+        matches!(
+            graph.resolve_as_of("main", "ffffffffffffffff").unwrap_err(),
+            TxnError::BadAsOf(_)
+        ),
+        "an unknown hex id is retried as a timestamp, not accepted"
+    );
+    assert!(matches!(
+        graph.resolve_as_of("nope", "1500").unwrap_err(),
+        TxnError::UnknownBranch(_)
+    ));
+}
+
+#[test]
+fn time_travel_clause_is_removed_from_the_query() {
+    let parsed = rewrite_time_travel(
+        "SELECT a FROM t FOR SYSTEM_TIME AS OF '2026-01-01T00:00:00Z' WHERE k = 1",
+    )
+    .unwrap()
+    .expect("clause");
+    assert_eq!(parsed.query, "SELECT a FROM t WHERE k = 1");
+    assert_eq!(parsed.as_of, "2026-01-01T00:00:00Z");
+
+    let parsed = rewrite_time_travel("SELECT * FROM t for system_time as of 1700000000000").unwrap().unwrap();
+    assert_eq!(parsed.query, "SELECT * FROM t");
+    assert_eq!(parsed.as_of, "1700000000000");
+
+    assert!(rewrite_time_travel("SELECT 1").unwrap().is_none());
+    assert!(matches!(
+        rewrite_time_travel("SELECT * FROM t FOR SYSTEM_TIME").unwrap_err(),
+        BranchError::Syntax(_)
+    ));
+}

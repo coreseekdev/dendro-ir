@@ -178,3 +178,185 @@ fn empty_input_produces_no_chunks() {
     let rows: usize = sink.0.iter().map(|chunk| chunk.len()).sum();
     assert_eq!(rows, 0);
 }
+
+// ---------------------------------------------------------------------------
+// Frames, NTILE, LAG/LEAD and framed aggregates.
+// ---------------------------------------------------------------------------
+
+const ROWS: u32 = 1;
+const RANGE: u32 = 2;
+const GROUPS: u32 = 3;
+const UNBOUNDED_PRECEDING: u32 = 0;
+const PRECEDING: u32 = 1;
+const CURRENT_ROW: u32 = 2;
+const FOLLOWING: u32 = 3;
+const NO_ARG: u32 = u32::MAX;
+
+fn window_spec(
+    partition: &[u32],
+    order: &[(u32, bool)],
+    function: u32,
+    frame: (u32, u32, u32, u32, u32),
+    arg: u32,
+    offset: u32,
+) -> Vec<u32> {
+    let mut payload = vec![partition.len() as u32];
+    payload.extend_from_slice(partition);
+    payload.push(order.len() as u32);
+    for (column, ascending) in order {
+        payload.push(*column);
+        payload.push(u32::from(*ascending));
+    }
+    payload.push(function);
+    payload.push(frame.0);
+    payload.extend([frame.1, frame.2, frame.3, frame.4]);
+    payload.push(arg);
+    payload.push(offset);
+    payload
+}
+
+fn ints(values: &[i64]) -> Chunk {
+    Chunk::new(vec![values.iter().map(|v| Value::Int(*v)).collect()]).unwrap()
+}
+
+fn two_columns(left: &[Value], right: &[Value]) -> Chunk {
+    Chunk::new(vec![left.to_vec(), right.to_vec()]).unwrap()
+}
+
+#[test]
+fn sum_uses_the_default_running_frame() {
+    let payload = window_spec(&[0], &[(1, true)], 7, (RANGE, UNBOUNDED_PRECEDING, 0, CURRENT_ROW, 0), 1, 1);
+    let rows = run(payload, two_columns(&vec![Value::Int(1); 3], &[Value::Int(10), Value::Int(20), Value::Int(30)]));
+    assert_eq!(rows[0][2], Value::Int(10));
+    assert_eq!(rows[1][2], Value::Int(30));
+    assert_eq!(rows[2][2], Value::Int(60));
+}
+
+#[test]
+fn rows_frame_bounds_are_positional() {
+    let chunk = two_columns(&vec![Value::Int(1); 3], &[Value::Int(10), Value::Int(20), Value::Int(30)]);
+    let preceding = window_spec(&[0], &[(1, true)], 7, (ROWS, PRECEDING, 1, CURRENT_ROW, 0), 1, 1);
+    let rows = run(preceding, chunk.clone());
+    assert_eq!(rows[0][2], Value::Int(10));
+    assert_eq!(rows[1][2], Value::Int(30));
+    assert_eq!(rows[2][2], Value::Int(50));
+
+    let following = window_spec(&[0], &[(1, true)], 7, (ROWS, CURRENT_ROW, 0, FOLLOWING, 1), 1, 1);
+    let rows = run(following, chunk);
+    assert_eq!(rows[0][2], Value::Int(30));
+    assert_eq!(rows[1][2], Value::Int(50));
+    assert_eq!(rows[2][2], Value::Int(30));
+}
+
+#[test]
+fn range_frame_keeps_peers_together() {
+    let payload = window_spec(&[0], &[(1, true)], 7, (RANGE, UNBOUNDED_PRECEDING, 0, CURRENT_ROW, 0), 1, 1);
+    let rows = run(payload, two_columns(&vec![Value::Int(1); 3], &[Value::Int(10), Value::Int(10), Value::Int(20)]));
+    assert_eq!(rows[0][2], Value::Int(20), "peers share the running total");
+    assert_eq!(rows[1][2], Value::Int(20));
+    assert_eq!(rows[2][2], Value::Int(40));
+}
+
+#[test]
+fn groups_frame_counts_peer_groups() {
+    let chunk = two_columns(
+        &vec![Value::Int(1); 4],
+        &[Value::Int(10), Value::Int(10), Value::Int(20), Value::Int(30)],
+    );
+    let payload = window_spec(&[0], &[(1, true)], 7, (GROUPS, PRECEDING, 1, CURRENT_ROW, 0), 1, 1);
+    let rows = run(payload, chunk);
+    assert_eq!(rows[2][2], Value::Int(40), "groups 0..=1");
+    assert_eq!(rows[3][2], Value::Int(50), "groups 1..=2");
+}
+
+#[test]
+fn ntile_distributes_the_remainder_to_the_first_buckets() {
+    let payload = window_spec(
+        &[0],
+        &[(1, true)],
+        3,
+        (RANGE, UNBOUNDED_PRECEDING, 0, CURRENT_ROW, 0),
+        NO_ARG,
+        3,
+    );
+    let rows = run(payload, two_columns(&vec![Value::Int(1); 5], &[Value::Int(1), Value::Int(2), Value::Int(3), Value::Int(4), Value::Int(5)]));
+    let buckets: Vec<Value> = rows.iter().map(|row| row[2].clone()).collect();
+    assert_eq!(buckets, vec![Value::Int(1), Value::Int(1), Value::Int(2), Value::Int(2), Value::Int(3)]);
+}
+
+#[test]
+fn lag_and_lead_read_neighbouring_rows() {
+    let chunk = two_columns(&vec![Value::Int(1); 3], &[Value::Int(10), Value::Int(20), Value::Int(30)]);
+    let lag = window_spec(&[0], &[(1, true)], 4, (RANGE, UNBOUNDED_PRECEDING, 0, CURRENT_ROW, 0), 1, 1);
+    let rows = run(lag, chunk.clone());
+    assert_eq!(rows[0][2], Value::Null);
+    assert_eq!(rows[1][2], Value::Int(10));
+    assert_eq!(rows[2][2], Value::Int(20));
+
+    let lead = window_spec(&[0], &[(1, true)], 5, (RANGE, UNBOUNDED_PRECEDING, 0, CURRENT_ROW, 0), 1, 2);
+    let rows = run(lead, chunk);
+    assert_eq!(rows[0][2], Value::Int(30));
+    assert_eq!(rows[1][2], Value::Null);
+    assert_eq!(rows[2][2], Value::Null);
+}
+
+#[test]
+fn framed_aggregates_cover_count_sum_avg_min_max() {
+    let chunk = two_columns(&vec![Value::Int(1); 3], &[Value::Int(10), Value::Int(20), Value::Int(30)]);
+    let frame = (RANGE, UNBOUNDED_PRECEDING, 0, CURRENT_ROW, 0);
+    let avg = run(window_spec(&[0], &[(1, true)], 8, frame, 1, 1), chunk.clone());
+    assert_eq!(avg[0][2], Value::Float(10.0));
+    assert_eq!(avg[1][2], Value::Float(15.0));
+    assert_eq!(avg[2][2], Value::Float(20.0));
+
+    let min = run(window_spec(&[0], &[(1, true)], 9, frame, 1, 1), chunk.clone());
+    assert_eq!(min[2][2], Value::Int(10));
+    let max = run(window_spec(&[0], &[(1, true)], 10, frame, 1, 1), chunk.clone());
+    assert_eq!(max[2][2], Value::Int(30));
+
+    let count = run(window_spec(&[0], &[(1, true)], 6, frame, 1, 1), chunk.clone());
+    assert_eq!(count[2][2], Value::Int(3));
+    let star = run(window_spec(&[0], &[(1, true)], 6, frame, NO_ARG, 1), chunk);
+    assert_eq!(star[2][2], Value::Int(3), "count(*) counts rows, not values");
+}
+
+#[test]
+fn count_skips_nulls_and_empty_frames_yield_null() {
+    let chunk = two_columns(
+        &vec![Value::Int(1); 3],
+        &[Value::Int(10), Value::Null, Value::Int(30)],
+    );
+    let frame = (ROWS, UNBOUNDED_PRECEDING, 0, CURRENT_ROW, 0);
+    let count = run(window_spec(&[0], &[(1, true)], 6, frame, 1, 1), chunk.clone());
+    assert_eq!(count[2][2], Value::Int(2));
+    let sum = run(window_spec(&[0], &[(1, true)], 7, frame, 1, 1), chunk);
+    assert_eq!(sum[2][2], Value::Int(40));
+
+    // ROWS BETWEEN 1 FOLLOWING AND 1 FOLLOWING is empty for the last row.
+    let empty = window_spec(&[0], &[(1, true)], 7, (ROWS, FOLLOWING, 1, FOLLOWING, 1), 1, 1);
+    let rows = run(empty, two_columns(&vec![Value::Int(1); 2], &[Value::Int(10), Value::Int(20)]));
+    assert_eq!(rows[1][2], Value::Null);
+}
+
+#[test]
+fn frame_start_after_end_is_rejected() {
+    let payload = window_spec(&[0], &[(1, true)], 7, (ROWS, FOLLOWING, 1, CURRENT_ROW, 0), 1, 1);
+    let mut runtime = FixedRuntime(vec![ints(&[1])]);
+    let mut sink = Collect::default();
+    let error = Vm::new()
+        .execute_dag(&plan(payload), FragmentId(0), &mut runtime, &mut sink)
+        .expect_err("start after end");
+    assert!(error.contains("frame start is after its end"), "{error}");
+}
+
+#[test]
+fn range_frame_with_offsets_is_rejected() {
+    let payload = window_spec(&[0], &[(1, true)], 7, (RANGE, PRECEDING, 1, CURRENT_ROW, 0), 1, 1);
+    let mut runtime = FixedRuntime(vec![ints(&[1])]);
+    let mut sink = Collect::default();
+    let error = Vm::new()
+        .execute_dag(&plan(payload), FragmentId(0), &mut runtime, &mut sink)
+        .expect_err("range offsets are not supported");
+    assert!(error.contains("RANGE frames with numeric offsets"), "{error}");
+}
+
