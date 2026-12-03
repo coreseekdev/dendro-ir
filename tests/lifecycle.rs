@@ -65,6 +65,27 @@ fn gc_drops_expired_deltas_but_keeps_the_base_main_segment() {
 }
 
 #[test]
+fn compaction_progress_survives_a_restart() {
+    let mut set = SegmentSet::new();
+    set.insert(segment(1, SegmentKind::Delta, 4, 1, 1));
+    set.insert(segment(2, SegmentKind::Delta, 6, 2, 2));
+    let mut job = CompactionJob::new(7, vec![1, 2], 8);
+    job.merge(&set).expect("merge");
+    assert_eq!(job.phase, CompactionPhase::Merging);
+
+    let set_json = serde_json::to_string(&set).expect("set");
+    let job_json = serde_json::to_string(&job).expect("job");
+    let mut set: SegmentSet = serde_json::from_str(&set_json).expect("set back");
+    let mut job: CompactionJob = serde_json::from_str(&job_json).expect("job back");
+    assert_eq!(job.phase, CompactionPhase::Merging);
+
+    job.swap(&mut set).expect("swap after restart");
+    job.finish();
+    assert!(job.is_done());
+    assert!(set.segment(8).is_some());
+}
+
+#[test]
 fn checksums_detect_corruption() {
     let bytes = b"orders:1..100";
     let sum = checksum(bytes);

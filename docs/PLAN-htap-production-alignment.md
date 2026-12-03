@@ -354,7 +354,8 @@ cascades_rules 覆盖计划形状。
 
 验收：`tests/lifecycle.rs`（合并等价、重启幂等、GC 保留根、校验和）。
 
-状态（2026-12-04，完成）：`src/lifecycle.rs`；测试 4 例。
+状态（2026-12-04，完成）：`src/lifecycle.rs`；segment/job 可 serde 持久化，重启后从
+记录阶段继续；测试 5 例。
 
 ### H17 类型系统
 

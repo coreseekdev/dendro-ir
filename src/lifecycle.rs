@@ -8,20 +8,22 @@ use std::collections::BTreeMap;
 
 use crate::plan_key::fnv1a64;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum SegmentKind {
     Main,
     Delta,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum Encoding {
     Plain,
     Dictionary,
     Rle,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Segment {
     pub id: u64,
     pub kind: SegmentKind,
@@ -74,7 +76,8 @@ pub fn verify_checksum(bytes: &[u8], expected: u64) -> Result<(), String> {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum CompactionPhase {
     Pending,
     Merging,
@@ -84,7 +87,7 @@ pub enum CompactionPhase {
 
 /// An online compaction job.  Merging is idempotent: a restart re-runs from
 /// the recorded phase rather than from scratch.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct CompactionJob {
     pub id: u64,
     pub inputs: Vec<u64>,
@@ -174,7 +177,7 @@ impl CompactionJob {
     }
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
 pub struct SegmentSet {
     segments: BTreeMap<u64, Segment>,
 }
