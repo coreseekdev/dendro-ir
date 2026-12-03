@@ -158,6 +158,11 @@ entity CatalogResolution {
     table_id: Integer
 }
 
+entity CatalogHistoryEntry {
+    table_id: Integer?
+    policy: String
+}
+
 entity TxnContext {
     branch: Branch
     base: Commit?
@@ -280,6 +285,11 @@ rule BranchStatementsNameABranch {
     when: stmt: BranchStatement.created
     requires: stmt.kind != show
     ensures: stmt.name != ""
+}
+
+rule CatalogHistoryEntriesNameAPolicy {
+    when: entry: CatalogHistoryEntry.created
+    ensures: entry.policy != ""
 }
 
 rule CatalogResolutionsNameATable {

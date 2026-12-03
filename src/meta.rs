@@ -551,6 +551,11 @@ pub enum MergePolicy {
 pub struct MergePolicyCatalog {
     #[serde(default)]
     entries: BTreeMap<u32, MergePolicy>,
+    /// Policy for *catalog* conflicts (two branches changing the same policy).
+    /// Kept separate from row-conflict policies: the table's own policy is the
+    /// value being merged, so it cannot arbitrate the merge.
+    #[serde(default)]
+    conflict_policy: MergePolicy,
 }
 
 impl MergePolicyCatalog {
@@ -568,6 +573,14 @@ impl MergePolicyCatalog {
 
     pub fn entries(&self) -> &BTreeMap<u32, MergePolicy> {
         &self.entries
+    }
+
+    pub fn set_conflict_policy(&mut self, policy: MergePolicy) {
+        self.conflict_policy = policy;
+    }
+
+    pub fn conflict_policy(&self) -> MergePolicy {
+        self.conflict_policy
     }
 
     pub fn len(&self) -> usize {

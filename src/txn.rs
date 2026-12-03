@@ -54,10 +54,21 @@ pub struct CatalogResolution {
     pub table: u32,
 }
 
+/// One entry of a branch's catalog change log.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CatalogHistoryEntry {
+    pub commit: CommitId,
+    /// `None` for the global catalog-conflict policy.
+    pub table: Option<u32>,
+    pub policy: MergePolicy,
+    pub at_ms: u64,
+}
+
 /// A catalog-level change carried by a commit.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CatalogChange {
     SetMergePolicy { table: u32, policy: MergePolicy },
+    SetCatalogConflictPolicy { policy: MergePolicy },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -426,6 +437,35 @@ impl CommitGraph {
         self.catalog_at(branch).get(table)
     }
 
+    /// Record the policy that arbitrates catalog (policy-vs-policy) conflicts.
+    pub fn set_catalog_conflict_policy(
+        &mut self,
+        branch: &str,
+        policy: MergePolicy,
+    ) -> Result<CommitId, TxnError> {
+        let head = self
+            .head(branch)
+            .ok_or_else(|| TxnError::UnknownBranch(branch.to_string()))?;
+        let message = format!("set catalog conflict policy {policy:?}");
+        self.new_commit_full(
+            vec![head],
+            branch,
+            &message,
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            vec![CatalogChange::SetCatalogConflictPolicy { policy }],
+            Vec::new(),
+            Vec::new(),
+            0,
+        )
+    }
+
+    /// Effective policy for catalog conflicts at the branch head.
+    pub fn catalog_conflict_policy(&self, branch: &str) -> MergePolicy {
+        self.catalog_at(branch).conflict_policy()
+    }
+
     /// Catalog snapshot at a branch head: the installed base catalog plus every
     /// catalog change on the branch's first-parent chain.
     pub fn catalog_at(&self, branch: &str) -> MergePolicyCatalog {
@@ -441,8 +481,12 @@ impl CommitGraph {
                 continue;
             };
             for change in &entry.catalog {
-                let CatalogChange::SetMergePolicy { table, policy } = change;
-                catalog.set(*table, *policy);
+                match change {
+                    CatalogChange::SetMergePolicy { table, policy } => catalog.set(*table, *policy),
+                    CatalogChange::SetCatalogConflictPolicy { policy } => {
+                        catalog.set_conflict_policy(*policy);
+                    }
+                }
             }
         }
         catalog
@@ -1066,19 +1110,16 @@ impl CommitGraph {
         ours: CommitId,
         theirs: CommitId,
     ) -> Result<(Vec<CatalogChange>, Vec<CatalogConflict>), TxnError> {
-        // Defensive: with the current three policies a catalog conflict implies
-        // ours changed the entry, so the target policy is Record or LWW.  Strict
-        // "must be clean" callers use merge_write_checked instead.
-        if conflicts
-            .iter()
-            .any(|conflict| self.merge_policy(branch, conflict.table) == MergePolicy::Abort)
-        {
+        // Catalog conflicts are arbitrated by their own policy: the table's
+        // policy is the value being merged, so it cannot decide the merge.
+        let policy = self.catalog_conflict_policy(branch);
+        if !conflicts.is_empty() && policy == MergePolicy::Abort {
             return Err(TxnError::CatalogConflicts(conflicts));
         }
         let mut changes = changes;
         let mut kept = Vec::new();
         for conflict in conflicts {
-            match self.merge_policy(branch, conflict.table) {
+            match policy {
                 MergePolicy::LastWriterWins => {
                     let ours_wins = self.catalog_ours_wins(&conflict, ours, theirs);
                     let policy = if ours_wins { conflict.ours } else { conflict.theirs };
@@ -1155,6 +1196,16 @@ impl CommitGraph {
         policy: Option<MergePolicy>,
         message: impl Into<String>,
     ) -> Result<CommitId, TxnError> {
+        self.commit_catalog_resolutions(txn, vec![(table, policy)], message)
+    }
+
+    /// Resolve several catalog conflicts in one commit (batch `RESOLVE CATALOG`).
+    pub fn commit_catalog_resolutions(
+        &mut self,
+        txn: &WriteTxn,
+        resolutions: Vec<(u32, Option<MergePolicy>)>,
+        message: impl Into<String>,
+    ) -> Result<CommitId, TxnError> {
         let head = self
             .branches
             .get(&txn.branch)
@@ -1166,10 +1217,14 @@ impl CommitGraph {
                 actual: head,
             });
         }
-        let catalog: Vec<CatalogChange> = policy
-            .map(|policy| CatalogChange::SetMergePolicy { table, policy })
-            .into_iter()
-            .collect();
+        let mut catalog = Vec::new();
+        let mut resolved = Vec::new();
+        for (table, policy) in resolutions {
+            if let Some(policy) = policy {
+                catalog.push(CatalogChange::SetMergePolicy { table, policy });
+            }
+            resolved.push(CatalogResolution { table });
+        }
         self.new_commit_full(
             vec![head],
             &txn.branch,
@@ -1179,9 +1234,43 @@ impl CommitGraph {
             Vec::new(),
             catalog,
             Vec::new(),
-            vec![CatalogResolution { table }],
+            resolved,
             0,
         )
+    }
+
+    /// Catalog change log of a branch (first-parent chain, oldest first).
+    pub fn catalog_history(&self, branch: &str) -> Vec<CatalogHistoryEntry> {
+        let Some(head) = self.head(branch) else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        for id in self.first_parent_history(head) {
+            let Some(entry) = self.commits.get(&id) else {
+                continue;
+            };
+            for change in &entry.catalog {
+                match change {
+                    CatalogChange::SetMergePolicy { table, policy } => {
+                        out.push(CatalogHistoryEntry {
+                            commit: id,
+                            table: Some(*table),
+                            policy: *policy,
+                            at_ms: entry.at_ms,
+                        });
+                    }
+                    CatalogChange::SetCatalogConflictPolicy { policy } => {
+                        out.push(CatalogHistoryEntry {
+                            commit: id,
+                            table: None,
+                            policy: *policy,
+                            at_ms: entry.at_ms,
+                        });
+                    }
+                }
+            }
+        }
+        out
     }
 
     /// Resolve one conflict: record the resolution and, when `change` is given,

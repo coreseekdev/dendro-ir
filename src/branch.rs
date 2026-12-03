@@ -67,9 +67,13 @@ pub enum BranchStatement {
         policy: MergePolicy,
     },
     ShowCatalogConflicts,
+    ShowCatalogHistory,
     ResolveCatalog {
-        table: u32,
+        tables: Vec<u32>,
         choice: CatalogResolveChoice,
+    },
+    SetCatalogConflictPolicy {
+        policy: MergePolicy,
     },
 }
 
@@ -138,12 +142,22 @@ pub struct CatalogConflictRow {
     pub theirs: String,
 }
 
+/// One row of `SHOW CATALOG HISTORY`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CatalogHistoryRow {
+    pub commit: String,
+    pub table: Option<u32>,
+    pub policy: String,
+    pub at_ms: u64,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum BranchOutcome {
     Command { tag: String, affected: u64 },
     Rows(Vec<BranchRow>),
     Conflicts(Vec<ConflictRow>),
     CatalogConflicts(Vec<CatalogConflictRow>),
+    CatalogHistory(Vec<CatalogHistoryRow>),
 }
 
 /// Parse a branch statement.  `Ok(None)` means the text is not a branch
@@ -215,6 +229,14 @@ pub fn parse(sql: &str) -> Result<Option<BranchStatement>, BranchError> {
         require_end(rest)?;
         return Ok(Some(BranchStatement::Reopen { name }));
     }
+    if let Some(rest) = keyword(text, "SET CATALOG CONFLICT POLICY") {
+        let (name, rest) = ident(rest, "policy")?;
+        let policy = parse_policy_name(&name).ok_or_else(|| {
+            BranchError::Syntax("catalog conflict policy must be ABORT, RECORD or LWW".to_string())
+        })?;
+        require_end(rest)?;
+        return Ok(Some(BranchStatement::SetCatalogConflictPolicy { policy }));
+    }
     if let Some(rest) = keyword(text, "SET MERGE POLICY") {
         let (table, rest) = ident(rest, "table id")?;
         let table = table.parse::<u32>().map_err(|_| {
@@ -231,16 +253,18 @@ pub fn parse(sql: &str) -> Result<Option<BranchStatement>, BranchError> {
         require_end(rest)?;
         return Ok(Some(BranchStatement::ShowCatalogConflicts));
     }
+    if let Some(rest) = keyword(text, "SHOW CATALOG HISTORY") {
+        require_end(rest)?;
+        return Ok(Some(BranchStatement::ShowCatalogHistory));
+    }
     if let Some(rest) = keyword(text, "SHOW CONFLICTS") {
         require_end(rest)?;
         return Ok(Some(BranchStatement::ShowConflicts));
     }
     if let Some(rest) = keyword(text, "RESOLVE") {
         if let Some(rest) = keyword(rest, "CATALOG") {
-            let (table, rest) = ident(rest, "table id")?;
-            let table = table.parse::<u32>().map_err(|_| {
-                BranchError::Syntax("RESOLVE CATALOG needs a numeric table id".to_string())
-            })?;
+            let (list, rest) = ident(rest, "table id")?;
+            let tables = parse_table_list(&list)?;
             let rest = keyword(rest, "WITH").ok_or_else(|| {
                 BranchError::Syntax("RESOLVE CATALOG needs WITH <choice>".to_string())
             })?;
@@ -260,7 +284,7 @@ pub fn parse(sql: &str) -> Result<Option<BranchStatement>, BranchError> {
                 require_end(rest)?;
                 CatalogResolveChoice::Set(policy)
             };
-            return Ok(Some(BranchStatement::ResolveCatalog { table, choice }));
+            return Ok(Some(BranchStatement::ResolveCatalog { tables, choice }));
         }
         let (table, rest) = ident(rest, "table id")?;
         let table = table.parse::<u32>().map_err(|_| {
@@ -486,26 +510,47 @@ pub fn execute(
                 .collect();
             Ok(BranchOutcome::CatalogConflicts(rows))
         }
-        BranchStatement::ResolveCatalog { table, choice } => {
-            let branch = session.branch().to_string();
-            let conflict = graph
-                .catalog_conflicts(&branch)
+        BranchStatement::ShowCatalogHistory => {
+            let rows = graph
+                .catalog_history(session.branch())
                 .into_iter()
-                .find(|conflict| conflict.table == *table)
-                .ok_or(TxnError::UnknownCatalogConflict { table: *table })?;
-            let policy = match choice {
-                CatalogResolveChoice::Ours => None,
-                CatalogResolveChoice::Theirs => Some(conflict.theirs),
-                CatalogResolveChoice::Set(policy) => Some(*policy),
-            };
+                .map(|entry| CatalogHistoryRow {
+                    commit: entry.commit.to_hex(),
+                    table: entry.table,
+                    policy: format!("{:?}", entry.policy),
+                    at_ms: entry.at_ms,
+                })
+                .collect();
+            Ok(BranchOutcome::CatalogHistory(rows))
+        }
+        BranchStatement::ResolveCatalog { tables, choice } => {
+            let branch = session.branch().to_string();
+            let active = graph.catalog_conflicts(&branch);
+            let mut resolutions = Vec::with_capacity(tables.len());
+            for table in tables {
+                let conflict = active
+                    .iter()
+                    .find(|conflict| conflict.table == *table)
+                    .ok_or(TxnError::UnknownCatalogConflict { table: *table })?;
+                let policy = match choice {
+                    CatalogResolveChoice::Ours => None,
+                    CatalogResolveChoice::Theirs => Some(conflict.theirs),
+                    CatalogResolveChoice::Set(policy) => Some(*policy),
+                };
+                resolutions.push((*table, policy));
+            }
             let txn = graph.begin_write(&branch)?;
-            graph.commit_catalog_resolution(
+            graph.commit_catalog_resolutions(
                 &txn,
-                *table,
-                policy,
-                format!("resolve catalog table {table}"),
+                resolutions,
+                format!("resolve catalog tables {tables:?}"),
             )?;
-            Ok(command("RESOLVE CATALOG", 1))
+            Ok(command("RESOLVE CATALOG", tables.len() as u64))
+        }
+        BranchStatement::SetCatalogConflictPolicy { policy } => {
+            let branch = session.branch().to_string();
+            graph.set_catalog_conflict_policy(&branch, *policy)?;
+            Ok(command(format!("SET CATALOG CONFLICT POLICY {policy:?}"), 1))
         }
         BranchStatement::SetMergePolicy { table, policy } => {
             let branch = session.branch().to_string();
@@ -594,6 +639,28 @@ fn resolve_change(
         },
     };
     Ok(change)
+}
+
+/// Parse `<id>[,<id>...]` for batch `RESOLVE CATALOG`.
+fn parse_table_list(text: &str) -> Result<Vec<u32>, BranchError> {
+    let mut tables = Vec::new();
+    for part in text.split(',') {
+        let part = part.trim();
+        if part.is_empty() {
+            return Err(BranchError::Syntax(
+                "RESOLVE CATALOG needs numeric table ids".to_string(),
+            ));
+        }
+        tables.push(part.parse::<u32>().map_err(|_| {
+            BranchError::Syntax("RESOLVE CATALOG needs numeric table ids".to_string())
+        })?);
+    }
+    if tables.is_empty() {
+        return Err(BranchError::Syntax(
+            "RESOLVE CATALOG needs at least one table id".to_string(),
+        ));
+    }
+    Ok(tables)
 }
 
 fn parse_policy_name(name: &str) -> Option<MergePolicy> {

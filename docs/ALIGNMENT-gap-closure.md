@@ -298,15 +298,20 @@ REOPEN BRANCH <name>
   在 feature 上 `SET MERGE POLICY` 不影响 main。
 - **catalog 三方合并**：合并时对 `catalog_at(base/ours/theirs)` 做值级三方比较：
   只有一侧改变 → 取该侧；两侧改成同值 → 收敛为一条；两侧改成不同值 →
-  按该表的策略处理：`Record` 把冲突写入合并提交（`Commit.catalog_conflicts`），
-  `LAST_WRITER_WINS` 取更新的一次策略变更，`Abort` 分支保留为防御（当前三值策略下不可达，
-  因为冲突意味着 ours 已改过该表；严格拒绝请用 `merge_write_checked`）。
+  由**独立的 catalog 冲突策略**裁定（不能用表策略：表策略本身正是被合并的值）：
+  `Abort`（默认）整体失败、`Record` 写入合并提交（`Commit.catalog_conflicts`）、
+  `LAST_WRITER_WINS` 取更新的一次策略变更。策略由
+  `SET CATALOG CONFLICT POLICY ABORT|RECORD|LWW` 设置并作为 catalog 提交持久化。
   合并后的 catalog 变更写入 merge 提交（`Commit.catalog`），所以源分支的策略会随 merge
   进入目标分支，并在后续 `catalog_at` 中生效。
 - **catalog 冲突解决**：`SHOW CATALOG CONFLICTS` 列出未决项；
-  `RESOLVE CATALOG <table> WITH OURS|THEIRS|ABORT|RECORD|LWW` 生成解决提交
-  （`CatalogResolution`），`OURS` 不写变更，其余写 `CatalogChange::SetMergePolicy`。
+  `RESOLVE CATALOG <table>[,<table>...] WITH OURS|THEIRS|ABORT|RECORD|LWW`
+  生成**一个**解决提交（`CatalogResolution`），支持批量；`OURS` 不写变更，
+  其余写 `CatalogChange::SetMergePolicy`。
   未决集合由 `CommitGraph::catalog_conflicts(branch)` 沿第一父链回放得到。
+- **审计**：`SHOW CATALOG HISTORY` 按第一父链从旧到新列出每次 catalog 变更
+  （`commit`、`table`（`None` 表示全局冲突策略）、`policy`、`at_ms`），
+  可直接与 `catalog_at_commit`/`AS OF` 对照。
 - **LAST_WRITER_WINS**：新增第三档策略，按**产生该行变更的提交**的 `(at_ms, commit id)`
   确定性择一（不是按分支 tip，避免策略提交把时间戳带偏），冲突直接转成赢家的
   `Change`、不落冲突表。  时间戳缺失（0）或两侧相同则退化为按 commit id 决胜，
@@ -348,13 +353,14 @@ REOPEN BRANCH <name>
 | 持久化 | 策略变更是 catalog 提交、serde 往返、install 幂等 | `merge_policy_is_a_versioned_catalog_commit`、`catalog_snapshot_roundtrips_through_serde`、`installed_base_catalog_composes_with_branch_deltas` |
 
 本轮已补齐（2026-12-03）：LWW 的 insert-vs-insert / insert-vs-delete、
-catalog 级 RESOLVE、解决后再次冲突的序列、多冲突 SHOW 的排序、合并与 AS OF 快照读的组合。
+catalog 级 RESOLVE、解决后再次冲突的序列、多冲突 SHOW 的排序、合并与 AS OF 快照读的组合、
+catalog 冲突在 `Abort` 下的显式中止、批量 `RESOLVE CATALOG`、`SHOW CATALOG HISTORY`。
 
 已知未覆盖（非本轮范围）：
 
-- catalog 冲突在 `Abort` 策略下的显式中止（当前三值策略下该分支不可达，见 §12.4）；
-- `RESOLVE CATALOG` 的批量解决 / 一次解决多表（目前只支持逐表）；
-- 合并策略变更的审计查询（`AS OF` + catalog 变更日志）尚无专门的 SQL 面。
+- 全局 catalog 冲突策略本身不参与跨分支三方合并（只取目标分支当前值）；
+- `SHOW CATALOG HISTORY` 只走第一父链，没有按提交区间/时间的过滤参数；
+- 行冲突与 catalog 冲突的混合批量解决（`RESOLVE` 与 `RESOLVE CATALOG` 仍是两条语句）。
 
 ## 13. 统计版本 / 统计驱动编码 / 线性 Arrow Window / RANGE 偏移（2026-12-03）
 
