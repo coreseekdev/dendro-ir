@@ -100,3 +100,28 @@ fn exchange_network_cost_comes_from_the_model() {
         .expect("exchange cost");
     assert_eq!(cost.network, 500.0, "100 rows * 5.0 per row");
 }
+
+#[test]
+fn histogram_bucket_selectivity_is_used() {
+    use dendro_ir::cost::CostModel;
+    use dendro_ir::meta::{ColumnStats, HistogramBucket, TableStats};
+
+    let mut stats = TableStats::new(100);
+    stats.columns.insert(
+        "v".to_string(),
+        ColumnStats {
+            min: 0,
+            max: 20,
+            buckets: vec![
+                HistogramBucket { lower: 0, upper: 10, count: 70 },
+                HistogramBucket { lower: 10, upper: 20, count: 30 },
+            ],
+        },
+    );
+    let model = CostModel::new().with_table("t", stats);
+    assert!((model.histogram_selectivity("t", "v", 5) - 0.7).abs() < 1e-9);
+    assert!((model.histogram_selectivity("t", "v", 15) - 0.3).abs() < 1e-9);
+    // Outside every bucket falls back to the default selectivity.
+    assert_eq!(model.histogram_selectivity("t", "v", 99), model.default_selectivity);
+}
+

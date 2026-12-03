@@ -78,6 +78,26 @@ impl CostModel {
         }
     }
 
+    /// Selectivity from a histogram bucket: the fraction of rows the bucket
+    /// holds.  Falls back to the NDV estimate when no bucket contains the value.
+    pub fn histogram_selectivity(&self, table: &str, column: &str, value: i64) -> f64 {
+        let Some(stats) = self.stats.get(table) else {
+            return self.default_selectivity;
+        };
+        if let Some(bucket) = stats
+            .columns
+            .get(column)
+            .and_then(|column| column.buckets.iter().find(|bucket| {
+                value >= bucket.lower && value < bucket.upper
+            }))
+        {
+            if stats.rows > 0 {
+                return (bucket.count as f64 / stats.rows as f64).clamp(0.0, 1.0);
+            }
+        }
+        self.equality_selectivity(table, column)
+    }
+
     /// Selectivity for a range predicate.  A range entirely outside the
     /// column min/max is a data-skipping win and returns 0; otherwise the
     /// histogram (when present) decides, else the default.

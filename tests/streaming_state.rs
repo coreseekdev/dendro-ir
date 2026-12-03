@@ -16,6 +16,35 @@ fn watermark_advances_monotonically_and_flags_late_rows() {
 }
 
 #[test]
+fn state_ttl_expires_old_keys_and_survives_checkpoint() {
+    let mut store = MemoryStateStore::new();
+    let old = StateKey::new(1, b"old".to_vec());
+    let fresh = StateKey::new(1, b"fresh".to_vec());
+    store.put_at(old.clone(), Value::Int(1), 1_000);
+    store.put_at(fresh.clone(), Value::Int(2), 5_000);
+
+    let epoch = store.checkpoint();
+    assert_eq!(store.expire(5_500, 3_000), 1, "only the old key expires");
+    assert_eq!(store.get(&old), None);
+    assert_eq!(store.get(&fresh), Some(&Value::Int(2)));
+    assert_eq!(store.len(), 1);
+
+    // TTL bookkeeping is part of the checkpoint: restoring revives the key and
+    // its timestamp so it can expire again on the same schedule.
+    store.restore(epoch).expect("restore");
+    assert_eq!(store.get(&old), Some(&Value::Int(1)));
+    assert_eq!(store.timestamp(&old), Some(1_000));
+    assert_eq!(store.expire(5_500, 3_000), 1);
+    assert_eq!(store.get(&old), None);
+
+    // Overwriting through `put` clears the timestamp: the entry no longer ages.
+    store.put_at(old.clone(), Value::Int(3), 1_000);
+    store.put(old.clone(), Value::Int(4));
+    assert_eq!(store.timestamp(&old), None);
+    assert_eq!(store.expire(6_000, 10_000), 0, "fresh stays within TTL");
+}
+
+#[test]
 fn state_store_checkpoints_and_restores() {
     let mut store = MemoryStateStore::new();
     let key = StateKey::new(7, b"k".to_vec());
@@ -88,5 +117,41 @@ fn retractions_update_keyed_state() {
     assert_eq!(store.get(&key), Some(&Value::Int(5)));
     apply_retraction(&mut store, &Retraction::Delete { key: key.clone() });
     assert_eq!(store.get(&key), None);
+}
+
+
+#[test]
+fn frame_state_slides_rows_and_groups_across_batches() {
+    use dendro_ir::streaming::{FrameAgg, FrameState};
+    use dendro_ir::window::FrameMode;
+
+    let mut rows = FrameState::new(FrameMode::Rows, 1);
+    assert_eq!(rows.push(1, 10), FrameAgg { sum: 10, count: 1 });
+    assert_eq!(rows.push(2, 20), FrameAgg { sum: 30, count: 2 });
+    assert_eq!(rows.push(3, 30), FrameAgg { sum: 50, count: 2 });
+
+    let mut groups = FrameState::new(FrameMode::Groups, 1);
+    assert_eq!(groups.push(10, 1), FrameAgg { sum: 1, count: 1 });
+    assert_eq!(groups.push(10, 2), FrameAgg { sum: 3, count: 2 });
+    assert_eq!(groups.push(20, 4), FrameAgg { sum: 7, count: 3 });
+    assert_eq!(groups.push(30, 8), FrameAgg { sum: 12, count: 2 });
+}
+
+#[test]
+fn retracting_sum_applies_inserts_and_deletes() {
+    use dendro_ir::streaming::{RetractingSum, Retraction};
+
+    let mut sum = RetractingSum::new();
+    let key = StateKey::new(1, b"k".to_vec());
+    assert_eq!(
+        sum.apply(&Retraction::Insert { key: key.clone(), value: Value::Int(5) }),
+        5
+    );
+    assert_eq!(
+        sum.apply(&Retraction::Insert { key: StateKey::new(1, b"j".to_vec()), value: Value::Int(7) }),
+        12
+    );
+    assert_eq!(sum.apply(&Retraction::Delete { key: key.clone() }), 7);
+    assert_eq!(sum.apply(&Retraction::Delete { key }), 7, "missing delete is a no-op");
 }
 

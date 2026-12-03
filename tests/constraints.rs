@@ -1,9 +1,11 @@
 //! H8: constraint validation hook on DmlSpec.
 
 use dendro_ir::exec_plan::{
-    ConstraintKind, ConstraintRef, ConstraintValidator, DmlSpec,
+    ConstraintKind, ConstraintRef, ConstraintValidator, DmlSpec, ExecOp, ExecutionPlan, Fragment,
+    FragmentId, Operator, PortRef, SinkKind, SourceKind,
 };
 use dendro_ir::scalar::Value;
+use dendro_ir::vm::{Chunk, ChunkSource, DmlSink, Runtime, Vm, VmError};
 
 struct Unique;
 
@@ -43,8 +45,77 @@ fn unique_constraint_rejects_duplicate_rows() {
     spec.validate_rows(&rows, &Unique).expect("unique rows");
 }
 
+struct RowSource {
+    chunks: Vec<Chunk>,
+    index: usize,
+}
+
+impl ChunkSource for RowSource {
+    fn next(&mut self) -> Result<Option<Chunk>, VmError> {
+        let chunk = self.chunks.get(self.index).cloned();
+        self.index += 1;
+        Ok(chunk)
+    }
+}
+
+struct RowRuntime {
+    chunks: Vec<Chunk>,
+}
+
+impl Runtime for RowRuntime {
+    fn open_source(&mut self, _operator: &Operator) -> Result<Box<dyn ChunkSource>, VmError> {
+        Ok(Box::new(RowSource {
+            chunks: self.chunks.clone(),
+            index: 0,
+        }))
+    }
+
+    fn filter(&mut self, _operator: &Operator, chunk: Chunk) -> Result<Chunk, VmError> {
+        Ok(chunk)
+    }
+
+    fn project(&mut self, _operator: &Operator, chunk: Chunk) -> Result<Chunk, VmError> {
+        Ok(chunk)
+    }
+}
+
+fn dml_plan() -> ExecutionPlan {
+    let mut fragment = Fragment::new(FragmentId(0));
+    let source = fragment.add_operator(ExecOp::Source(SourceKind::Values));
+    let sink = fragment.add_operator(ExecOp::Sink(SinkKind::Result));
+    fragment.operator_mut(sink).inputs = vec![PortRef::new(source, 0)];
+    fragment.sources.push(source);
+    fragment.sinks.push(sink);
+    let mut plan = ExecutionPlan::new(FragmentId(0));
+    plan.add_fragment(fragment);
+    plan
+}
+
 #[test]
-fn dml_spec_checks_round_trip() {
+fn vm_feeds_rows_through_the_constraint_hook() {
+    let spec = DmlSpec::new(3).with_check(ConstraintRef {
+        kind: ConstraintKind::Unique,
+        columns: vec![0],
+    });
+    let mut runtime = RowRuntime {
+        chunks: vec![
+            Chunk::new(vec![vec![Value::Int(1), Value::Int(2)]]).unwrap(),
+            // Duplicate key in a later batch: only statement-level validation
+            // (not per-batch) can catch this.
+            Chunk::new(vec![vec![Value::Int(2), Value::Int(3)]]).unwrap(),
+        ],
+    };
+    let mut sink = DmlSink::new(&spec, &Unique);
+    Vm::new()
+        .execute(&dml_plan(), FragmentId(0), &mut runtime, &mut sink)
+        .expect("vm run");
+    assert_eq!(sink.rows(), 4);
+    let error = sink.finish().expect_err("duplicate across batches");
+    assert!(error.contains("duplicate"), "{error}");
+}
+
+#[test]
+fn dml_checks_round_trip() {
     let spec = DmlSpec::new(7)
         .with_check(ConstraintRef {
             kind: ConstraintKind::Unique,

@@ -3,9 +3,10 @@
 //! The IR models streaming properties and a keyed state store; the host decides
 //! where state lives.  `MemoryStateStore` is the reference implementation.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 
 use crate::scalar::Value;
+use crate::window::FrameMode;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct StreamingSpec {
@@ -154,6 +155,99 @@ pub fn apply_retraction(store: &mut dyn StateStore, retraction: &Retraction) {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct FrameAgg {
+    pub sum: i64,
+    pub count: u64,
+}
+
+/// Cross-batch window frame state for ROWS/GROUPS with `preceding` + CURRENT ROW.
+/// The stream must arrive ordered by the key; peers are equal keys.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FrameState {
+    mode: FrameMode,
+    preceding: usize,
+    rows: VecDeque<i64>,
+    groups: VecDeque<(i64, Vec<i64>)>,
+}
+
+impl FrameState {
+    pub fn new(mode: FrameMode, preceding: usize) -> Self {
+        Self {
+            mode,
+            preceding,
+            rows: VecDeque::new(),
+            groups: VecDeque::new(),
+        }
+    }
+
+    pub fn push(&mut self, order: i64, value: i64) -> FrameAgg {
+        match self.mode {
+            FrameMode::Rows => {
+                self.rows.push_back(value);
+                while self.rows.len() > self.preceding + 1 {
+                    self.rows.pop_front();
+                }
+                let sum = self.rows.iter().sum();
+                FrameAgg {
+                    sum,
+                    count: self.rows.len() as u64,
+                }
+            }
+            FrameMode::Groups | FrameMode::Range => {
+                match self.groups.back_mut() {
+                    Some((key, values)) if *key == order => values.push(value),
+                    _ => self.groups.push_back((order, vec![value])),
+                }
+                while self.groups.len() > self.preceding + 1 {
+                    self.groups.pop_front();
+                }
+                let mut sum = 0i64;
+                let mut count = 0u64;
+                for (_, values) in &self.groups {
+                    sum += values.iter().sum::<i64>();
+                    count += values.len() as u64;
+                }
+                FrameAgg { sum, count }
+            }
+        }
+    }
+}
+
+/// Retraction-aware sum: inserts add, deletes subtract the stored value.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct RetractingSum {
+    entries: BTreeMap<StateKey, i64>,
+    total: i64,
+}
+
+impl RetractingSum {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn apply(&mut self, retraction: &Retraction) -> i64 {
+        match retraction {
+            Retraction::Insert { key, value } => {
+                if let Value::Int(value) = value {
+                    self.entries.insert(key.clone(), *value);
+                    self.total += value;
+                }
+            }
+            Retraction::Delete { key } => {
+                if let Some(value) = self.entries.remove(key) {
+                    self.total -= value;
+                }
+            }
+        }
+        self.total
+    }
+
+    pub fn total(&self) -> i64 {
+        self.total
+    }
+}
+
 pub trait StateStore {
     fn get(&self, key: &StateKey) -> Option<&Value>;
     fn put(&mut self, key: StateKey, value: Value);
@@ -165,16 +259,54 @@ pub trait StateStore {
     fn epoch(&self) -> u64;
 }
 
+type StateSnapshot = (BTreeMap<StateKey, Value>, BTreeMap<StateKey, u64>);
+
 #[derive(Clone, Debug, Default)]
 pub struct MemoryStateStore {
     live: BTreeMap<StateKey, Value>,
-    history: BTreeMap<u64, BTreeMap<StateKey, Value>>,
+    /// Insertion timestamp per key, used by state TTL.  A key written through
+    /// `put` has no timestamp and therefore never expires by age.
+    timestamps: BTreeMap<StateKey, u64>,
+    history: BTreeMap<u64, StateSnapshot>,
     epoch: u64,
 }
 
 impl MemoryStateStore {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Insert a value and record when it arrived, enabling TTL expiry.
+    pub fn put_at(&mut self, key: StateKey, value: Value, timestamp_ms: u64) {
+        self.live.insert(key.clone(), value);
+        self.timestamps.insert(key, timestamp_ms);
+    }
+
+    pub fn timestamp(&self, key: &StateKey) -> Option<u64> {
+        self.timestamps.get(key).copied()
+    }
+
+    /// Drop keys older than `ttl_ms` at `now_ms`; returns the number removed.
+    pub fn expire(&mut self, now_ms: u64, ttl_ms: u64) -> usize {
+        let dead: Vec<StateKey> = self
+            .timestamps
+            .iter()
+            .filter(|(_, inserted)| now_ms.saturating_sub(**inserted) >= ttl_ms)
+            .map(|(key, _)| key.clone())
+            .collect();
+        for key in &dead {
+            self.live.remove(key);
+            self.timestamps.remove(key);
+        }
+        dead.len()
+    }
+
+    pub fn len(&self) -> usize {
+        self.live.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.live.is_empty()
     }
 }
 
@@ -184,25 +316,29 @@ impl StateStore for MemoryStateStore {
     }
 
     fn put(&mut self, key: StateKey, value: Value) {
+        self.timestamps.remove(&key);
         self.live.insert(key, value);
     }
 
     fn remove(&mut self, key: &StateKey) {
         self.live.remove(key);
+        self.timestamps.remove(key);
     }
 
     fn checkpoint(&mut self) -> u64 {
         self.epoch += 1;
-        self.history.insert(self.epoch, self.live.clone());
+        self.history
+            .insert(self.epoch, (self.live.clone(), self.timestamps.clone()));
         self.epoch
     }
 
     fn restore(&mut self, epoch: u64) -> Result<(), String> {
-        let snapshot = self
+        let (live, timestamps) = self
             .history
             .get(&epoch)
             .ok_or_else(|| format!("state epoch {epoch} is missing"))?;
-        self.live = snapshot.clone();
+        self.live = live.clone();
+        self.timestamps = timestamps.clone();
         self.epoch = epoch;
         Ok(())
     }

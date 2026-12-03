@@ -115,12 +115,19 @@ impl ExchangeTransport for ExchangeHub {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ExchangeCheckpoint {
+    pub epoch: u64,
+    pub in_flight: usize,
+}
+
 pub struct ExchangeClient<T> {
     transport: T,
     max_attempts: usize,
     cancelled: bool,
     max_in_flight: Option<usize>,
     in_flight: usize,
+    epoch: u64,
 }
 
 impl<T: ExchangeTransport> ExchangeClient<T> {
@@ -131,7 +138,21 @@ impl<T: ExchangeTransport> ExchangeClient<T> {
             cancelled: false,
             max_in_flight: None,
             in_flight: 0,
+            epoch: 0,
         }
+    }
+
+    pub fn checkpoint(&self) -> ExchangeCheckpoint {
+        ExchangeCheckpoint {
+            epoch: self.epoch,
+            in_flight: self.in_flight,
+        }
+    }
+
+    /// Resume a client from a checkpoint (e.g. after a transport failure).
+    pub fn resume(&mut self, checkpoint: &ExchangeCheckpoint) {
+        self.epoch = checkpoint.epoch;
+        self.in_flight = checkpoint.in_flight;
     }
 
     /// Cap outstanding (sent but not yet received) chunks.  A send beyond the
@@ -170,6 +191,7 @@ impl<T: ExchangeTransport> ExchangeClient<T> {
             match self.transport.send(key, chunk) {
                 Ok(bytes) => {
                     self.in_flight += 1;
+                    self.epoch += 1;
                     return Ok(bytes);
                 }
                 Err(error) => last = Some(error),

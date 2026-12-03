@@ -129,3 +129,26 @@ fn client_applies_backpressure() {
     transport.send(key, &arrow).unwrap();
 }
 
+
+#[test]
+fn client_checkpoint_and_resume() {
+    let hub = ExchangeHub::new();
+    let mut client = ExchangeClient::new(hub, 1);
+    let key = key();
+    let arrow = ArrowChunk::from_value_chunk(&chunk(6)).unwrap();
+    client.send(key, &arrow).unwrap();
+    let checkpoint = client.checkpoint();
+    assert_eq!(checkpoint.epoch, 1);
+    assert_eq!(checkpoint.in_flight, 1);
+
+    client.recv(key).unwrap();
+    assert_eq!(client.in_flight(), 0);
+
+    let hub = ExchangeHub::new();
+    let mut resumed = ExchangeClient::new(hub, 1);
+    resumed.resume(&checkpoint);
+    assert_eq!(resumed.in_flight(), 1);
+    resumed.send(key, &arrow).unwrap();
+    assert_eq!(resumed.checkpoint().epoch, 2);
+}
+

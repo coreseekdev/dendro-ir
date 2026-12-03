@@ -279,3 +279,20 @@ fn merge_validator_can_reject_cross_table_invariant_breaks() {
     assert!(matches!(error, TxnError::InvariantViolation(_)), "{error:?}");
     assert_eq!(graph.head("main"), Some(before), "nothing was committed");
 }
+
+#[test]
+fn merge_write_records_conflicts_instead_of_dropping_them() {
+    let mut graph = CommitGraph::new();
+    let root = graph.create_branch("main", None).unwrap();
+    let feature = graph.create_branch("feature", Some(root)).unwrap();
+    let main = graph
+        .commit_changes_on("main", vec![root], "main", vec![Change::update(1, 1, vec![Value::Int(0)], vec![Value::Int(1)])])
+        .unwrap();
+    graph
+        .commit_changes_on("feature", vec![feature], "feature", vec![Change::update(1, 1, vec![Value::Int(0)], vec![Value::Int(2)])])
+        .unwrap();
+    let txn = graph.begin_write("feature").unwrap();
+    graph.merge_write(&txn, main, "merge").expect("merge");
+    assert_eq!(graph.conflicts("feature").len(), 1, "row conflict is visible");
+}
+

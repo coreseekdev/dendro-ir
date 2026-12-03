@@ -37,6 +37,7 @@ fn profile_bridges_vm_stats() {
         batches: 2,
         rows: 7,
         elapsed_us: 11,
+        operator_elapsed_us: Vec::new(),
     };
     let profile = ExecutionProfile::from_vm_stats(&stats);
     assert_eq!(profile.total_rows(), 7);

@@ -153,6 +153,7 @@ entity ExecutionPlan {
     scalar_programs: List<ScalarProgram>
     policies: List<PolicySpec>
     txn: TxnContext?
+    trace_id: String?
 }
 
 entity FlowSpec {
@@ -260,6 +261,7 @@ entity Commit {
     conflicts: List<MergeConflict>
     resolutions: List<Resolution>
     catalog: List<CatalogChange>
+    ddl: List<DdlStatement>
     catalog_conflicts: List<CatalogConflict>
     catalog_resolutions: List<CatalogResolution>
 }
@@ -363,6 +365,31 @@ entity RankingState {
 entity StreamingRanking {
     watermark: Integer?
     dropped_late: Integer
+}
+
+entity FrameAgg {
+    sum: Integer
+    count: Integer
+}
+
+entity FrameState {
+    mode: rows | range | groups
+    preceding: Integer
+}
+
+entity RetractingSum {
+    total: Integer
+}
+
+entity ExchangeCheckpoint {
+    epoch: Integer
+    in_flight: Integer
+}
+
+entity VmStats {
+    batches: Integer
+    rows: Integer
+    elapsed_us: Integer
 }
 
 value Retraction {
@@ -471,6 +498,10 @@ entity Contract {
     state_keys: List<StateKey>
     ranking_states: List<RankingState>
     streaming_rankings: List<StreamingRanking>
+    frame_states: List<FrameState>
+    retracting_sums: List<RetractingSum>
+    exchange_checkpoints: List<ExchangeCheckpoint>
+    vm_stats: List<VmStats>
     retractions: List<Retraction>
     flow_checkpoints: List<FlowCheckpoint>
     bitcode_limits: List<BitcodeLimits>
@@ -540,4 +571,9 @@ rule BitcodeRoundTrips {
 rule ChunkSelectionValid {
     when: chunk: ArrowChunk.created
     ensures: chunk.selection.count <= chunk.len
+}
+
+rule FrameAggTracksRows {
+    when: agg: FrameAgg.created
+    ensures: agg.count >= 0
 }

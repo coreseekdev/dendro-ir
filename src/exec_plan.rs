@@ -139,6 +139,18 @@ pub enum ExecOp {
     Io(IoKind),
 }
 
+impl ExecOp {
+    /// Bitcode opcode + opcode-local payload.  Exposed so conformance tests and
+    /// hosts can inspect the wire form without building a whole plan.
+    pub fn to_bitcode(&self) -> Result<(u32, Vec<u32>), String> {
+        encode_exec_op(self)
+    }
+
+    pub fn from_bitcode(opcode: u32, payload: &[u32]) -> Result<Self, String> {
+        decode_exec_op(opcode, payload)
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Operator {
     pub id: OperatorId,
@@ -343,6 +355,8 @@ pub struct ExecutionPlan {
     pub policies: Vec<PolicySpec>,
     /// Branch/commit the plan is bound to, when it is transactional.
     pub txn: Option<TxnContext>,
+    /// Correlation id for logs/profiles; never affects plan semantics.
+    pub trace_id: Option<String>,
 }
 
 impl ExecutionPlan {
@@ -353,7 +367,13 @@ impl ExecutionPlan {
             scalar_programs: Vec::new(),
             policies: Vec::new(),
             txn: None,
+            trace_id: None,
         }
+    }
+
+    pub fn with_trace_id(mut self, trace_id: impl Into<String>) -> Self {
+        self.trace_id = Some(trace_id.into());
+        self
     }
 
     pub fn add_policy(&mut self, policy: PolicySpec) -> u32 {
@@ -957,9 +977,9 @@ fn encode_exec_op(op: &ExecOp) -> Result<(u32, Vec<u32>), String> {
         ),
         ExecOp::Io(kind) => (
             match kind {
-                IoKind::Load => B::SinkLoad,
-                IoKind::Export => B::SinkExport,
-                IoKind::Copy => B::SinkCopy,
+                IoKind::Load => B::IoLoad,
+                IoKind::Export => B::IoExport,
+                IoKind::Copy => B::IoCopy,
             },
             Vec::new(),
         ),
@@ -1047,6 +1067,9 @@ fn decode_exec_op(opcode: u32, payload: &[u32]) -> Result<ExecOp, String> {
         B::SinkLoad => ExecOp::Sink(SinkKind::Load),
         B::SinkExport => ExecOp::Sink(SinkKind::Export),
         B::SinkCopy => ExecOp::Sink(SinkKind::Copy),
+        B::IoLoad => ExecOp::Io(IoKind::Load),
+        B::IoExport => ExecOp::Io(IoKind::Export),
+        B::IoCopy => ExecOp::Io(IoKind::Copy),
     };
     Ok(op)
 }

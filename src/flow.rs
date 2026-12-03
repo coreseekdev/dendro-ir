@@ -135,6 +135,12 @@ impl FlowRunner {
         self.epoch
     }
 
+    /// Resume after an interruption: fragments already completed are skipped.
+    pub fn resume(&mut self, checkpoint: &FlowCheckpoint) {
+        self.epoch = checkpoint.epoch;
+        self.completed = checkpoint.completed.iter().copied().collect();
+    }
+
     /// Checkpoint of a finished (or interrupted) run: epoch, pending queues and
     /// the fragments that already produced output.
     pub fn checkpoint(&self) -> FlowCheckpoint {
@@ -168,8 +174,75 @@ impl FlowRunner {
         let mut outputs: BTreeMap<FragmentId, Vec<ArrowChunk>> = BTreeMap::new();
 
         for fragment in order {
+            if self.completed.contains(&fragment) {
+                continue;
+            }
             let inputs = self.take_inputs(fragment);
             let output = execute(fragment, inputs)?;
+            let outgoing: Vec<&FlowSpec> = flows
+                .iter()
+                .filter(|flow| flow.source_fragment == fragment)
+                .collect();
+            if !outgoing.is_empty() {
+                self.route(&output, &outgoing)?;
+            }
+            outputs.insert(fragment, output);
+            self.completed.insert(fragment);
+            self.epoch += 1;
+        }
+        Ok(outputs)
+    }
+
+    /// Run every fragment in dependency order, executing each fragment's
+    /// `degree` replicas (from the schedule) concurrently over row morsels.
+    ///
+    /// Morsels are contiguous row ranges, so concatenating replica outputs in
+    /// morsel order is byte-for-byte identical to the sequential `run` result.
+    /// The host provides the actual worker pool; this reference implementation
+    /// uses scoped OS threads.
+    pub fn run_parallel<F>(
+        &mut self,
+        plan: &ExecutionPlan,
+        schedule: Option<&Schedule>,
+        execute: F,
+    ) -> Result<BTreeMap<FragmentId, Vec<ArrowChunk>>, String>
+    where
+        F: Fn(FragmentId, Vec<ArrowChunk>) -> Result<Vec<ArrowChunk>, String> + Sync,
+    {
+        let flows = plan_flows_with_schedule(plan, schedule)?;
+        let order = fragment_order(plan, &flows)?;
+        let mut outputs: BTreeMap<FragmentId, Vec<ArrowChunk>> = BTreeMap::new();
+
+        for fragment in order {
+            if self.completed.contains(&fragment) {
+                continue;
+            }
+            let inputs = self.take_inputs(fragment);
+            let degree = schedule
+                .and_then(|schedule| schedule.degree(fragment))
+                .unwrap_or(1) as usize;
+            let morsels = split_morsels(&inputs, degree)?;
+            let results = std::thread::scope(|scope| {
+                let mut handles = Vec::with_capacity(morsels.len());
+                for morsel in &morsels {
+                    let execute = &execute;
+                    let morsel = morsel.clone();
+                    handles.push(scope.spawn(move || execute(fragment, morsel)));
+                }
+                let mut results = Vec::with_capacity(handles.len());
+                for handle in handles {
+                    results.push(
+                        handle
+                            .join()
+                            .map_err(|_| "flow: fragment worker panicked".to_string())?,
+                    );
+                }
+                Ok::<_, String>(results)
+            })?;
+            let mut output = Vec::new();
+            for result in results {
+                output.extend(result?);
+            }
             let outgoing: Vec<&FlowSpec> = flows
                 .iter()
                 .filter(|flow| flow.source_fragment == fragment)
@@ -324,3 +397,41 @@ fn fragment_order(plan: &ExecutionPlan, flows: &[FlowSpec]) -> Result<Vec<Fragme
     }
     Ok(order)
 }
+
+/// Split chunks into contiguous row morsels for one fragment's replicas.
+/// Empty input still yields one empty morsel so a source runs exactly once.
+fn split_morsels(chunks: &[ArrowChunk], degree: usize) -> Result<Vec<Vec<ArrowChunk>>, String> {
+    if chunks.is_empty() {
+        return Ok(vec![Vec::new()]);
+    }
+    let total: usize = chunks.iter().map(ArrowChunk::len).sum();
+    let degree = degree.max(1);
+    if degree == 1 || total == 0 {
+        return Ok(vec![chunks.to_vec()]);
+    }
+    let per = total.div_ceil(degree);
+    let mut morsels = Vec::with_capacity(degree);
+    let mut current = Vec::new();
+    let mut current_rows = 0usize;
+    for chunk in chunks {
+        let mut offset = 0usize;
+        while offset < chunk.len() {
+            let take = (per - current_rows).min(chunk.len() - offset);
+            current.push(chunk.slice(offset, take)?);
+            offset += take;
+            current_rows += take;
+            if current_rows == per {
+                morsels.push(std::mem::take(&mut current));
+                current_rows = 0;
+            }
+        }
+    }
+    if !current.is_empty() {
+        morsels.push(current);
+    }
+    if morsels.is_empty() {
+        morsels.push(Vec::new());
+    }
+    Ok(morsels)
+}
+

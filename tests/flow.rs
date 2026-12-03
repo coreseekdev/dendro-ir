@@ -185,3 +185,27 @@ fn runner_checkpoint_records_epoch_and_completed_fragments() {
     assert_eq!(runner.epoch(), 2);
 }
 
+
+#[test]
+fn resumed_runner_skips_completed_fragments() {
+    let plan = plan_with(ExchangeKind::Gather, Vec::new());
+    let mut first = FlowRunner::new();
+    first
+        .run(&plan, None, |_fragment, inputs| Ok(inputs))
+        .expect("first run");
+    let checkpoint = first.checkpoint();
+
+    let mut resumed = FlowRunner::new();
+    resumed.resume(&checkpoint);
+    let mut called = 0usize;
+    let outputs = resumed
+        .run(&plan, None, |_fragment, inputs| {
+            called += 1;
+            Ok(inputs)
+        })
+        .expect("resume");
+    assert_eq!(called, 0, "all fragments already completed");
+    assert!(outputs.is_empty());
+    assert_eq!(resumed.epoch(), checkpoint.epoch);
+}
+

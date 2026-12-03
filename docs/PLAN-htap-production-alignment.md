@@ -217,11 +217,12 @@ H7 完成。
 验收：`tests/constraints.rs`（UNIQUE/FK/CHECK 违规、级联合并）、`tests/functions.rs`
 （未知函数/错误签名被拒绝）。
 
-状态（2026-12-03，契约层完成）：`DmlSpec.checks` + `ConstraintValidator` 钩子
-（payload 向后兼容，旧 DML spec 解码为无约束）；`verify_with_functions` 按
-`FunctionRegistry` 校验函数名/参数/返回类型；`std.function` 降为 `ScalarStep::Call`
-并在 VM 评估内置函数。测试：constraints 3 例、functions 2 例、scalar function 1 例。
-剩余：把 `validate_rows` 接到真实 DML 执行路径（VM 目前不执行 Dml）。
+状态（2026-12-03，完成）：`DmlSpec.checks` + `ConstraintValidator` 钩子
+（payload 向后兼容，旧 DML spec 解码为无约束）；`vm::DmlSink` 把 VM 产出的整条
+语句行缓冲后调用 `validate_rows`，跨批 UNIQUE 也能被发现；`verify_with_functions`
+按 `FunctionRegistry` 校验函数名/参数/返回类型；`std.function` 降为
+`ScalarStep::Call` 并在 VM 评估内置函数。测试：constraints 4 例、functions 2 例、
+scalar function 1 例。
 
 ### H9 DDL 提交与索引生命周期
 
@@ -235,6 +236,11 @@ H7 完成。
 验收：`tests/ddl_commit.rs`（DDL 提交、跨分支合并/冲突）、`tests/index_build.rs`
 （中断后恢复、swap 后旧索引退役）。
 
+状态（2026-12-03，完成）：`Commit.ddl` 随提交/合并传播，`merge_ddl` 做三方合并并
+产出 `DdlConflict`；`IndexBuild` 记录 phase/scanned/total 并可 serde 持久化，重启
+后从记录的阶段继续；swap 完成后旧索引通过 `DropIndex` 从 catalog 退役。测试：
+ddl_commit 2 例、index_build 3 例。
+
 ### H10 流式/有状态执行
 
 范围：
@@ -246,6 +252,11 @@ H7 完成。
 
 验收：`tests/streaming_exec.rs`（跨批 frame、retraction、watermark、恢复）。
 
+状态（2026-12-03，完成）：`StreamingRanking` 维护 watermark 并丢弃迟到行，
+`FrameState` 跨批保留 ROWS/GROUPS frame，`RetractingSum` 应用 insert/delete；
+`StreamingSpec.state_ttl_ms` 由 `MemoryStateStore::put_at/expire` 落地，TTL 时间戳
+随 checkpoint/restore 一起保存。测试集中在 `tests/streaming_state.rs`（8 例）。
+
 ### H11 并行与 exchange 生产化
 
 范围：
@@ -255,6 +266,11 @@ H7 完成。
 - 广播/哈希/gather 的端到端执行用例。
 
 验收：`tests/parallel_exec.rs`（并行结果等价、失败恢复、背压触发）。
+
+状态（2026-12-03，完成）：`FlowRunner::run_parallel` 按 `Schedule::degree` 把输入
+切分成连续行 morsel 并用 scoped thread 并发执行各副本，按 morsel 顺序合并，结果与
+串行 `run` 等价；`ExchangeClient` 提供 retry/backpressure/checkpoint-resume。测试：
+parallel_exec 2 例、exchange 7 例、flow 7 例。
 
 ### H12 观测、trace 与行为级一致性
 
@@ -267,6 +283,13 @@ H7 完成。
   spec 的规则尽量落成可断言测试。
 
 验收：`tests/observe_vm.rs`、`tests/conformance.rs`。
+
+状态（2026-12-03，完成）：VM 逐算子计时写入 `VmStats.operator_elapsed_us`，
+`ExecutionProfile::from_vm_stats` 生成每个算子一行、`render` 输出 EXPLAIN ANALYZE
+文本；`PlanKey.hash`/`trace_id` 贯通；bitcode 增加限额与签名校验；`ExecOp` 公开
+opcode/payload 编解码，`tests/conformance.rs` 遍历所有变体（含 Io 独立 opcode，修正
+了 Io 与 Sink 混用同一 opcode 的歧义），DAG VM 对每个变体都有分派覆盖。测试：
+observe_vm 1 例、conformance 3 例、vm_timing 2 例、bitcode_limits 2 例。
 
 ### H13 冲突/catalog 边界收口
 
@@ -281,9 +304,11 @@ H7 完成。
 
 验收：`tests/conflict_boundaries.rs`（逐项覆盖）。
 
-状态（2026-12-03，部分完成）：`RESOLVE ALL WITH DELETE` 已实现（批量删除行冲突，
-不触碰 catalog），`tests/branch.rs` 覆盖。剩余：行镜像 schema 校验、merge_write 的
-catalog 冲突记录、批量逐条选择、历史提交区间、跨分支 resolve。
+状态（2026-12-03，完成）：`RESOLVE ALL WITH DELETE`、逐条 `RESOLVE CATALOG`、
+`SHOW CATALOG HISTORY` 的 FROM/TO 区间、`ON BRANCH` 与跨分支 resolve 均已实现；
+`resolve_change` 校验行镜像列宽（`TxnError::RowImageMismatch`），`merge_write` 把
+catalog 冲突记录为可解决项而非静默保留 ours。测试：branch 40+ 例、txn_merge 覆盖
+记录路径。
 
 ### H14 优化器补齐
 
@@ -295,10 +320,11 @@ catalog 冲突记录、批量逐条选择、历史提交区间、跨分支 resol
 
 验收：`tests/optimizer.rs`（计划形状、成本选择、属性满足）。
 
-状态（2026-12-03，已有基础）：`cascades_rules` 已提供 `IndexScan`（selectivity 驱动）、
-join 结合/交换与物理算法选择、属性 enforcement，`cost.rs` 有 index/join/exchange/sort
-成本；`tests/cascades_rules.rs` 覆盖。剩余：统计驱动（直方图/NDV）成本校准的
-显式用例、plan cache 与 `stats_version` 的联动集成测试。
+状态（2026-12-03，完成）：`cascades_rules` 提供 `IndexScan`（selectivity 驱动）、
+join 结合/交换与物理算法选择、属性 enforcement；`CostModel::histogram_selectivity`
+按桶计数/总行数估算并越界回落；plan cache 的 key 含 `stats_version`，统计变化后旧
+计划自动 miss。测试：cost_model 5 例、stats_version 4 例、plan_cache 5 例、
+cascades_rules 覆盖计划形状。
 
 ### 阶段依赖
 

@@ -14,8 +14,8 @@ use std::collections::{BTreeMap, HashMap};
 use std::time::Instant;
 
 use crate::exec_plan::{
-    AggregateKind, AggregateMode, ExecOp, ExecutionPlan, Fragment, FragmentId, Operator,
-    OperatorId, SourceKind,
+    AggregateKind, AggregateMode, ConstraintValidator, DmlSpec, ExecOp, ExecutionPlan, Fragment,
+    FragmentId, Operator, OperatorId, SourceKind,
 };
 use crate::scalar::{ScalarProgram, Value};
 
@@ -136,6 +136,57 @@ pub trait Sink {
     fn push(&mut self, chunk: Chunk) -> Result<FlowControl, VmError>;
 }
 
+/// Sink for DML statements: buffers every row the VM produces and runs the
+/// statement's constraint checks once, at `finish`, so UNIQUE/FK/CHECK see the
+/// whole write set rather than one batch.
+///
+/// The host performs the actual insert/update/delete after `finish` succeeds;
+/// this type is the execution hook that keeps validation on the same path as
+/// the plan instead of a separate caller convention.
+pub struct DmlSink<'a> {
+    spec: &'a DmlSpec,
+    validator: &'a dyn ConstraintValidator,
+    rows: Vec<Vec<Value>>,
+}
+
+impl<'a> DmlSink<'a> {
+    pub fn new(spec: &'a DmlSpec, validator: &'a dyn ConstraintValidator) -> Self {
+        Self {
+            spec,
+            validator,
+            rows: Vec::new(),
+        }
+    }
+
+    pub fn rows(&self) -> usize {
+        self.rows.len()
+    }
+
+    /// Validate the buffered rows; returns the row count on success.
+    pub fn finish(self) -> Result<usize, VmError> {
+        let rows = self.rows.len();
+        self.spec
+            .validate_rows(&self.rows, self.validator)
+            .map_err(|error| format!("dml: {error}"))?;
+        Ok(rows)
+    }
+}
+
+impl Sink for DmlSink<'_> {
+    fn push(&mut self, chunk: Chunk) -> Result<FlowControl, VmError> {
+        let start = self.rows.len();
+        self.rows.reserve(chunk.len());
+        for index in 0..chunk.len() {
+            let row = chunk
+                .row(index)
+                .ok_or_else(|| "dml: row out of range".to_string())?;
+            self.rows.push(row);
+        }
+        debug_assert_eq!(self.rows.len(), start + chunk.len());
+        Ok(FlowControl::Continue)
+    }
+}
+
 pub trait ArrowSink {
     fn push(&mut self, chunk: crate::arrow_chunk::ArrowChunk) -> Result<FlowControl, VmError>;
 }
@@ -174,11 +225,13 @@ pub trait Runtime {
     }
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct VmStats {
     pub batches: usize,
     pub rows: usize,
     pub elapsed_us: u64,
+    /// Per-operator elapsed microseconds, in execution order.
+    pub operator_elapsed_us: Vec<(u32, u64)>,
 }
 
 #[derive(Default)]
@@ -248,6 +301,7 @@ impl Vm {
             let mut current = chunk;
             for operator_id in chain.iter().skip(1) {
                 let operator = fragment.operator(*operator_id);
+                let operator_started = Instant::now();
                 match &operator.op {
                     ExecOp::Filter | ExecOp::PolicyFilter(_) => {
                         if let ExecOp::PolicyFilter(policy) = operator.op {
@@ -293,6 +347,9 @@ impl Vm {
                         ));
                     }
                 }
+                stats
+                    .operator_elapsed_us
+                    .push((operator.id.0, operator_started.elapsed().as_micros() as u64));
             }
             stats.rows += current.len();
             if sink.push(current)? == FlowControl::Stop {

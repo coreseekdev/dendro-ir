@@ -81,6 +81,9 @@ pub enum Opcode {
     DmlMerge = 59,
     DmlUpsert = 60,
     DmlReturning = 61,
+    IoLoad = 62,
+    IoExport = 63,
+    IoCopy = 64,
 }
 
 impl Opcode {
@@ -134,6 +137,9 @@ impl Opcode {
             59 => Ok(Self::DmlMerge),
             60 => Ok(Self::DmlUpsert),
             61 => Ok(Self::DmlReturning),
+            62 => Ok(Self::IoLoad),
+            63 => Ok(Self::IoExport),
+            64 => Ok(Self::IoCopy),
             other => Err(format!("unknown bitcode opcode {other}")),
         }
     }
@@ -675,6 +681,28 @@ impl<'a> BitReader<'a> {
         }
         let code = values.remove(0);
         Ok((code, values))
+    }
+}
+
+/// Reference integrity tag for untrusted bitcode: FNV-1a over key + canonical
+/// encoding.  Hosts with a real threat model should replace it with a MAC.
+pub fn signature(program: &BitcodeProgram, key: &[u8]) -> Result<u64, String> {
+    let bytes = encode(program)?;
+    let mut material = key.to_vec();
+    material.extend(bytes);
+    Ok(crate::plan_key::fnv1a64(&material))
+}
+
+pub fn verify_signature(
+    program: &BitcodeProgram,
+    key: &[u8],
+    expected: u64,
+) -> Result<(), String> {
+    let actual = signature(program, key)?;
+    if actual == expected {
+        Ok(())
+    } else {
+        Err("bitcode: signature mismatch".to_string())
     }
 }
 

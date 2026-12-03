@@ -76,6 +76,8 @@ fn parses_every_branch_statement() {
         BranchStatement::ShowCatalogHistory {
             since: Some(100),
             until: Some(200),
+            from: None,
+            to: None,
         }
     );
     assert_eq!(
@@ -449,12 +451,9 @@ fn resolve_delete_row_literal_and_unknown_conflict() {
         .expect_err("no conflict on that row");
     assert!(matches!(error, TxnError::UnknownConflict { table: 5, key: 9 }));
 
-    execute(&mut graph, &mut session, &parse_ok("RESOLVE 5 1 WITH (42, 'x')")).unwrap();
+    execute(&mut graph, &mut session, &parse_ok("RESOLVE 5 1 WITH (42)")).unwrap();
     let head = graph.head("feature").unwrap();
-    assert_eq!(
-        graph.row_at(head, 5, 1),
-        Some(vec![Value::Int(42), Value::Text("x".to_string())])
-    );
+    assert_eq!(graph.row_at(head, 5, 1), Some(vec![Value::Int(42)]));
     assert!(graph.conflicts("feature").is_empty());
 }
 
@@ -2239,7 +2238,7 @@ fn resolve_all_with_a_row_literal_writes_every_conflicting_row() {
     let outcome = execute(
         &mut graph,
         &mut session,
-        &parse_ok("RESOLVE ALL WITH (42, 'x')"),
+        &parse_ok("RESOLVE ALL WITH (42)"),
     )
     .unwrap();
     assert_eq!(
@@ -2254,7 +2253,7 @@ fn resolve_all_with_a_row_literal_writes_every_conflicting_row() {
     for key in [1, 2] {
         assert_eq!(
             graph.row_at(head, 1, key),
-            Some(vec![Value::Int(42), Value::Text("x".to_string())])
+            Some(vec![Value::Int(42)])
         );
     }
     assert_eq!(
@@ -2331,5 +2330,100 @@ fn resolve_all_with_delete_removes_conflicting_rows() {
     let head = graph.head("feature").unwrap();
     assert_eq!(graph.row_at(head, 1, 1), None);
     assert_eq!(graph.row_at(head, 1, 2), None);
+}
+
+
+#[test]
+fn on_branch_runs_resolve_against_another_branch() {
+    let mut graph = CommitGraph::new();
+    let mut session = session("main");
+    execute(&mut graph, &mut session, &parse_ok("CREATE BRANCH feature")).unwrap();
+    graph.set_merge_policy("feature", 1, MergePolicy::Record).unwrap();
+    let base = graph.head("main").unwrap();
+    graph
+        .commit_changes_on("main", vec![base], "ours", vec![Change::update(1, 1, vec![Value::Int(0)], vec![Value::Int(1)])])
+        .unwrap();
+    graph
+        .commit_changes_on("feature", vec![graph.head("feature").unwrap()], "theirs", vec![Change::update(1, 1, vec![Value::Int(0)], vec![Value::Int(2)])])
+        .unwrap();
+    execute(&mut graph, &mut session, &parse_ok("MERGE BRANCH main INTO feature")).unwrap();
+    assert_eq!(graph.conflicts("feature").len(), 1);
+
+    // Session stays on main; the wrapped statement resolves on feature.
+    execute(&mut graph, &mut session, &parse_ok("ON BRANCH feature RESOLVE 1 1 WITH OURS")).unwrap();
+    assert_eq!(session.branch(), "main");
+    assert!(graph.conflicts("feature").is_empty());
+    assert_eq!(graph.row_at(graph.head("feature").unwrap(), 1, 1), Some(vec![Value::Int(2)]));
+}
+
+
+#[test]
+fn catalog_batch_supports_per_entry_choices() {
+    let mut graph = CommitGraph::new();
+    let mut session = session("main");
+    execute(&mut graph, &mut session, &parse_ok("CREATE BRANCH feature")).unwrap();
+    graph.set_merge_policy("main", 1, MergePolicy::Record).unwrap();
+    graph.set_merge_policy("main", 2, MergePolicy::Record).unwrap();
+    graph.set_merge_policy("feature", 1, MergePolicy::LastWriterWins).unwrap();
+    graph.set_merge_policy("feature", 2, MergePolicy::LastWriterWins).unwrap();
+    graph
+        .set_catalog_conflict_policy("main", MergePolicy::Record)
+        .unwrap();
+    execute(&mut graph, &mut session, &parse_ok("MERGE BRANCH feature INTO main")).unwrap();
+    assert_eq!(graph.catalog_conflicts("main").len(), 2);
+
+    execute(&mut graph, &mut session, &parse_ok("RESOLVE CATALOG 1:THEIRS,2:OURS")).unwrap();
+    assert!(graph.catalog_conflicts("main").is_empty());
+    assert_eq!(graph.merge_policy("main", 1), MergePolicy::LastWriterWins);
+    assert_eq!(graph.merge_policy("main", 2), MergePolicy::Record);
+}
+
+#[test]
+fn resolve_row_literal_must_match_the_existing_width() {
+    let mut graph = CommitGraph::new();
+    let mut session = session("main");
+    execute(&mut graph, &mut session, &parse_ok("CREATE BRANCH feature")).unwrap();
+    graph.set_merge_policy("feature", 1, MergePolicy::Record).unwrap();
+    let base = graph.head("main").unwrap();
+    graph
+        .commit_changes_on("main", vec![base], "ours", vec![Change::update(1, 1, vec![Value::Int(0)], vec![Value::Int(1)])])
+        .unwrap();
+    graph
+        .commit_changes_on("feature", vec![graph.head("feature").unwrap()], "theirs", vec![Change::update(1, 1, vec![Value::Int(0)], vec![Value::Int(2)])])
+        .unwrap();
+    execute(&mut graph, &mut session, &parse_ok("MERGE BRANCH main INTO feature")).unwrap();
+    execute(&mut graph, &mut session, &parse_ok("USE BRANCH feature")).unwrap();
+    let error = execute(&mut graph, &mut session, &parse_ok("RESOLVE 1 1 WITH (1, 2)")).expect_err("width mismatch");
+    assert!(matches!(error, TxnError::RowImageMismatch { expected: 1, actual: 2 }), "{error:?}");
+}
+
+
+#[test]
+fn catalog_history_filters_by_commit_interval() {
+    let mut graph = CommitGraph::new();
+    let mut session = session("main");
+    execute(&mut graph, &mut session, &parse_ok("CREATE BRANCH feature")).unwrap();
+    execute(&mut graph, &mut session, &parse_ok("USE BRANCH feature")).unwrap();
+    let first = graph.set_merge_policy("feature", 1, MergePolicy::Record).unwrap();
+    let second = graph
+        .set_merge_policy("feature", 2, MergePolicy::LastWriterWins)
+        .unwrap();
+    let only_first = format!("SHOW CATALOG HISTORY FROM {} TO {}", first.to_hex(), first.to_hex());
+    let BranchOutcome::CatalogHistory(rows) =
+        execute(&mut graph, &mut session, &parse_ok(&only_first)).unwrap()
+    else {
+        panic!("history rows");
+    };
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].table, Some(1));
+
+    let last = format!("SHOW CATALOG HISTORY FROM {}", second.to_hex());
+    let BranchOutcome::CatalogHistory(rows) =
+        execute(&mut graph, &mut session, &parse_ok(&last)).unwrap()
+    else {
+        panic!("history rows");
+    };
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].table, Some(2));
 }
 

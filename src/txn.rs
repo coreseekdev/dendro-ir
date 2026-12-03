@@ -13,6 +13,7 @@
 
 use std::collections::BTreeMap;
 
+use crate::catalog_ir::{merge_ddl, DdlConflict, DdlStatement};
 use crate::plan_key::fnv1a64;
 use crate::scalar::Value;
 
@@ -42,6 +43,8 @@ pub struct Commit {
     pub resolutions: Vec<Resolution>,
     /// Catalog changes (currently merge policies) carried by this commit.
     pub catalog: Vec<CatalogChange>,
+    /// DDL statements carried by this commit.
+    pub ddl: Vec<DdlStatement>,
     /// Catalog entries this merge could not apply.
     pub catalog_conflicts: Vec<CatalogConflict>,
     /// Catalog conflicts this commit resolved.
@@ -197,6 +200,10 @@ pub enum TxnError {
     UnknownConflict { table: u32, key: i64 },
     /// `RESOLVE CATALOG` named a table with no active catalog conflict.
     UnknownCatalogConflict { table: Option<u32> },
+    /// Both branches changed the same DDL object differently.
+    DdlConflicts(Vec<DdlConflict>),
+    /// A literal resolution row does not match the existing row's shape.
+    RowImageMismatch { expected: usize, actual: usize },
     /// Two branches changed the same catalog entry differently.
     CatalogConflicts(Vec<CatalogConflict>),
     /// The chosen side of a conflict carries no row image, so it cannot be
@@ -239,6 +246,19 @@ impl std::fmt::Display for TxnError {
             TxnError::UnknownCatalogConflict { table } => match table {
                 Some(table) => write!(f, "no active catalog conflict on table {table}"),
                 None => write!(f, "no active catalog conflict on the global policy"),
+            },
+            TxnError::RowImageMismatch { expected, actual } => write!(
+                f,
+                "resolution row has {actual} columns, expected {expected}"
+            ),
+            TxnError::DdlConflicts(conflicts) => match conflicts.first() {
+                Some(first) => write!(
+                    f,
+                    "DDL conflicts on {} object(s); first: {}",
+                    conflicts.len(),
+                    first.table
+                ),
+                None => write!(f, "DDL conflicts"),
             },
             TxnError::CatalogConflicts(conflicts) => match conflicts.first() {
                 Some(first) => write!(
@@ -809,12 +829,69 @@ impl CommitGraph {
             conflicts,
             resolutions,
             catalog,
+            ddl: Vec::new(),
             catalog_conflicts,
             catalog_resolutions,
         };
         self.commits.insert(id, commit);
         self.branches.insert(branch.to_string(), id);
         Ok(id)
+    }
+
+    /// Commit DDL statements on a branch (the catalog change is part of the
+    /// commit, so it merges like any other branch state).
+    pub fn commit_ddl_on(
+        &mut self,
+        branch: &str,
+        parents: Vec<CommitId>,
+        message: impl Into<String>,
+        ddl: Vec<DdlStatement>,
+    ) -> Result<CommitId, TxnError> {
+        let head = self
+            .branches
+            .get(branch)
+            .copied()
+            .ok_or_else(|| TxnError::UnknownBranch(branch.to_string()))?;
+        if !parents.contains(&head) {
+            return Err(TxnError::NonFastForward {
+                expected: head,
+                actual: parents.first().copied().unwrap_or(head),
+            });
+        }
+        let id = self.new_commit_with(parents, branch, &message.into(), Vec::new())?;
+        if let Some(commit) = self.commits.get_mut(&id) {
+            commit.ddl = ddl;
+        }
+        Ok(id)
+    }
+
+    /// DDL statements visible at a branch head (first-parent state).
+    pub fn ddl_at(&self, branch: &str) -> Vec<DdlStatement> {
+        self.head(branch)
+            .map(|head| self.ddl_of_commit(head))
+            .unwrap_or_default()
+    }
+
+    fn ddl_of_commit(&self, commit: CommitId) -> Vec<DdlStatement> {
+        let mut statements: BTreeMap<crate::catalog_ir::DdlKey, DdlStatement> = BTreeMap::new();
+        for id in self.first_parent_history(commit) {
+            if let Some(entry) = self.commits.get(&id) {
+                for statement in &entry.ddl {
+                    statements.insert(crate::catalog_ir::ddl_key(statement), statement.clone());
+                }
+            }
+        }
+        statements.into_values().collect()
+    }
+
+    fn merged_ddl(&self, head: CommitId, other: CommitId) -> Result<Vec<DdlStatement>, TxnError> {
+        let base = self.merge_base(head, other);
+        let base_ddl = base.map(|base| self.ddl_of_commit(base)).unwrap_or_default();
+        let merge = merge_ddl(&base_ddl, &self.ddl_of_commit(head), &self.ddl_of_commit(other));
+        if !merge.conflicts.is_empty() {
+            return Err(TxnError::DdlConflicts(merge.conflicts));
+        }
+        Ok(merge.statements)
     }
 
     /// Commit with row-level changes attached (a patch).
@@ -1025,7 +1102,8 @@ impl CommitGraph {
             return Err(TxnError::CatalogConflicts(merged.catalog_conflicts));
         }
         check.check(self, &merged.changes)?;
-        self.new_commit_full(
+        let ddl = self.merged_ddl(head, other)?;
+        let commit = self.new_commit_full(
             vec![head, other],
             &txn.branch,
             &message.into(),
@@ -1036,7 +1114,11 @@ impl CommitGraph {
             Vec::new(),
             Vec::new(),
             0,
-        )
+        )?;
+        if let Some(entry) = self.commits.get_mut(&commit) {
+            entry.ddl = ddl;
+        }
+        Ok(commit)
     }
 
     /// Merge `other` into the branch, **recording** conflicts instead of
@@ -1123,6 +1205,7 @@ impl CommitGraph {
             (merged.catalog, merged.catalog_conflicts)
         };
         check.check(self, &changes)?;
+        let ddl = self.merged_ddl(head, other)?;
         let commit = self.new_commit_full(
             vec![head, other],
             &txn.branch,
@@ -1135,6 +1218,9 @@ impl CommitGraph {
             Vec::new(),
             0,
         )?;
+        if let Some(entry) = self.commits.get_mut(&commit) {
+            entry.ddl = ddl;
+        }
         Ok(MergeOutcome {
             commit,
             changes,
@@ -1324,6 +1410,14 @@ impl CommitGraph {
         message: impl Into<String>,
     ) -> Result<CommitId, TxnError> {
         self.commit_resolutions(txn, Vec::new(), resolutions, message)
+    }
+
+    /// Position of `commit` on the branch's first-parent chain, if present.
+    pub fn first_parent_position(&self, branch: &str, commit: CommitId) -> Option<usize> {
+        let head = self.head(branch)?;
+        self.first_parent_history(head)
+            .iter()
+            .position(|entry| *entry == commit)
     }
 
     /// Catalog change log of a branch (first-parent chain, oldest first).
@@ -1580,20 +1674,26 @@ impl CommitGraph {
             .get(&txn.branch)
             .copied()
             .ok_or_else(|| TxnError::UnknownBranch(txn.branch.clone()))?;
-        // Unchecked resolution: keep ours for catalog entries that conflict.
+        // Unchecked resolution keeps ours for conflicting entries, but records
+        // them so they remain visible to SHOW/RESOLVE.
         let merged = self.merge_changes(head, other);
-        self.new_commit_full(
+        let commit = self.new_commit_full(
             vec![head, other],
             &txn.branch,
             &message.into(),
             Vec::new(),
-            Vec::new(),
+            merged.conflicts.clone(),
             Vec::new(),
             merged.catalog,
-            Vec::new(),
+            merged.catalog_conflicts.clone(),
             Vec::new(),
             0,
-        )
+        )?;
+        let ddl = self.merged_ddl(head, other).unwrap_or_default();
+        if let Some(entry) = self.commits.get_mut(&commit) {
+            entry.ddl = ddl;
+        }
+        Ok(commit)
     }
 
     /// Commit on a branch with an explicit timestamp (used by `CHECKPOINT AT`

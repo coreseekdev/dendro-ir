@@ -156,25 +156,30 @@ pub struct DdlMerge {
 /// Three-way merge of DDL lists.  The key is the affected object: a table for
 /// table-level statements, (table, index) for index statements, so independent
 /// changes compose and divergent changes conflict.
+pub type DdlKey = (String, u8, Option<String>);
+
+/// Key of the object a DDL statement targets: a table, or (table, index).
+pub fn ddl_key(statement: &DdlStatement) -> DdlKey {
+    match statement {
+        DdlStatement::CreateTable { def, .. } => (def.name.name.clone(), 0, None),
+        DdlStatement::DropTable { name, .. } => (name.name.clone(), 0, None),
+        DdlStatement::AlterTable { table, .. } => (table.name.clone(), 0, None),
+        DdlStatement::CreateIndex { table, index, .. } => {
+            (table.name.clone(), 1, Some(index.name.clone()))
+        }
+        DdlStatement::DropIndex { table, name, .. } => {
+            (table.name.clone(), 1, Some(name.clone()))
+        }
+    }
+}
+
 pub fn merge_ddl(
     base: &[DdlStatement],
     ours: &[DdlStatement],
     theirs: &[DdlStatement],
 ) -> DdlMerge {
-    type Key = (String, u8, Option<String>);
-    fn key(statement: &DdlStatement) -> Key {
-        match statement {
-            DdlStatement::CreateTable { def, .. } => (def.name.name.clone(), 0, None),
-            DdlStatement::DropTable { name, .. } => (name.name.clone(), 0, None),
-            DdlStatement::AlterTable { table, .. } => (table.name.clone(), 0, None),
-            DdlStatement::CreateIndex { table, index, .. } => {
-                (table.name.clone(), 1, Some(index.name.clone()))
-            }
-            DdlStatement::DropIndex { table, name, .. } => {
-                (table.name.clone(), 1, Some(name.clone()))
-            }
-        }
-    }
+    type Key = DdlKey;
+    let key = ddl_key;
     let mut keys: std::collections::BTreeSet<Key> = std::collections::BTreeSet::new();
     for statement in base.iter().chain(ours).chain(theirs) {
         keys.insert(key(statement));
@@ -225,7 +230,8 @@ pub fn merge_ddl(
 }
 
 /// Online index build phases; a resumed build restarts from the recorded phase.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum IndexPhase {
     Build,
     Backfill,
@@ -233,7 +239,9 @@ pub enum IndexPhase {
     Done,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// Durable progress of an online index build.  Serializing it is the resume
+/// record: phase + scanned rows are enough to continue from a restart.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct IndexBuild {
     pub table: u32,
     pub index: u32,
