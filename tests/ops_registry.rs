@@ -26,7 +26,7 @@ fn registry_covers_p1b_ops_with_expected_arity() {
         ("std.aggregate", 1, usize::MAX, 1),
         ("std.distinct", 1, 1, 1),
         ("std.window", 1, usize::MAX, 1),
-        ("std.cte", 2, 2, 1),
+        ("std.cte", 0, 0, 1),
         ("std.subquery_scan", 1, 1, 1),
         ("std.iterative_scan", 2, 2, 1),
         ("std.project", 1, usize::MAX, 1),

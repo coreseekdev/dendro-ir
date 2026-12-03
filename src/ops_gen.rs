@@ -3,15 +3,15 @@
 // Source of truth: `crates/dendro-ir/ops/*.td`.  Regenerate after every
 // definition change; `regen-ops --check` (run by the test suite) fails on drift.
 //
-// source_hash: 0x98e0d027
+// source_hash: 0x14302e86
 //   ops/mysql.td: 0xb3e6e51b
 //   ops/pg.td: 0x8e7bc7c6
 //   ops/sqlite.td: 0xcb55d543
-//   ops/std.td: 0xbd3db768
+//   ops/std.td: 0x8735108b
 
 use crate::ops::{Constraint, OpInfo, Port, Portability, Trait};
 
-pub const SOURCE_HASH: u32 = 0x98e0d027;
+pub const SOURCE_HASH: u32 = 0x14302e86;
 
 // Layout is owned by the generator so `--check` can compare bytes exactly.
 #[rustfmt::skip]
@@ -240,22 +240,6 @@ pub static OPS: &[OpInfo] = &[
         traits: &[Trait::Pure],
         portability: Portability::Portable,
         assembly_format: "attr-dict `:` type($result)",
-    },
-    OpInfo {
-        name: "std.cte",
-        operands: &[
-            Port { name: "plan", constraint: Constraint::Plan, variadic: false, optional: false },
-            Port { name: "body", constraint: Constraint::Plan, variadic: false, optional: false },
-        ],
-        results: &[
-            Port { name: "result", constraint: Constraint::Plan, variadic: false, optional: false },
-        ],
-        attrs: &[],
-        regions: &[],
-        successors: &[],
-        traits: &[Trait::Pure],
-        portability: Portability::Portable,
-        assembly_format: "$plan `,` $body attr-dict `:` type($result)",
     },
     OpInfo {
         name: "std.distinct",

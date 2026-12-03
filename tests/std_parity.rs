@@ -26,6 +26,7 @@ const TBLGEN_ONLY: &[&str] = &[
     "std.bool_literal",
     "std.compare",
     "std.concat",
+    "std.cte",
     "std.delete",
     "std.field",
     "std.insert",
@@ -38,8 +39,8 @@ const TBLGEN_ONLY: &[&str] = &[
 ];
 
 /// Shared ops whose port counts still differ: (name, execution, tblgen).
-/// `std.cte` carries its body as operands today and as a region in tblgen.
-const SHAPE_MISMATCHES: &[(&str, usize, usize)] = &[("std.cte", 2, 0)];
+/// Empty: `std.cte` moved to the region form, so every shared op agrees.
+const SHAPE_MISMATCHES: &[(&str, usize, usize)] = &[];
 
 fn names(table: &[dendro_ir::ops::OpInfo]) -> BTreeSet<String> {
     table

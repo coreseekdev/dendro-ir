@@ -109,9 +109,11 @@ def SetOp : Std_RelOp<"setop"> {
 }
 
 def Cte : Std_Op<"cte", [Pure, Region]> {
+  // The CTE body is a region (one block yielding a relation).  During the
+  // !plan -> !rel migration the result accepts either type.
   let arguments = (ins StrAttr:$name);
   let regions = (region AnyRegion:$body);
-  let results = (outs Rel:$result);
+  let results = (outs AnyOf<[Plan, Rel]>:$result);
 }
 
 def Subquery : Std_Op<"subquery", [Pure, Region]> {

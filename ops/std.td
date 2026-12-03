@@ -130,14 +130,8 @@ def Std_Window : Std_Op<"std.window", [Pure]> {
   let assemblyFormat = "$input `,` $exprs attr-dict `:` type($result)";
 }
 
-def Std_Cte : Std_Op<"std.cte", [Pure]> {
-  // P1c-1: non-recursive CTE as two operands (`plan` is the CTE body, `body`
-  // the consuming query).  Recursive CTE uses region/block-arg form later.
-  let arguments = (ins Plan:$plan, Plan:$body);
-  let results = (outs Plan:$result);
-  let portability = "portable";
-  let assemblyFormat = "$plan `,` $body attr-dict `:` type($result)";
-}
+// std.cte now lives only in tools/tblgen/std.td (region form); the legacy
+// two-operand shape was retired with G1.
 
 def Std_SubqueryScan : Std_Op<"std.subquery_scan", [Pure]> {
   let arguments = (ins Plan:$plan);

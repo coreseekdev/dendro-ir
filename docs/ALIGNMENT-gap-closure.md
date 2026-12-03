@@ -73,5 +73,9 @@
 - G5：tblgen `scan` 增加 `branch`（`as_of` 已有）；`payload::ScanSpec` 增加 `as_of`/`branch`，
   旧 payload 无尾部字段时解码为 None，新 payload 经 bitcode 往返保留。
 
-G1 收尾仍需：把 `std.cte` 统一成 region 形态、迁移 `binary/column/const/unary` 的最后一个使用方、
-然后让 `lookup_op` 读 `schema_std_gen` 并删除 `ops/std.td`。
+- G1 收尾（1）：`std.cte` 已统一为 region 形态 —— 旧的两 operand 定义从 `ops/std.td` 删除，
+  仅保留 tblgen 的 `(name 属性 + body region)`；结果类型在迁移期接受 `!plan`/`!rel`；
+  `tests/cte_region.rs` 验证 region 形态通过、operand 形态被拒，`std_parity` 形状差异清零。
+
+G1 收尾仍需：迁移 `binary/column/const/unary` 的最后一个使用方、让 `lookup_op` 只读 `schema_std_gen`、
+删除 `ops/std.td`。

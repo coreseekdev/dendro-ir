@@ -73,6 +73,7 @@ def Droppable : Trait<"Droppable">;
 def Dendro : Dialect<"dendro">;
 
 def Rel : Type<"rel">;
+def Plan : Type<"plan">;
 def Scalar : Type<"scalar">;
 def Bool : Type<"bool">;
 def Table : Type<"table">;
