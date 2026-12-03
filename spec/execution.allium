@@ -325,6 +325,16 @@ entity StateKey {
     key: String
 }
 
+entity RankingState {
+    partitions: Integer
+}
+
+entity BitcodeLimits {
+    max_bytes: Integer
+    max_fragments: Integer
+    max_operators: Integer
+}
+
 value Partitioning {
     kind: single | hash | range | replicated
     keys: List<Integer>
@@ -411,6 +421,8 @@ entity Contract {
     streaming: List<StreamingSpec>
     watermarks: List<Watermark>
     state_keys: List<StateKey>
+    ranking_states: List<RankingState>
+    bitcode_limits: List<BitcodeLimits>
     partitionings: List<Partitioning>
     degrees: List<FragmentDegree>
     functions: List<FunctionSignature>

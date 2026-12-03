@@ -104,7 +104,8 @@ build/backfill/swap 阶段状态机。
 
 状态（2026-12-03，契约层完成）：`streaming::StreamingSpec`/`Watermark`/
 `StateStore` + `MemoryStateStore`（单调 watermark、迟到判定、checkpoint/restore），
-`tests/streaming_state.rs` 2 例。窗口跨批状态与 retraction 执行仍未实现。
+以及 `RankingState`（跨批 row_number 计数，可快照/恢复）；`tests/streaming_state.rs` 3 例。
+剩余：窗口算子的跨批 frame 状态与 retraction 实际执行。
 
 ### H5 并行/分布式生产化
 
@@ -138,7 +139,8 @@ spec 增加 `Partitioning`/`Epoch`；生产非目标：真实跨节点容错实�
 状态（2026-12-03，契约层完成）：`meta::FunctionSignature`/`FunctionRegistry`、
 `observe::OperatorStats`/`ExecutionProfile`（含 `plan_hash`/`trace_id` 与
 `render()` 的 EXPLAIN ANALYZE 行），`tests/functions_observe.rs` 3 例。
-剩余：把 profile 接入 VM 实际计时、bitcode 资源上限/不可信节点校验。
+`BitcodeLimits::check_limits` 已提供字节/fragment/operator/scalar/exchange 上限；
+`tests/bitcode_limits.rs` 1 例。剩余：把 profile 接入 VM 实际计时、不可信节点的签名/认证。
 
 ## 2. 顺序与依赖
 

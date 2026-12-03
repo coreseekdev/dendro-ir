@@ -198,7 +198,66 @@ pub struct BitcodeProgram {
     pub columns: Vec<(u32, u32, crate::model::RelType)>,
 }
 
+/// Resource limits for decoding untrusted bitcode (H6 safety contract).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BitcodeLimits {
+    pub max_bytes: usize,
+    pub max_fragments: usize,
+    pub max_operators: usize,
+    pub max_scalars: usize,
+    pub max_exchanges: usize,
+}
+
+impl Default for BitcodeLimits {
+    fn default() -> Self {
+        Self {
+            max_bytes: 64 * 1024 * 1024,
+            max_fragments: 1024,
+            max_operators: 100_000,
+            max_scalars: 100_000,
+            max_exchanges: 100_000,
+        }
+    }
+}
+
 impl BitcodeProgram {
+    /// Reject a program that exceeds the host's resource budget.
+    pub fn check_limits(&self, limits: &BitcodeLimits) -> Result<(), String> {
+        let bytes = encode(self)?.len();
+        if bytes > limits.max_bytes {
+            return Err(format!("bitcode: {bytes} bytes exceeds {}", limits.max_bytes));
+        }
+        if self.fragments.len() > limits.max_fragments {
+            return Err(format!(
+                "bitcode: {} fragments exceeds {}",
+                self.fragments.len(),
+                limits.max_fragments
+            ));
+        }
+        let operators: usize = self.fragments.iter().map(|fragment| fragment.operators.len()).sum();
+        if operators > limits.max_operators {
+            return Err(format!(
+                "bitcode: {operators} operators exceeds {}",
+                limits.max_operators
+            ));
+        }
+        if self.scalar_programs.len() > limits.max_scalars {
+            return Err(format!(
+                "bitcode: {} scalars exceeds {}",
+                self.scalar_programs.len(),
+                limits.max_scalars
+            ));
+        }
+        if self.exchanges.len() > limits.max_exchanges {
+            return Err(format!(
+                "bitcode: {} exchanges exceeds {}",
+                self.exchanges.len(),
+                limits.max_exchanges
+            ));
+        }
+        Ok(())
+    }
+
     pub fn new() -> Self {
         Self {
             format_version: FORMAT_VERSION,

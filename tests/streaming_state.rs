@@ -35,3 +35,21 @@ fn state_store_checkpoints_and_restores() {
     assert_eq!(store.get(&key), None);
     assert!(store.restore(99).is_err(), "unknown epoch");
 }
+
+#[test]
+fn ranking_state_continues_across_batches_and_restores() {
+    use dendro_ir::streaming::RankingState;
+
+    let mut state = RankingState::new();
+    assert_eq!(state.next(b"A"), 1);
+    assert_eq!(state.next(b"B"), 1);
+    assert_eq!(state.next(b"A"), 2);
+    assert_eq!(state.count(b"A"), 2);
+
+    let snapshot = state.snapshot();
+    assert_eq!(state.next(b"A"), 3);
+    state.restore(snapshot);
+    assert_eq!(state.count(b"A"), 2);
+    assert_eq!(state.next(b"A"), 3, "restored state re-emits the same rank");
+}
+

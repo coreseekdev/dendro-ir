@@ -63,6 +63,37 @@ impl StateKey {
     }
 }
 
+/// Cross-batch row-number state: one counter per partition.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct RankingState {
+    counts: BTreeMap<Vec<u8>, u64>,
+}
+
+impl RankingState {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Next rank in the partition (1-based), continuing across batches.
+    pub fn next(&mut self, partition: &[u8]) -> u64 {
+        let count = self.counts.entry(partition.to_vec()).or_insert(0);
+        *count += 1;
+        *count
+    }
+
+    pub fn count(&self, partition: &[u8]) -> u64 {
+        self.counts.get(partition).copied().unwrap_or(0)
+    }
+
+    pub fn snapshot(&self) -> BTreeMap<Vec<u8>, u64> {
+        self.counts.clone()
+    }
+
+    pub fn restore(&mut self, snapshot: BTreeMap<Vec<u8>, u64>) {
+        self.counts = snapshot;
+    }
+}
+
 pub trait StateStore {
     fn get(&self, key: &StateKey) -> Option<&Value>;
     fn put(&mut self, key: StateKey, value: Value);
