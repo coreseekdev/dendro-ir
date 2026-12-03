@@ -2234,10 +2234,32 @@ fn eval_operator_arrow(
         }
         ExecOp::Window => {
             let input = single_input_arrow(plan, fragment, operator, runtime, cache, max_batches)?;
-            runtime.window(operator, input)?
+            if input.is_empty() || input.iter().all(crate::arrow_chunk::ArrowChunk::is_empty) {
+                Vec::new()
+            } else {
+                // Ranking runs on typed Arrow arrays when the payload is a
+                // window spec this path understands; otherwise the runtime hook
+                // (or its failure) decides.
+                match crate::arrow_chunk::ArrowChunk::concat(&input)?.window(operator)
+                {
+                    Some(Ok(chunk)) => vec![chunk],
+                    _ => runtime.window(operator, input)?,
+                }
+            }
         }
         ExecOp::Exchange(crate::exec_plan::ExchangeKind::Hash) => {
-            return Err("arrow vm: hash exchange is not vectorized yet".to_string());
+            let mut inputs = Vec::new();
+            for input in &operator.inputs {
+                inputs.extend(eval_operator_arrow(
+                    plan,
+                    fragment,
+                    input.operator,
+                    runtime,
+                    cache,
+                    max_batches,
+                )?);
+            }
+            arrow_hash_exchange(operator, &inputs)?
         }
         ExecOp::Exchange(_) => {
             let mut out = Vec::new();
@@ -2263,6 +2285,45 @@ fn eval_operator_arrow(
     };
     cache.insert(operator_id, chunks.clone());
     Ok(chunks)
+}
+
+/// Columnar hash exchange: bucket each row by its key columns and emit one
+/// chunk per non-empty bucket, using the `take` kernel to gather rows.
+fn arrow_hash_exchange(
+    operator: &Operator,
+    inputs: &[crate::arrow_chunk::ArrowChunk],
+) -> Result<Vec<crate::arrow_chunk::ArrowChunk>, VmError> {
+    let buckets = operator.payload.first().copied().unwrap_or(0) as usize;
+    let keys: Vec<usize> = operator
+        .payload
+        .iter()
+        .skip(1)
+        .map(|key| *key as usize)
+        .collect();
+    if buckets == 0 || keys.is_empty() {
+        return Ok(inputs.to_vec());
+    }
+    let mut parts: Vec<Vec<crate::arrow_chunk::ArrowChunk>> = vec![Vec::new(); buckets];
+    for chunk in inputs {
+        let mut rows: Vec<Vec<u32>> = vec![Vec::new(); buckets];
+        for row in 0..chunk.len() {
+            let bucket = chunk.hash_keys(row, &keys)? as usize % buckets;
+            rows[bucket].push(row as u32);
+        }
+        for (bucket, rows) in rows.into_iter().enumerate() {
+            if !rows.is_empty() {
+                parts[bucket].push(chunk.take_rows(&rows)?);
+            }
+        }
+    }
+    let mut out = Vec::new();
+    for parts in parts {
+        if parts.is_empty() {
+            continue;
+        }
+        out.push(crate::arrow_chunk::ArrowChunk::concat(&parts)?);
+    }
+    Ok(out)
 }
 
 fn single_input_arrow(

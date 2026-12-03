@@ -172,7 +172,7 @@ G1 至此完成：单一 std 源 + 单一解析路径。后续若要彻底删除
 
 - **Exchange 语义**：VM 的 `Exchange(Hash)` 不再只是拼接，而是按 payload `[桶数, 键列..]`
   做真实分区（同一键必进同一桶）；`Gather/Passthrough` 拼接，`Broadcast` 的复制留给 FlowRunner；
-  Arrow DAG 对 Hash exchange 显式报错（尚未向量化），不静默拼接。测试 `tests/vm_exchange.rs`（3 例）。
+  Arrow DAG 的 Hash exchange 走列式分区（见 §11），不再显式报错。测试 `tests/vm_exchange.rs`（3 例）。
 - **Flow 运行体**：`flow::FlowRunner` 按 exchange 依赖做拓扑排序，逐 fragment 执行；
   输出按 router 分发——`Hash` 按键哈希拆到多个目标、`Mirror` 复制、`Single/PassThrough` 取第一个；
   环路检测返回错误。测试 `tests/flow.rs`（5 例）。
@@ -194,3 +194,17 @@ G1 至此完成：单一 std 源 + 单一解析路径。后续若要彻底删除
   新增 6 条规则 + 5 条不变式（提交归属分支、flow 端点、统计有序、PlanKey 完整、屏障位于 scan 之上）；
   已解决的历史 open question 删除，保留 4 条真实的未决问题（合并策略、窗口 frame、编码阈值、stats 版本）。
   `tests/spec.rs` 在 allium 可用时断言零 error/warning 与零 analyse findings。
+
+## 11. 会话级 plan cache + Arrow exchange/window 向量化（2026-12-03）
+
+- **会话入口**：`session::Session{catalog_version, branch, snapshot, cache}` 把计划绑定到目录版本/分支/快照，
+  `plan_key` 组合三者，`cached` 命中直接返回编码结果、未命中才编码；`PlanCache::fetch` 保证一次调用只记一次
+  hit/miss 并刷新 LRU。`invalidate` 在目录或分支变更后清空。测试 `tests/session.rs`（5 例）。
+- **Arrow Hash exchange**：DAG 路径按 payload `[桶数, 键列..]` 在 Arrow 数组上取键值，用与 Value VM 完全相同的
+  seed（`Value` 的 Debug 形式 + FNV-1a）算桶号，因此同一键在两个 VM 中必进同一桶；每桶用 `take` 内核收集行，
+  多输入用 `concat_batches` 合并。测试 `tests/arrow_exchange.rs`（4 例，逐桶与 Value VM 对比）。
+- **Arrow window 向量化**：`ArrowChunk::window` 解析同一 payload，按原始值分组（NULL 同组、`-0.0`/`0.0` 同组、
+  NaN 行独立成组以匹配 `Value` 等值语义），组内用类型化比较排序（PG NULL 位置、浮点 total order、布尔视为 peer），
+  peer 判定按浮点位模式，最后用 `take` 重排并追加 Int64 排名列。payload 不合法时返回 `None` 回退 runtime hook，
+  因此“无 hook 必须失败”的既有约束保留。测试 `tests/arrow_window.rs`（8 例，与 Value VM 逐行对比）。
+- **范围说明**：线性 Arrow VM 仍不支持 Window（保持显式报错）；窗口 frame、NTILE/LEAD/LAG 未实现。

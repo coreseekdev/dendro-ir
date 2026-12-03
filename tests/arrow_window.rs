@@ -1,0 +1,232 @@
+//! The columnar window path must produce the same rows and ranks as the
+//! reference VM for row_number, rank and dense_rank.
+
+use dendro_ir::arrow_chunk::ArrowChunk;
+use dendro_ir::exec_plan::{
+    ExecOp, ExecutionPlan, Fragment, FragmentId, Operator, PortRef, SinkKind, SourceKind,
+};
+use dendro_ir::scalar::Value;
+use dendro_ir::vm::{
+    ArrowChunkSource, ArrowRuntime, ArrowSink, ArrowVm, Chunk, ChunkSource, FlowControl, Runtime,
+    Sink, Vm, VmError,
+};
+
+struct FixedChunks {
+    chunks: Vec<Chunk>,
+    next: usize,
+}
+
+impl ChunkSource for FixedChunks {
+    fn next(&mut self) -> Result<Option<Chunk>, VmError> {
+        let chunk = self.chunks.get(self.next).cloned();
+        self.next += 1;
+        Ok(chunk)
+    }
+}
+
+struct ValueRuntime(Vec<Chunk>);
+
+impl Runtime for ValueRuntime {
+    fn open_source(&mut self, _operator: &Operator) -> Result<Box<dyn ChunkSource>, VmError> {
+        Ok(Box::new(FixedChunks {
+            chunks: self.0.clone(),
+            next: 0,
+        }))
+    }
+
+    fn filter(&mut self, _operator: &Operator, chunk: Chunk) -> Result<Chunk, VmError> {
+        Ok(chunk)
+    }
+
+    fn project(&mut self, _operator: &Operator, chunk: Chunk) -> Result<Chunk, VmError> {
+        Ok(chunk)
+    }
+}
+
+struct FixedArrow {
+    chunks: Vec<ArrowChunk>,
+    next: usize,
+}
+
+impl ArrowChunkSource for FixedArrow {
+    fn next(&mut self) -> Result<Option<ArrowChunk>, VmError> {
+        let chunk = self.chunks.get(self.next).cloned();
+        self.next += 1;
+        Ok(chunk)
+    }
+}
+
+struct ArrowSource(Vec<ArrowChunk>);
+
+impl ArrowRuntime for ArrowSource {
+    fn open_source(&mut self, _operator: &Operator) -> Result<Box<dyn ArrowChunkSource>, VmError> {
+        Ok(Box::new(FixedArrow {
+            chunks: self.0.clone(),
+            next: 0,
+        }))
+    }
+
+    fn filter(&mut self, _operator: &Operator, chunk: ArrowChunk) -> Result<ArrowChunk, VmError> {
+        Ok(chunk)
+    }
+
+    fn project(&mut self, _operator: &Operator, chunk: ArrowChunk) -> Result<ArrowChunk, VmError> {
+        Ok(chunk)
+    }
+}
+
+#[derive(Default)]
+struct Collect(Vec<Vec<String>>);
+
+impl Sink for Collect {
+    fn push(&mut self, chunk: Chunk) -> Result<FlowControl, VmError> {
+        self.0.push(rows(&chunk));
+        Ok(FlowControl::Continue)
+    }
+}
+
+#[derive(Default)]
+struct ArrowCollect(Vec<Vec<String>>);
+
+impl ArrowSink for ArrowCollect {
+    fn push(&mut self, chunk: ArrowChunk) -> Result<FlowControl, VmError> {
+        self.0.push(rows(&chunk.to_value_chunk()?));
+        Ok(FlowControl::Continue)
+    }
+}
+
+fn rows(chunk: &Chunk) -> Vec<String> {
+    (0..chunk.len())
+        .map(|row| format!("{:?}", chunk.row(row).unwrap()))
+        .collect()
+}
+
+fn plan(payload: Vec<u32>) -> ExecutionPlan {
+    let mut fragment = Fragment::new(FragmentId(0));
+    let source = fragment.add_operator(ExecOp::Source(SourceKind::Values));
+    let window = fragment.add_operator(ExecOp::Window);
+    fragment.operator_mut(window).inputs = vec![PortRef::new(source, 0)];
+    fragment.operator_mut(window).payload = payload;
+    let sink = fragment.add_operator(ExecOp::Sink(SinkKind::Result));
+    fragment.operator_mut(sink).inputs = vec![PortRef::new(window, 0)];
+    fragment.sources.push(source);
+    fragment.sinks.push(sink);
+    let mut plan = ExecutionPlan::new(FragmentId(0));
+    plan.add_fragment(fragment);
+    plan
+}
+
+fn chunk(columns: Vec<Vec<Value>>) -> Chunk {
+    Chunk::new(columns).unwrap()
+}
+
+fn run_value(payload: Vec<u32>, chunks: Vec<Chunk>) -> Vec<String> {
+    let mut runtime = ValueRuntime(chunks);
+    let mut sink = Collect::default();
+    Vm::new()
+        .execute_dag(&plan(payload), FragmentId(0), &mut runtime, &mut sink)
+        .expect("value vm");
+    sink.0.into_iter().flatten().collect()
+}
+
+fn run_arrow(payload: Vec<u32>, chunks: Vec<Chunk>) -> Vec<String> {
+    let chunks: Vec<ArrowChunk> = chunks
+        .iter()
+        .map(|chunk| ArrowChunk::from_value_chunk(chunk).unwrap())
+        .collect();
+    let mut runtime = ArrowSource(chunks);
+    let mut sink = ArrowCollect::default();
+    ArrowVm::new()
+        .execute_dag(&plan(payload), FragmentId(0), &mut runtime, &mut sink)
+        .expect("arrow vm");
+    sink.0.into_iter().flatten().collect()
+}
+
+fn assert_parity(payload: Vec<u32>, chunks: Vec<Chunk>) {
+    let value = run_value(payload.clone(), chunks.clone());
+    let arrow = run_arrow(payload, chunks);
+    assert_eq!(value, arrow);
+}
+
+fn partitioned() -> Chunk {
+    chunk(vec![
+        vec![Value::Int(1), Value::Int(1), Value::Int(2), Value::Int(2)],
+        vec![Value::Int(10), Value::Int(20), Value::Int(30), Value::Int(40)],
+    ])
+}
+
+#[test]
+fn row_number_parity() {
+    assert_parity(vec![1, 0, 1, 1, 1, 0], vec![partitioned()]);
+}
+
+#[test]
+fn rank_and_dense_rank_parity() {
+    let peers = chunk(vec![
+        vec![Value::Int(1), Value::Int(1), Value::Int(1)],
+        vec![Value::Int(10), Value::Int(10), Value::Int(20)],
+    ]);
+    assert_parity(vec![1, 0, 1, 1, 1, 1], vec![peers.clone()]);
+    assert_parity(vec![1, 0, 1, 1, 1, 2], vec![peers]);
+}
+
+#[test]
+fn null_ordering_parity() {
+    let with_null = chunk(vec![
+        vec![Value::Int(1), Value::Int(1), Value::Int(1)],
+        vec![Value::Int(1), Value::Null, Value::Int(2)],
+    ]);
+    assert_parity(vec![1, 0, 1, 1, 1, 0], vec![with_null.clone()]);
+    assert_parity(vec![1, 0, 1, 1, 0, 0], vec![with_null]);
+}
+
+#[test]
+fn null_partition_keys_group_together() {
+    let nulls = chunk(vec![
+        vec![Value::Null, Value::Null, Value::Int(1)],
+        vec![Value::Int(5), Value::Int(6), Value::Int(7)],
+    ]);
+    assert_parity(vec![1, 0, 1, 1, 1, 0], vec![nulls]);
+}
+
+#[test]
+fn multiple_input_chunks_rank_globally() {
+    let first = chunk(vec![
+        vec![Value::Int(1), Value::Int(1)],
+        vec![Value::Int(20), Value::Int(10)],
+    ]);
+    let second = chunk(vec![
+        vec![Value::Int(1), Value::Int(2)],
+        vec![Value::Int(30), Value::Int(5)],
+    ]);
+    assert_parity(vec![1, 0, 1, 1, 1, 0], vec![first, second]);
+}
+
+#[test]
+fn text_order_keys_parity() {
+    let text = chunk(vec![
+        vec![Value::Int(1), Value::Int(1), Value::Int(1)],
+        vec![
+            Value::Text("b".into()),
+            Value::Text("a".into()),
+            Value::Text("c".into()),
+        ],
+    ]);
+    assert_parity(vec![1, 0, 1, 1, 1, 0], vec![text]);
+}
+
+#[test]
+fn floating_peers_use_bits_like_the_value_vm() {
+    let floats = chunk(vec![
+        vec![Value::Int(1), Value::Int(1), Value::Int(1)],
+        vec![Value::Float(1.5), Value::Float(1.5), Value::Float(2.5)],
+    ]);
+    assert_parity(vec![1, 0, 1, 1, 1, 1], vec![floats]);
+}
+
+#[test]
+fn empty_input_produces_no_rows() {
+    let empty = chunk(vec![vec![]]);
+    assert_eq!(run_value(vec![1, 0, 1, 1, 1, 0], vec![empty.clone()]).len(), 0);
+    assert_eq!(run_arrow(vec![1, 0, 1, 1, 1, 0], vec![empty]).len(), 0);
+}
