@@ -360,6 +360,21 @@ entity RankingState {
     partitions: Integer
 }
 
+entity StreamingRanking {
+    watermark: Integer?
+    dropped_late: Integer
+}
+
+value Retraction {
+    kind: insert | delete
+}
+
+entity FlowCheckpoint {
+    epoch: Integer
+    pending: Integer
+    completed: List<Integer>
+}
+
 entity BitcodeLimits {
     max_bytes: Integer
     max_fragments: Integer
@@ -455,6 +470,9 @@ entity Contract {
     watermarks: List<Watermark>
     state_keys: List<StateKey>
     ranking_states: List<RankingState>
+    streaming_rankings: List<StreamingRanking>
+    retractions: List<Retraction>
+    flow_checkpoints: List<FlowCheckpoint>
     bitcode_limits: List<BitcodeLimits>
     partitionings: List<Partitioning>
     degrees: List<FragmentDegree>

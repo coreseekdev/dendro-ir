@@ -2296,3 +2296,40 @@ fn resolve_all_literal_inserts_when_ours_deleted_the_row() {
     assert!(graph.conflicts("feature").is_empty());
 }
 
+
+#[test]
+fn resolve_all_with_delete_removes_conflicting_rows() {
+    let mut graph = CommitGraph::new();
+    let mut session = session("main");
+    execute(&mut graph, &mut session, &parse_ok("CREATE BRANCH feature")).unwrap();
+    graph.set_merge_policy("feature", 1, MergePolicy::Record).unwrap();
+    let base = graph.head("main").unwrap();
+    let ours = vec![
+        Change::update(1, 1, vec![Value::Int(0)], vec![Value::Int(1)]),
+        Change::update(1, 2, vec![Value::Int(0)], vec![Value::Int(1)]),
+    ];
+    let theirs = vec![
+        Change::update(1, 1, vec![Value::Int(0)], vec![Value::Int(2)]),
+        Change::update(1, 2, vec![Value::Int(0)], vec![Value::Int(2)]),
+    ];
+    graph.commit_changes_on("main", vec![base], "ours", ours).unwrap();
+    graph
+        .commit_changes_on("feature", vec![graph.head("feature").unwrap()], "theirs", theirs)
+        .unwrap();
+    execute(&mut graph, &mut session, &parse_ok("MERGE BRANCH main INTO feature")).unwrap();
+    execute(&mut graph, &mut session, &parse_ok("USE BRANCH feature")).unwrap();
+
+    let outcome = execute(&mut graph, &mut session, &parse_ok("RESOLVE ALL WITH DELETE")).unwrap();
+    assert_eq!(
+        outcome,
+        BranchOutcome::Command {
+            tag: "RESOLVE ALL".to_string(),
+            affected: 2
+        }
+    );
+    assert!(graph.conflicts("feature").is_empty());
+    let head = graph.head("feature").unwrap();
+    assert_eq!(graph.row_at(head, 1, 1), None);
+    assert_eq!(graph.row_at(head, 1, 2), None);
+}
+

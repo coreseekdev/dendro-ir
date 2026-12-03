@@ -110,7 +110,10 @@ bitcode 往返保留类型；禁止 `Operator.output == None` 的新计划（leg
 状态（2026-12-03，契约层完成）：`streaming::StreamingSpec`/`Watermark`/
 `StateStore` + `MemoryStateStore`（单调 watermark、迟到判定、checkpoint/restore），
 以及 `RankingState`（跨批 row_number 计数，可快照/恢复）；`tests/streaming_state.rs` 3 例。
-剩余：窗口算子的跨批 frame 状态与 retraction 实际执行。
+`StreamingRanking` 已把 watermark/迟到丢弃/跨批排名组合成可执行参考算子；
+`Retraction::{Insert,Delete}` + `apply_retraction` 接到 `StateStore`。
+测试：streaming_state 5 例。剩余：窗口 frame 的跨批状态（ROWS/GROUPS）与完整
+retraction 语义（聚合/去重的 +delta/-delta）。
 
 ### H5 并行/分布式生产化
 
@@ -128,7 +131,9 @@ spec 增加 `Partitioning`/`Epoch`；生产非目标：真实跨节点容错实�
 `validate_parallelism`（hash 需键、gather/broadcast 目标度为 1、度为正），
 `Schedule::round_robin_with_degrees` 记录并校验每个 fragment 的并行度；
 `tests/parallel_contract.rs` 2 例 + `tests/schedule.rs` 新增 1 例。
-剩余：exchange epoch/checkpoint/背压与失败恢复。
+`FlowRunner` 增加 `epoch` 与 `FlowCheckpoint{epoch,pending,completed}`，
+背压已有 `ExchangeClient` 上限与测试。剩余：exchange 侧 epoch/checkpoint/resume
+与失败恢复（当前只有 runner 级检查点）。
 
 ### H6 函数/UDF 与可观测性
 
@@ -145,7 +150,9 @@ spec 增加 `Partitioning`/`Epoch`；生产非目标：真实跨节点容错实�
 `observe::OperatorStats`/`ExecutionProfile`（含 `plan_hash`/`trace_id` 与
 `render()` 的 EXPLAIN ANALYZE 行），`tests/functions_observe.rs` 3 例。
 `BitcodeLimits::check_limits` 已提供字节/fragment/operator/scalar/exchange 上限；
-`tests/bitcode_limits.rs` 1 例。剩余：把 profile 接入 VM 实际计时、不可信节点的签名/认证。
+`tests/bitcode_limits.rs` 1 例。`VmStats.elapsed_us` 已在实际执行中采集，
+`ExecutionProfile::from_vm_stats` 可桥接为 profile 行；`tests/functions_observe.rs`
+增至 4 例。剩余：逐算子计时、trace id 贯通、bitcode 签名/认证。
 
 ## 2. 顺序与依赖
 
@@ -273,6 +280,10 @@ H7 完成。
 - 跨分支冲突解决（不必先 `USE BRANCH`）。
 
 验收：`tests/conflict_boundaries.rs`（逐项覆盖）。
+
+状态（2026-12-03，部分完成）：`RESOLVE ALL WITH DELETE` 已实现（批量删除行冲突，
+不触碰 catalog），`tests/branch.rs` 覆盖。剩余：行镜像 schema 校验、merge_write 的
+catalog 冲突记录、批量逐条选择、历史提交区间、跨分支 resolve。
 
 ### H14 优化器补齐
 

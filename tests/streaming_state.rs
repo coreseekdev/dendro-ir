@@ -53,3 +53,40 @@ fn ranking_state_continues_across_batches_and_restores() {
     assert_eq!(state.next(b"A"), 3, "restored state re-emits the same rank");
 }
 
+
+#[test]
+fn streaming_ranking_continues_and_drops_late_rows() {
+    use dendro_ir::streaming::StreamingRanking;
+
+    let mut ranking = StreamingRanking::new(10);
+    assert_eq!(ranking.push(b"A", 100), Some(1));
+    assert_eq!(ranking.push(b"B", 101), Some(1));
+    assert_eq!(ranking.push(b"A", 102), Some(2));
+    assert_eq!(ranking.push(b"A", 50), None, "late row");
+    assert_eq!(ranking.dropped_late(), 1);
+    assert_eq!(ranking.watermark(), Some(102));
+
+    let snapshot = ranking.checkpoint();
+    assert_eq!(ranking.push(b"A", 200), Some(3));
+    ranking.restore(snapshot);
+    assert_eq!(ranking.push(b"A", 201), Some(3), "restored rank continues");
+}
+
+#[test]
+fn retractions_update_keyed_state() {
+    use dendro_ir::streaming::{apply_retraction, Retraction};
+
+    let mut store = MemoryStateStore::new();
+    let key = StateKey::new(1, b"k".to_vec());
+    apply_retraction(
+        &mut store,
+        &Retraction::Insert {
+            key: key.clone(),
+            value: Value::Int(5),
+        },
+    );
+    assert_eq!(store.get(&key), Some(&Value::Int(5)));
+    apply_retraction(&mut store, &Retraction::Delete { key: key.clone() });
+    assert_eq!(store.get(&key), None);
+}
+

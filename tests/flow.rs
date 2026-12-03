@@ -170,3 +170,18 @@ fn gather_is_ordered_and_broadcast_is_mirrored() {
     let broadcast = plan_flows(&plan_with(ExchangeKind::Broadcast, vec![])).unwrap();
     assert_eq!(broadcast[0].router, FlowRouter::Mirror);
 }
+
+#[test]
+fn runner_checkpoint_records_epoch_and_completed_fragments() {
+    let plan = plan_with(ExchangeKind::Gather, Vec::new());
+    let mut runner = FlowRunner::new();
+    runner
+        .run(&plan, None, |_fragment, inputs| Ok(inputs))
+        .expect("run");
+    let checkpoint = runner.checkpoint();
+    assert_eq!(checkpoint.epoch, 2, "one epoch per executed fragment");
+    assert_eq!(checkpoint.pending, 0);
+    assert_eq!(checkpoint.completed.len(), 2);
+    assert_eq!(runner.epoch(), 2);
+}
+

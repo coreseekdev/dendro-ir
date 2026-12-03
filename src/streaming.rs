@@ -94,6 +94,66 @@ impl RankingState {
     }
 }
 
+/// Reference streaming row-number operator: advances the watermark, drops late
+/// rows and continues ranks across batches.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct StreamingRanking {
+    state: RankingState,
+    watermark: Watermark,
+    lag_ms: u64,
+    dropped_late: u64,
+}
+
+impl StreamingRanking {
+    pub fn new(lag_ms: u64) -> Self {
+        Self {
+            lag_ms,
+            ..Self::default()
+        }
+    }
+
+    /// Returns the next rank, or `None` when the row is late.
+    pub fn push(&mut self, partition: &[u8], timestamp: i64) -> Option<u64> {
+        if self.watermark.is_late(timestamp, self.lag_ms) {
+            self.dropped_late += 1;
+            return None;
+        }
+        self.watermark.advance(timestamp);
+        Some(self.state.next(partition))
+    }
+
+    pub fn watermark(&self) -> Option<i64> {
+        self.watermark.current()
+    }
+
+    pub fn dropped_late(&self) -> u64 {
+        self.dropped_late
+    }
+
+    pub fn checkpoint(&self) -> BTreeMap<Vec<u8>, u64> {
+        self.state.snapshot()
+    }
+
+    pub fn restore(&mut self, snapshot: BTreeMap<Vec<u8>, u64>) {
+        self.state.restore(snapshot);
+    }
+}
+
+/// One state change emitted for a retraction-aware operator.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Retraction {
+    Insert { key: StateKey, value: Value },
+    Delete { key: StateKey },
+}
+
+/// Apply a retraction to a keyed state store.
+pub fn apply_retraction(store: &mut dyn StateStore, retraction: &Retraction) {
+    match retraction {
+        Retraction::Insert { key, value } => store.put(key.clone(), value.clone()),
+        Retraction::Delete { key } => store.remove(key),
+    }
+}
+
 pub trait StateStore {
     fn get(&self, key: &StateKey) -> Option<&Value>;
     fn put(&mut self, key: StateKey, value: Value);

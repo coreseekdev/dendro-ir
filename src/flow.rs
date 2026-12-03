@@ -5,7 +5,7 @@
 //! which nodes are on each end.  `FlowRunner` then executes fragments in
 //! dependency order and moves chunks along those flows.
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use crate::arrow_chunk::ArrowChunk;
 use crate::exec_plan::{ExchangeKind, ExecutionPlan, FragmentId, OperatorId};
@@ -108,15 +108,41 @@ pub struct FlowKey {
     pub target_operator: OperatorId,
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct FlowCheckpoint {
+    /// Runs completed by this runner.
+    pub epoch: u64,
+    /// Chunks currently queued for downstream fragments.
+    pub pending: usize,
+    /// Fragments whose outputs were produced.
+    pub completed: Vec<FragmentId>,
+}
+
 /// Executes fragments in dependency order and moves chunks along flows.
-#[derive(Debug, Default)]
+#[derive(Default)]
 pub struct FlowRunner {
     queues: BTreeMap<FlowKey, VecDeque<Vec<ArrowChunk>>>,
+    epoch: u64,
+    completed: BTreeSet<FragmentId>,
 }
 
 impl FlowRunner {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    pub fn epoch(&self) -> u64 {
+        self.epoch
+    }
+
+    /// Checkpoint of a finished (or interrupted) run: epoch, pending queues and
+    /// the fragments that already produced output.
+    pub fn checkpoint(&self) -> FlowCheckpoint {
+        FlowCheckpoint {
+            epoch: self.epoch,
+            pending: self.pending(),
+            completed: self.completed.iter().copied().collect(),
+        }
     }
 
     pub fn pending(&self) -> usize {
@@ -152,6 +178,8 @@ impl FlowRunner {
                 self.route(&output, &outgoing)?;
             }
             outputs.insert(fragment, output);
+            self.completed.insert(fragment);
+            self.epoch += 1;
         }
         Ok(outputs)
     }

@@ -11,6 +11,7 @@
 //! joins and aggregates through Runtime hooks.
 
 use std::collections::{BTreeMap, HashMap};
+use std::time::Instant;
 
 use crate::exec_plan::{
     AggregateKind, AggregateMode, ExecOp, ExecutionPlan, Fragment, FragmentId, Operator,
@@ -177,6 +178,7 @@ pub trait Runtime {
 pub struct VmStats {
     pub batches: usize,
     pub rows: usize,
+    pub elapsed_us: u64,
 }
 
 #[derive(Default)]
@@ -204,6 +206,7 @@ impl Vm {
         sink: &mut dyn Sink,
     ) -> Result<VmStats, VmError> {
         plan.validate()?;
+        let started = Instant::now();
         let fragment = plan.fragment(fragment_id);
         if fragment.sinks.len() != 1 {
             return Err(format!(
@@ -296,6 +299,7 @@ impl Vm {
                 break;
             }
         }
+        stats.elapsed_us = started.elapsed().as_micros() as u64;
         Ok(stats)
     }
 
@@ -403,6 +407,7 @@ impl Vm {
         sink: &mut dyn Sink,
     ) -> Result<VmStats, VmError> {
         plan.validate()?;
+        let started = Instant::now();
         let fragment = plan.fragment(fragment_id);
         if fragment.sinks.len() != 1 {
             return Err(format!(
@@ -427,6 +432,7 @@ impl Vm {
                 break;
             }
         }
+        stats.elapsed_us = started.elapsed().as_micros() as u64;
         Ok(stats)
     }
 }

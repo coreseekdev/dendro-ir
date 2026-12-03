@@ -32,6 +32,18 @@ fn execution_profile_sums_operator_stats() {
 }
 
 #[test]
+fn profile_bridges_vm_stats() {
+    let stats = dendro_ir::vm::VmStats {
+        batches: 2,
+        rows: 7,
+        elapsed_us: 11,
+    };
+    let profile = ExecutionProfile::from_vm_stats(&stats);
+    assert_eq!(profile.total_rows(), 7);
+    assert_eq!(profile.total_elapsed_us(), 11);
+}
+
+#[test]
 fn profile_renders_explain_analyze_lines_with_trace_ids() {
     let mut profile = ExecutionProfile {
         plan_hash: Some(0xabc),

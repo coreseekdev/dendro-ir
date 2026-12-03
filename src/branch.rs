@@ -95,6 +95,8 @@ pub enum AllResolveChoice {
     /// Write the same row image to every conflicting row.  Catalog conflicts
     /// are left untouched (a row literal cannot describe a policy).
     Row(Vec<Value>),
+    /// Delete every conflicting row.  Catalog conflicts are left untouched.
+    Delete,
 }
 
 /// How `RESOLVE CATALOG` settles a policy conflict.
@@ -328,6 +330,9 @@ pub fn parse(sql: &str) -> Result<Option<BranchStatement>, BranchError> {
             } else if let Some(rest) = keyword(rest, "THEIRS") {
                 require_end(rest)?;
                 AllResolveChoice::Theirs
+            } else if let Some(rest) = keyword(rest, "DELETE") {
+                require_end(rest)?;
+                AllResolveChoice::Delete
             } else {
                 let (values, rest) = parse_row(rest)?;
                 require_end(rest)?;
@@ -640,6 +645,7 @@ pub fn execute(
                 AllResolveChoice::Ours => ResolveChoice::Ours,
                 AllResolveChoice::Theirs => ResolveChoice::Theirs,
                 AllResolveChoice::Row(values) => ResolveChoice::Row(values.clone()),
+                AllResolveChoice::Delete => ResolveChoice::Delete,
             };
             let mut rows = Vec::with_capacity(row_conflicts.len());
             for conflict in &row_conflicts {
@@ -649,7 +655,7 @@ pub fn execute(
             // A row literal cannot describe a catalog policy, so those stay
             // active and must be resolved with RESOLVE CATALOG / ALL THEIRS.
             let catalog_actions: Vec<_> = match choice {
-                AllResolveChoice::Row(_) => Vec::new(),
+                AllResolveChoice::Row(_) | AllResolveChoice::Delete => Vec::new(),
                 AllResolveChoice::Ours => catalog_conflicts
                     .iter()
                     .map(|conflict| (conflict.table, CatalogResolutionAction::Keep))

@@ -32,6 +32,21 @@ impl ExecutionProfile {
         self.operators.iter().map(|stats| stats.elapsed_us).sum()
     }
 
+    /// Bridge a whole-fragment VM run into a profile row.
+    pub fn from_vm_stats(stats: &crate::vm::VmStats) -> Self {
+        Self {
+            operators: vec![OperatorStats {
+                fragment: 0,
+                operator: 0,
+                rows: stats.rows as u64,
+                elapsed_us: stats.elapsed_us,
+                bytes: 0,
+            }],
+            plan_hash: None,
+            trace_id: None,
+        }
+    }
+
     /// EXPLAIN ANALYZE-style rendering: one line per operator.
     pub fn render(&self) -> String {
         let mut out = String::new();
