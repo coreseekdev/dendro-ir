@@ -5,6 +5,44 @@
 //! and key ranges for scans).  Aggregates already use their own payload layout
 //! in the VM.
 
+/// Column encoding chosen for a scan.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ColumnEncoding {
+    Plain,
+    Dictionary,
+    BitPacked,
+}
+
+impl ColumnEncoding {
+    pub fn as_u32(self) -> u32 {
+        match self {
+            Self::Plain => 0,
+            Self::Dictionary => 1,
+            Self::BitPacked => 2,
+        }
+    }
+
+    pub fn from_u32(value: u32) -> Result<Self, String> {
+        match value {
+            0 => Ok(Self::Plain),
+            1 => Ok(Self::Dictionary),
+            2 => Ok(Self::BitPacked),
+            other => Err(format!("payload: unknown column encoding {other}")),
+        }
+    }
+}
+
+/// Pick an encoding from cardinality and width.
+pub fn choose_encoding(rows: u64, ndv: u64, width_bits: u32) -> ColumnEncoding {
+    if ndv > 0 && ndv.saturating_mul(4) < rows {
+        return ColumnEncoding::Dictionary;
+    }
+    if width_bits > 0 && width_bits <= 8 {
+        return ColumnEncoding::BitPacked;
+    }
+    ColumnEncoding::Plain
+}
+
 /// One end of a key range.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Bound {
@@ -35,6 +73,8 @@ pub struct ScanSpec {
     pub engine: Option<u32>,
     /// Engine-private payload words, opaque to the generic executor.
     pub engine_payload: Vec<u32>,
+    /// Column encoding chosen by the planner.
+    pub encoding: Option<ColumnEncoding>,
 }
 
 const NO_INDEX: u32 = u32::MAX;
@@ -78,6 +118,11 @@ impl ScanSpec {
         self
     }
 
+    pub fn with_encoding(mut self, encoding: ColumnEncoding) -> Self {
+        self.encoding = Some(encoding);
+        self
+    }
+
     pub fn encode(&self) -> Vec<u32> {
         let mut out = vec![self.table, self.index.unwrap_or(NO_INDEX)];
         out.push(self.keys.len() as u32);
@@ -102,6 +147,8 @@ impl ScanSpec {
         out.push(self.engine.unwrap_or(0));
         out.push(self.engine_payload.len() as u32);
         out.extend(self.engine_payload.iter().copied());
+        out.push(self.encoding.map_or(0, |_| 1));
+        out.push(self.encoding.map_or(0, |encoding| encoding.as_u32()));
         out
     }
 
@@ -178,6 +225,16 @@ impl ScanSpec {
             engine_payload.extend_from_slice(&payload[start..start + len]);
             cursor = start + len;
         }
+        let mut encoding = None;
+        if cursor < payload.len() {
+            if cursor + 2 > payload.len() {
+                return Err("payload: scan encoding truncated".to_string());
+            }
+            if payload[cursor] != 0 {
+                encoding = Some(ColumnEncoding::from_u32(payload[cursor + 1])?);
+            }
+            cursor += 2;
+        }
         if cursor != payload.len() {
             return Err("payload: scan spec has trailing words".to_string());
         }
@@ -190,6 +247,7 @@ impl ScanSpec {
             branch,
             engine,
             engine_payload,
+            encoding,
         })
     }
 }

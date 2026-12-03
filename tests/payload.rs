@@ -84,7 +84,7 @@ fn scan_spec_carries_snapshot_and_branch() {
 fn legacy_scan_payload_decodes_without_snapshot() {
     let spec = ScanSpec::new(5).with_keys([0]);
     let mut payload = spec.encode();
-    let tail = payload.len() - 8;
+    let tail = payload.len() - 10;
     payload.truncate(tail);
     let decoded = ScanSpec::decode(&payload).unwrap();
     assert_eq!(decoded.as_of, None);
@@ -107,7 +107,7 @@ fn scan_spec_carries_engine_payload() {
 fn legacy_payload_without_engine_decodes() {
     let spec = ScanSpec::new(9).with_keys([1]);
     let mut payload = spec.encode();
-    let tail = payload.len() - 3;
+    let tail = payload.len() - 2;
     payload.truncate(tail);
     let decoded = ScanSpec::decode(&payload).unwrap();
     assert_eq!(decoded.engine, None);

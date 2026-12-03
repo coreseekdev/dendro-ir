@@ -78,6 +78,48 @@ impl CostModel {
         }
     }
 
+    /// Selectivity for a range predicate.  A range entirely outside the
+    /// column min/max is a data-skipping win and returns 0; otherwise the
+    /// histogram (when present) decides, else the default.
+    pub fn range_selectivity(
+        &self,
+        table: &str,
+        column: &str,
+        lower: Option<i64>,
+        upper: Option<i64>,
+    ) -> f64 {
+        let Some(stats) = self.stats.get(table) else {
+            return self.default_selectivity;
+        };
+        let Some(column_stats) = stats.columns.get(column) else {
+            return self.default_selectivity;
+        };
+        let disjoint = lower.is_some_and(|low| low > column_stats.max)
+            || upper.is_some_and(|high| high < column_stats.min);
+        if disjoint {
+            return 0.0;
+        }
+        let total: u64 = column_stats.buckets.iter().map(|bucket| bucket.count).sum();
+        if total == 0 {
+            return self.default_selectivity;
+        }
+        let matched: u64 = column_stats
+            .buckets
+            .iter()
+            .filter(|bucket| {
+                lower.is_none_or(|low| bucket.upper > low)
+                    && upper.is_none_or(|high| bucket.lower <= high)
+            })
+            .map(|bucket| bucket.count)
+            .sum();
+        (matched as f64 / total as f64).clamp(0.0, 1.0)
+    }
+
+    /// True when a range can be skipped entirely from column statistics.
+    pub fn can_skip_range(&self, table: &str, column: &str, lower: Option<i64>, upper: Option<i64>) -> bool {
+        self.range_selectivity(table, column, lower, upper) == 0.0
+    }
+
     pub fn scan_cost(&self, rows: f64) -> Cost {
         Cost::new(rows, rows * self.scan_cpu_per_row, rows * self.scan_io_per_row, 0.0)
     }

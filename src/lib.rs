@@ -6,6 +6,7 @@
 //!
 //! Design and migration plan: `docs/DESIGN-ir-v2-ssa.md`.
 
+pub mod adaptive;
 pub mod arrow_chunk;
 pub mod bitcode;
 pub mod caps;

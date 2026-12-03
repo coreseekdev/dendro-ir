@@ -146,6 +146,18 @@ impl ScalarProgram {
         }
     }
 
+    /// Compile the simple comparison shape into a specialised predicate: the
+    /// column index, operator and constant are resolved once instead of being
+    /// re-dispatched per row.
+    pub fn compile_filter(&self) -> Option<CompiledFilter> {
+        let (column, constant, op) = self.as_column_compare()?;
+        Some(CompiledFilter {
+            column: column as usize,
+            op,
+            constant: constant.clone(),
+        })
+    }
+
     /// Vectorised predicate over one chunk column.  NULL comparisons are
     /// treated as false, matching SQL filter semantics.
     pub fn filter_column(&self, column: &[Value]) -> Option<Vec<bool>> {
@@ -340,5 +352,22 @@ fn arith(op: ArithOp, lhs: &Value, rhs: &Value) -> Result<Value, String> {
             Ok(Value::Float(value))
         }
         _ => Err(format!("scalar: arithmetic on {lhs:?} and {rhs:?}")),
+    }
+}
+
+/// A predicate compiled for one specific column/operator/constant triple.
+#[derive(Clone, Debug, PartialEq)]
+pub struct CompiledFilter {
+    pub column: usize,
+    pub op: CompareOp,
+    pub constant: Value,
+}
+
+impl CompiledFilter {
+    pub fn matches(&self, row: &[Value]) -> bool {
+        let Some(value) = row.get(self.column) else {
+            return false;
+        };
+        matches!(compare(self.op, value, &self.constant), Value::Bool(true))
     }
 }

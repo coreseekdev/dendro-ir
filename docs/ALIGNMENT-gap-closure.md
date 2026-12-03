@@ -105,5 +105,18 @@
 - G7（完成）：bitcode 增加 REC_SCHEMA 记录（record code → 字段名），随文件携带；未知 record
   改为跳过而非报错，读端可前向兼容。
 
+- G13（完成）：`meta::ColumnStats`/`HistogramBucket` 与 `TableStats.columns`；
+  `CostModel::range_selectivity` 按直方图计算区间选择性。
+- G14（完成）：`src/adaptive.rs` 的 `AdaptivePolicy{ factor }` 与 `AdaptiveAction`，
+  估计/实际行数偏离超过阈值即建议重优化。
+- G15（完成）：`payload::ColumnEncoding{Plain,Dictionary,BitPacked}` 与 `choose_encoding`
+  （NDV/行数比、位宽），`ScanSpec.encoding` 随 payload 编解码。
+- G16（完成）：`ColumnStats.min/max` + `CostModel::can_skip_range`，区间落在 min/max 之外
+  直接判 0 选择性（data skipping）。
+- G17（完成，范围收敛）：`ScalarProgram::compile_filter` 产出 `CompiledFilter`（列号/算子/常量
+  预解析，逐行不再走栈机）；这是表达式编译而非机器码 JIT。
+
+P2 测试：`tests/p2_stats.rs`（6 例）。
+
 G1 至此完成：单一 std 源 + 单一解析路径。后续若要彻底删除 legacy 表达式 op，只需等
 `dendro-sql` 的 bridge 停止发射它们。

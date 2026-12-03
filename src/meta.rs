@@ -468,6 +468,23 @@ impl TableDef {
 // 统计 / 函数（可选面；默认 None = 保守）
 // ---------------------------------------------------------------------------
 
+/// One histogram bucket: `[lower, upper)` with a row count.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct HistogramBucket {
+    pub lower: i64,
+    pub upper: i64,
+    pub count: u64,
+}
+
+/// Per-column statistics: min/max for data skipping plus an optional histogram.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct ColumnStats {
+    pub min: i64,
+    pub max: i64,
+    #[serde(default)]
+    pub buckets: Vec<HistogramBucket>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct TableStats {
     pub rows: u64,
@@ -475,6 +492,9 @@ pub struct TableStats {
     /// entries fall back to the cost model's default selectivity.
     #[serde(default)]
     pub ndv: BTreeMap<String, u64>,
+    /// Column statistics for histograms and min/max skipping.
+    #[serde(default)]
+    pub columns: BTreeMap<String, ColumnStats>,
 }
 
 impl TableStats {
@@ -482,11 +502,17 @@ impl TableStats {
         Self {
             rows,
             ndv: BTreeMap::new(),
+            columns: BTreeMap::new(),
         }
     }
 
     pub fn with_ndv(mut self, column: impl Into<String>, distinct: u64) -> Self {
         self.ndv.insert(column.into(), distinct.max(1));
+        self
+    }
+
+    pub fn with_column(mut self, column: impl Into<String>, stats: ColumnStats) -> Self {
+        self.columns.insert(column.into(), stats);
         self
     }
 }
