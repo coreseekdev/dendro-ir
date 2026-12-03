@@ -1,6 +1,6 @@
 use dendro_ir::branch::{
     execute, parse, rewrite_time_travel, BranchError, BranchOutcome, BranchStatement,
-    CatalogResolveChoice, ResolveChoice,
+    AllResolveChoice, CatalogResolveChoice, ResolveChoice,
 };
 use dendro_ir::session::Session;
 use dendro_ir::scalar::Value;
@@ -95,6 +95,15 @@ fn parses_every_branch_statement() {
         parse("RESOLVE CATALOG 1, WITH OURS").unwrap_err(),
         BranchError::Syntax(_)
     ));
+    assert_eq!(
+        parse_ok("RESOLVE ALL WITH (1, 'x')"),
+        BranchStatement::ResolveAll {
+            choice: AllResolveChoice::Row(vec![
+                Value::Int(1),
+                Value::Text("x".to_string()),
+            ]),
+        }
+    );
     assert_eq!(
         parse_ok("RESOLVE 3 7 WITH THEIRS"),
         BranchStatement::Resolve {
@@ -2190,5 +2199,100 @@ fn resolve_all_clears_rows_and_catalog_together() {
         graph.catalog_conflict_policy("main"),
         MergePolicy::LastWriterWins
     );
+}
+
+
+#[test]
+fn resolve_all_with_a_row_literal_writes_every_conflicting_row() {
+    let mut graph = CommitGraph::new();
+    let mut session = session("main");
+    execute(&mut graph, &mut session, &parse_ok("CREATE BRANCH feature")).unwrap();
+    graph.set_merge_policy("main", 1, MergePolicy::Record).unwrap();
+    graph
+        .set_catalog_conflict_policy("main", MergePolicy::Record)
+        .unwrap();
+    let base = graph.head("main").unwrap();
+    let ours = vec![
+        Change::update(1, 1, vec![Value::Int(0)], vec![Value::Int(1)]),
+        Change::update(1, 2, vec![Value::Int(0)], vec![Value::Int(1)]),
+    ];
+    let theirs = vec![
+        Change::update(1, 1, vec![Value::Int(0)], vec![Value::Int(2)]),
+        Change::update(1, 2, vec![Value::Int(0)], vec![Value::Int(2)]),
+    ];
+    graph.commit_changes_on("main", vec![base], "ours", ours).unwrap();
+    graph
+        .set_merge_policy("feature", 1, MergePolicy::LastWriterWins)
+        .unwrap();
+    graph
+        .set_catalog_conflict_policy("feature", MergePolicy::LastWriterWins)
+        .unwrap();
+    graph
+        .commit_changes_on("feature", vec![graph.head("feature").unwrap()], "theirs", theirs)
+        .unwrap();
+
+    execute(&mut graph, &mut session, &parse_ok("MERGE BRANCH feature INTO main")).unwrap();
+    assert_eq!(graph.conflicts("main").len(), 2);
+    let catalog_before = graph.catalog_conflicts("main").len();
+    assert!(catalog_before > 0);
+
+    let outcome = execute(
+        &mut graph,
+        &mut session,
+        &parse_ok("RESOLVE ALL WITH (42, 'x')"),
+    )
+    .unwrap();
+    assert_eq!(
+        outcome,
+        BranchOutcome::Command {
+            tag: "RESOLVE ALL".to_string(),
+            affected: 2
+        }
+    );
+    assert!(graph.conflicts("main").is_empty());
+    let head = graph.head("main").unwrap();
+    for key in [1, 2] {
+        assert_eq!(
+            graph.row_at(head, 1, key),
+            Some(vec![Value::Int(42), Value::Text("x".to_string())])
+        );
+    }
+    assert_eq!(
+        graph.catalog_conflicts("main").len(),
+        catalog_before,
+        "a row literal does not settle catalog conflicts"
+    );
+}
+
+#[test]
+fn resolve_all_literal_inserts_when_ours_deleted_the_row() {
+    let mut graph = CommitGraph::new();
+    let mut session = session("main");
+    execute(&mut graph, &mut session, &parse_ok("CREATE BRANCH feature")).unwrap();
+    graph.set_merge_policy("feature", 1, MergePolicy::Record).unwrap();
+    let base = graph.head("main").unwrap();
+    graph
+        .commit_changes_on("main", vec![base], "delete", vec![Change::delete(1, 1, vec![Value::Int(0)])])
+        .unwrap();
+    graph
+        .commit_changes_on(
+            "feature",
+            vec![graph.head("feature").unwrap()],
+            "update",
+            vec![Change::update(1, 1, vec![Value::Int(0)], vec![Value::Int(2)])],
+        )
+        .unwrap();
+    execute(&mut graph, &mut session, &parse_ok("MERGE BRANCH main INTO feature")).unwrap();
+    execute(&mut graph, &mut session, &parse_ok("USE BRANCH feature")).unwrap();
+    assert_eq!(graph.conflicts("feature").len(), 1);
+
+    execute(&mut graph, &mut session, &parse_ok("RESOLVE ALL WITH (7)")).unwrap();
+    let head = graph.head("feature").unwrap();
+    assert_eq!(
+        graph.row_at(head, 1, 1),
+        Some(vec![Value::Int(7)]),
+        "ours was a delete, so the literal inserts"
+    );
+    assert!(graph.conflicts("feature").is_empty());
 }
 

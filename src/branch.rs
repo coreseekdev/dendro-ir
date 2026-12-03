@@ -88,10 +88,13 @@ pub enum BranchStatement {
 }
 
 /// How `RESOLVE ALL` settles every active conflict.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum AllResolveChoice {
     Ours,
     Theirs,
+    /// Write the same row image to every conflicting row.  Catalog conflicts
+    /// are left untouched (a row literal cannot describe a policy).
+    Row(Vec<Value>),
 }
 
 /// How `RESOLVE CATALOG` settles a policy conflict.
@@ -326,9 +329,9 @@ pub fn parse(sql: &str) -> Result<Option<BranchStatement>, BranchError> {
                 require_end(rest)?;
                 AllResolveChoice::Theirs
             } else {
-                return Err(BranchError::Syntax(
-                    "RESOLVE ALL supports OURS or THEIRS".to_string(),
-                ));
+                let (values, rest) = parse_row(rest)?;
+                require_end(rest)?;
+                AllResolveChoice::Row(values)
             };
             return Ok(Some(BranchStatement::ResolveAll { choice }));
         }
@@ -636,25 +639,35 @@ pub fn execute(
             let row_choice = match choice {
                 AllResolveChoice::Ours => ResolveChoice::Ours,
                 AllResolveChoice::Theirs => ResolveChoice::Theirs,
+                AllResolveChoice::Row(values) => ResolveChoice::Row(values.clone()),
             };
             let mut rows = Vec::with_capacity(row_conflicts.len());
             for conflict in &row_conflicts {
                 let change = resolve_change(conflict, &row_choice)?;
                 rows.push((conflict.table, conflict.key, change));
             }
-            let catalog_actions: Vec<_> = catalog_conflicts
-                .iter()
-                .map(|conflict| {
-                    let action = match choice {
-                        AllResolveChoice::Ours => CatalogResolutionAction::Keep,
-                        AllResolveChoice::Theirs => match conflict.theirs {
+            // A row literal cannot describe a catalog policy, so those stay
+            // active and must be resolved with RESOLVE CATALOG / ALL THEIRS.
+            let catalog_actions: Vec<_> = match choice {
+                AllResolveChoice::Row(_) => Vec::new(),
+                AllResolveChoice::Ours => catalog_conflicts
+                    .iter()
+                    .map(|conflict| (conflict.table, CatalogResolutionAction::Keep))
+                    .collect(),
+                AllResolveChoice::Theirs => catalog_conflicts
+                    .iter()
+                    .map(|conflict| {
+                        let action = match conflict.theirs {
                             Some(policy) => CatalogResolutionAction::Set(policy),
                             None => CatalogResolutionAction::Clear,
-                        },
-                    };
-                    (conflict.table, action)
-                })
-                .collect();
+                        };
+                        (conflict.table, action)
+                    })
+                    .collect(),
+            };
+            if rows.is_empty() && catalog_actions.is_empty() {
+                return Ok(command("RESOLVE ALL", 0));
+            }
             let affected = (rows.len() + catalog_actions.len()) as u64;
             let txn = graph.begin_write(&branch)?;
             graph.commit_resolutions(&txn, rows, catalog_actions, "resolve all conflicts")?;

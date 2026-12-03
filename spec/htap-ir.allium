@@ -165,6 +165,10 @@ entity CatalogResolution {
     action: keep | set | clear
 }
 
+entity AllResolution {
+    action: ours | theirs | row_literal
+}
+
 entity CatalogHistoryEntry {
     table_id: Integer?
     policy: String?
@@ -297,6 +301,11 @@ rule BranchStatementsNameABranch {
 rule CatalogHistoryEntriesNameAPolicy {
     when: entry: CatalogHistoryEntry.created
     ensures: entry.policy != ""
+}
+
+rule AllResolutionsNameAnAction {
+    when: resolution: AllResolution.created
+    ensures: resolution.action != null
 }
 
 rule CatalogResolutionsNameATable {

@@ -326,7 +326,9 @@ REOPEN BRANCH <name>
   变更进入历史；三方合并会把源分支的清除传播到目标分支。
 - **统一解决**：`RESOLVE ALL WITH OURS|THEIRS` 在一个提交里同时清掉所有行冲突与 catalog
   冲突（行按镜像写 update/insert/delete，catalog 按 `Keep`/`Set`/`Clear`），
-  `affected` 为两者之和。
+  `affected` 为两者之和。`RESOLVE ALL WITH (<row values>)` 把同一行镜像写到所有冲突行
+  （已有行 update、缺失行 insert），**不触碰 catalog 冲突**（行字面量无法描述策略），
+  `affected` 仅为行数。
 - **LAST_WRITER_WINS**：新增第三档策略，按**产生该行变更的提交**的 `(at_ms, commit id)`
   确定性择一（不是按分支 tip，避免策略提交把时间戳带偏），冲突直接转成赢家的
   `Change`、不落冲突表。  时间戳缺失（0）或两侧相同则退化为按 commit id 决胜，
@@ -364,7 +366,7 @@ REOPEN BRANCH <name>
 | RESOLVE | OURS、THEIRS（更新）、THEIRS（删除）、DELETE、行字面量、未知冲突、部分解决 | `resolve_*`、`resolving_one_conflict_leaves_the_others_active` |
 | 按表策略 | 混合 Abort/Record 全量失败、策略切换、分支隔离 | `per_table_policy_mixes_abort_and_record`、`set_merge_policy_parses_and_applies` |
 | LWW | 时间缺失、时间并列、时间优先（id 顺序双向相反）、update vs delete（两向） | `lww_*` 4 例 + `lww_resolves_delete_versus_update` |
-| catalog 合并 | 源侧变更传递、同值收敛、冲突记录 + SHOW + RESOLVE、LWW 自动择新、显式设置策略、ours 保留、不相交并集、安装 base+delta、合并后影响后续 merge、全局冲突策略三方合并（传递/收敛/记录/批量含 POLICY/LWW 择新）、显式 Abort 三态、**CLEAR 取消设置与合并传播、历史时间过滤、RESOLVE ALL 混合批量** | `catalog_*` 26 例 |
+| catalog 合并 | 源侧变更传递、同值收敛、冲突记录 + SHOW + RESOLVE、LWW 自动择新、显式设置策略、ours 保留、不相交并集、安装 base+delta、合并后影响后续 merge、全局冲突策略三方合并（传递/收敛/记录/批量含 POLICY/LWW 择新）、显式 Abort 三态、CLEAR 取消设置与合并传播、历史时间过滤、RESOLVE ALL 混合批量（含批量行字面量） | `catalog_*` 28 例 |
 | 持久化 | 策略变更是 catalog 提交、serde 往返、install 幂等 | `merge_policy_is_a_versioned_catalog_commit`、`catalog_snapshot_roundtrips_through_serde`、`installed_base_catalog_composes_with_branch_deltas` |
 
 本轮已补齐（2026-12-03）：LWW 的 insert-vs-insert / insert-vs-delete、
@@ -376,7 +378,7 @@ catalog 冲突在 `Abort` 下的显式中止、批量 `RESOLVE CATALOG`、`SHOW 
 
 已知未覆盖（非本轮范围）：
 
-- `RESOLVE ALL` 只支持 `OURS`/`THEIRS`，不支持对多行写同一个行字面量或批量 DELETE；
+- `RESOLVE ALL` 没有批量 `DELETE` 形式（`WITH DELETE` 只适用于单行 `RESOLVE`）；
 - 历史过滤只按 epoch 毫秒，不按提交区间；`SHOW CATALOG HISTORY` 仍只走第一父链。
 
 ## 13. 统计版本 / 统计驱动编码 / 线性 Arrow Window / RANGE 偏移（2026-12-03）
