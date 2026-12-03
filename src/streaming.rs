@@ -264,6 +264,15 @@ impl RetractingSum {
     pub fn total(&self) -> i64 {
         self.total
     }
+
+    pub fn snapshot(&self) -> (BTreeMap<StateKey, i64>, i64) {
+        (self.entries.clone(), self.total)
+    }
+
+    pub fn restore(&mut self, snapshot: (BTreeMap<StateKey, i64>, i64)) {
+        self.entries = snapshot.0;
+        self.total = snapshot.1;
+    }
 }
 
 pub trait StateStore {

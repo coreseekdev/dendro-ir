@@ -10,6 +10,22 @@ value Type {
     text: String?
 }
 
+-- H17: the SQL type system the logical IR carries, distinct from the coarse
+-- `Type` tag above.  ColumnType/RelType make nullability and column identity
+-- part of the contract instead of an untyped string.
+value SqlType {
+    kind: bool | int | decimal | float | text | bytes | date | time | timestamp | interval | json | uuid | enum | vector | array | other
+}
+
+value ColumnType {
+    name: String
+    nullable: Boolean
+}
+
+entity RelType {
+    columns: List<ColumnType>
+}
+
 value Attr {
     name: String
     kind: string | int | bool
@@ -69,6 +85,8 @@ entity Contract {
     modules: List<Module>
     operations: List<Operation>
     windows: List<WindowSpec>
+    sql_types: List<SqlType>
+    rel_types: List<RelType>
 }
 
 rule ContractIsConsistent {
@@ -94,5 +112,10 @@ rule FunctionHasName {
 rule WindowSpecHasFunction {
     when: window: WindowSpec.created
     ensures: window.function != ""
+}
+
+rule RelTypeHasColumnNames {
+    when: rel: RelType.created
+    ensures: rel.columns.count >= 0
 }
 

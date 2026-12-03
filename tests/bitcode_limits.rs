@@ -17,6 +17,19 @@ fn signatures_detect_tampering() {
 }
 
 #[test]
+fn version_policy_defines_the_readable_window() {
+    use dendro_ir::bitcode::VersionPolicy;
+
+    let policy = VersionPolicy::new(3, 1);
+    assert!(!policy.can_read(0), "below min_read");
+    assert!(policy.can_read(1));
+    assert!(policy.can_read(3));
+    assert!(!policy.can_read(4), "newer than this build");
+    assert!(policy.needs_upgrade(1));
+    assert!(!policy.needs_upgrade(3));
+}
+
+#[test]
 fn bitcode_limits_reject_oversized_programs() {
     let mut program = BitcodeProgram::new();
     assert!(program.check_limits(&BitcodeLimits::default()).is_ok());

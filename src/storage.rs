@@ -110,6 +110,116 @@ impl MemoryStorage {
     pub fn checkpointed(&self) -> i64 {
         self.checkpoint
     }
+
+    /// Latest commit timestamp known to this store.
+    pub fn latest_commit(&self) -> i64 {
+        self.tables
+            .values()
+            .flat_map(|rows| rows.iter())
+            .map(|row| row.commit.max(row.deleted_at.unwrap_or(row.commit)))
+            .max()
+            .unwrap_or(0)
+    }
+
+    /// Row image visible at `as_of`, or `None` when the key is absent/deleted.
+    pub fn row_at(&self, table: u32, key: i64, as_of: i64) -> Option<Vec<Value>> {
+        self.tables
+            .get(&table)?
+            .iter()
+            .filter(|row| row.key == key && row.commit <= as_of)
+            .filter(|row| row.deleted_at.is_none_or(|deleted| deleted > as_of))
+            .max_by_key(|row| row.commit)
+            .map(|row| row.row.clone())
+    }
+
+    /// Rows of `table` whose column `column` falls in `[lower, upper]` at `as_of`.
+    pub fn scan_range(
+        &self,
+        table: u32,
+        column: u32,
+        lower: Option<i64>,
+        upper: Option<i64>,
+        as_of: i64,
+    ) -> Vec<(i64, Vec<Value>)> {
+        let Some(rows) = self.tables.get(&table) else {
+            return Vec::new();
+        };
+        let mut visible: BTreeMap<i64, &StoredRow> = BTreeMap::new();
+        for row in rows.iter().filter(|row| row.commit <= as_of) {
+            match visible.get(&row.key) {
+                Some(previous) if previous.commit >= row.commit => {}
+                _ => {
+                    visible.insert(row.key, row);
+                }
+            }
+        }
+        visible
+            .into_values()
+            .filter(|row| row.deleted_at.is_none_or(|deleted| deleted > as_of))
+            .filter(|row| {
+                let value = row.row.get(column as usize).and_then(Value::as_i64);
+                value.is_some_and(|value| {
+                    lower.is_none_or(|lower| value >= lower)
+                        && upper.is_none_or(|upper| value <= upper)
+                })
+            })
+            .map(|row| (row.key, row.row.clone()))
+            .collect()
+    }
+
+    /// True when `key` gained a new image or tombstone in `(from, to]`.
+    pub fn changed_between(&self, table: u32, key: i64, from: i64, to: i64) -> bool {
+        self.tables.get(&table).is_some_and(|rows| {
+            rows.iter().any(|row| {
+                row.key == key
+                    && ((row.commit > from && row.commit <= to)
+                        || row
+                            .deleted_at
+                            .is_some_and(|deleted| deleted > from && deleted <= to))
+            })
+        })
+    }
+
+    /// True when any key of `table` changed in `(from, to]`.
+    pub fn table_changed_between(&self, table: u32, from: i64, to: i64) -> bool {
+        self.tables.get(&table).is_some_and(|rows| {
+            rows.iter().any(|row| {
+                (row.commit > from && row.commit <= to)
+                    || row
+                        .deleted_at
+                        .is_some_and(|deleted| deleted > from && deleted <= to)
+            })
+        })
+    }
+
+    /// Drop versions that no snapshot at or after `safe_point` can observe:
+    /// keep every version newer than the horizon plus one base version per key.
+    pub fn gc(&mut self, safe_point: i64) -> usize {
+        let mut removed = 0usize;
+        for rows in self.tables.values_mut() {
+            let before = rows.len();
+            let mut base: BTreeMap<i64, usize> = BTreeMap::new();
+            for (index, row) in rows.iter().enumerate() {
+                if row.commit <= safe_point {
+                    match base.get(&row.key) {
+                        Some(previous) if rows[*previous].commit >= row.commit => {}
+                        _ => {
+                            base.insert(row.key, index);
+                        }
+                    }
+                }
+            }
+            let keep: BTreeSet<usize> = base.values().copied().collect();
+            let mut index = 0usize;
+            rows.retain(|row| {
+                let keep_row = row.commit > safe_point || keep.contains(&index);
+                index += 1;
+                keep_row
+            });
+            removed += before - rows.len();
+        }
+        removed
+    }
 }
 
 impl StorageProvider for MemoryStorage {

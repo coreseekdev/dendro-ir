@@ -13,6 +13,32 @@ pub const MAGIC: [u8; 4] = [0x42, 0x43, 0xC0, 0xDE];
 pub const FORMAT_VERSION: u32 = 0;
 pub const ISA_VERSION: u32 = 0;
 
+/// Read/write compatibility window for the wire format.  Bump `current` when
+/// writing a new format and `min_read` when older files stop being readable.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct VersionPolicy {
+    pub current: u32,
+    pub min_read: u32,
+}
+
+impl VersionPolicy {
+    pub const fn new(current: u32, min_read: u32) -> Self {
+        Self { current, min_read }
+    }
+
+    /// True when this build can decode a file with `version`.
+    pub fn can_read(&self, version: u32) -> bool {
+        version >= self.min_read && version <= self.current
+    }
+
+    /// True for a readable file that predates the current writer.
+    pub fn needs_upgrade(&self, version: u32) -> bool {
+        self.can_read(version) && version < self.current
+    }
+}
+
+pub const VERSION_POLICY: VersionPolicy = VersionPolicy::new(FORMAT_VERSION, FORMAT_VERSION);
+
 use std::collections::BTreeMap;
 
 use crate::scalar::{ArithOp, CompareOp, ScalarProgram, ScalarStep, Value};

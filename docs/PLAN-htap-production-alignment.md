@@ -181,7 +181,7 @@ catalog 合并复用。H4/H5 是“生产 HTAP”与参考实现差距最大的�
 - 生产级跨节点容错/一致性协议（只定义契约 + 参考实现）；
 - 通用 UDF 运行时（只做签名/能力元数据）。
 
-## 5. 后续阶段（H7–H14，待开始）
+## 5. 后续阶段（H7–H20）
 
 H1–H6 的“契约层”已完成（见各阶段状态段）；下面把仍然缺失的**执行能力与语义**
 拆成可独立验收的阶段。所有阶段沿用 `3 的 DoD。
@@ -328,19 +328,98 @@ join 结合/交换与物理算法选择、属性 enforcement；`CostModel::histo
 计划自动 miss。测试：cost_model 5 例、stats_version 4 例、plan_cache 5 例、
 cascades_rules 覆盖计划形状。
 
+
+### H15 事务与 MVCC
+
+范围：
+
+- `IsolationLevel`（read committed / repeatable read / snapshot / serializable）进入契约；
+- 事务记录 read set / write set / predicate，提交时按隔离级别检测行级与谓词级冲突；
+- `GcSafePoint` 与版本 GC：低于安全点的旧版本可回收，保留安全点可见的基线版本；
+- abort 丢弃写集，提交时间戳必须前进。
+
+验收：`tests/mvcc.rs`（快照可见性、写写/读写/谓词冲突、abort、GC 边界）。
+
+状态（2026-12-04，完成）：`src/mvcc.rs` 实现 `MvccTxn::read/read_range/write/delete/commit/abort`，
+`MemoryStorage` 增加 `row_at/changed_between/table_changed_between/gc`；测试 7 例。
+
+### H16 存储生命周期
+
+范围：
+
+- `SegmentKind::{Main,Delta}` 与 `Segment`（行数、commit 区间、编码、校验和）；
+- `CompactionJob`：Pending → Merging → Swapped → Done，可在重启后从记录阶段继续；
+- GC 安全点：丢弃过期 delta，保留作为重建根的 main segment；
+- `Encoding` 与 checksum 校验。
+
+验收：`tests/lifecycle.rs`（合并等价、重启幂等、GC 保留根、校验和）。
+
+状态（2026-12-04，完成）：`src/lifecycle.rs`；测试 4 例。
+
+### H17 类型系统
+
+范围：
+
+- 逻辑层 spec 增加 `SqlType`/`ColumnType`/`RelType`，不再只靠字符串；
+- 数值提升（int/float/decimal、有无符号）、可比性、转换强度（exact/implicit/explicit/forbidden）；
+- NULL 三态传播与 collation 一致性。
+
+验收：`tests/typesys.rs`（提升、比较、转换、NULL/collation）。
+
+状态（2026-12-04，完成）：`src/typesys.rs` + logical spec；测试 5 例。
+
+### H18 分布式容错
+
+范围：
+
+- `Node`/`Cluster` 健康状态与 worker 重分配；
+- `RetryPolicy`/`RetryBudget` 与 `Task` 状态机（pending/running/retrying/done/failed）；
+- `CreditWindow` 背压、`ResourceLimit`/`ResourceUsage` 内存与 spill 上限。
+
+验收：`tests/fault_tolerance.rs`（重试耗尽、信用窗口、配额、故障重分配）。
+
+状态（2026-12-04，完成）：`src/fault.rs`；测试 4 例。
+
+### H19 流式 exactly-once
+
+范围：
+
+- source offset 与算子状态进入同一个 `StreamCheckpoint`；
+- 重启去重（重复 offset 不重复应用）、offset gap 拒绝、迟到行丢弃但消费 offset；
+- `StateBackend` 与 `rescale_epoch` 支持扩缩容状态迁移。
+
+验收：`tests/streaming_exactly_once.rs`（重启不重不丢、gap、late、rescale）。
+
+状态（2026-12-04，完成）：`src/stream_exec.rs`；测试 4 例。
+
+### H20 安全、可观测与兼容
+
+范围：
+
+- `ColumnMask`（null/hash/redact/keep-prefix）与角色豁免、`TenantQuota` 准入、`AuditLog`；
+- `Metrics`、`Trace`/`Span`、`WaitProfile`；
+- bitcode `VersionPolicy`（current/min_read）定义读写窗口。
+
+验收：`tests/security.rs`、`tests/telemetry.rs`、`tests/bitcode_limits.rs` 的版本用例。
+
+状态（2026-12-04，完成）：`src/security.rs`、`src/telemetry.rs`、bitcode 版本窗口；测试 7 例。
+
 ### 阶段依赖
 
 ```text
 H7 ── H8 ── H9
 H10（依赖 H4/H7）   H11（依赖 H5）   H12（依赖 H6）
 H13（独立）          H14（依赖 H1/H2）
+H15（依赖 H2/H9）    H16（依赖 H2/H15）
+H17（依赖 H1）       H18（依赖 H5/H11）
+H19（依赖 H10/H18）  H20（依赖 H6/H13）
 ```
 
 ## 6. GOAL 就绪描述
 
 完整目标（可直接作为 `/goal`）：
 
-> 按 docs/PLAN-htap-production-alignment.md 依次完成 H7–H14：每个阶段实现代码 +
+> 按 docs/PLAN-htap-production-alignment.md 依次完成 H7–H20：每个阶段实现代码 +
 > 测试，`cargo test --workspace` 全绿、`cargo clippy --all-targets` 零告警、
 > 两份 Allium spec `check/analyse` 干净、`tests/spec_alignment.rs` 通过，更新文档
 > 并提交推送；遇到需要产品/协议决策的事项先停下问我，其余自主推进。

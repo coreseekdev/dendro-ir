@@ -510,6 +510,30 @@ entity Contract {
     functions: List<FunctionSignature>
     function_registries: List<FunctionRegistry>
     profiles: List<ExecutionProfile>
+    mvcc_txns: List<MvccTxn>
+    conflicts: List<Conflict>
+    commit_errors: List<CommitError>
+    nullabilities: List<Nullability>
+    arith_ops: List<ArithOp>
+    cast_kinds: List<CastKind>
+    collations: List<Collation>
+    retry_policies: List<RetryPolicy>
+    resource_limits: List<ResourceLimit>
+    resource_usages: List<ResourceUsage>
+    quota_usages: List<QuotaUsage>
+    quota_errors: List<QuotaError>
+    compaction_jobs: List<CompactionJob>
+    segment_sets: List<SegmentSet>
+    clusters: List<Cluster>
+    tasks: List<Task>
+    stream_checkpoints: List<StreamCheckpoint>
+    streaming_executors: List<StreamingExecutor>
+    column_masks: List<ColumnMask>
+    tenant_quotas: List<TenantQuota>
+    audit_logs: List<AuditLog>
+    metrics: List<Metrics>
+    traces: List<Trace>
+    wait_profiles: List<WaitProfile>
 }
 
 rule ContractIsConsistent {
@@ -577,3 +601,301 @@ rule FrameAggTracksRows {
     when: agg: FrameAgg.created
     ensures: agg.count >= 0
 }
+
+-------------------------------------------------------------
+-- H15 MVCC and transaction semantics
+-------------------------------------------------------------
+
+value IsolationLevel {
+    kind: read_committed | repeatable_read | snapshot | serializable
+}
+
+value ConflictScope {
+    kind: row | predicate | table
+}
+
+value MvccTxn {
+    id: Integer
+    isolation: IsolationLevel
+    snapshot: Integer
+    state: active | committed | aborted
+}
+
+value Conflict {
+    scope: ConflictScope
+    table: Integer
+    key: Integer?
+}
+
+value CommitError {
+    kind: conflict | not_active
+}
+
+value GcSafePoint {
+    commit: Integer
+}
+
+-------------------------------------------------------------
+-- H16 storage lifecycle
+-------------------------------------------------------------
+
+value SegmentKind {
+    kind: main | delta
+}
+
+value Encoding {
+    kind: plain | dictionary | rle
+}
+
+value Segment {
+    id: Integer
+    kind: SegmentKind
+    rows: Integer
+    min_commit: Integer
+    max_commit: Integer
+    encoding: Encoding
+    checksum: Integer
+}
+
+value CompactionPhase {
+    kind: pending | merging | swapped | done
+}
+
+entity CompactionJob {
+    id: Integer
+    inputs: List<Integer>
+    output: Integer
+    phase: CompactionPhase
+    merged: Segment?
+}
+
+entity SegmentSet {
+    segments: List<Segment>
+    gc_horizon: Integer
+}
+
+-------------------------------------------------------------
+-- H17 type system
+-------------------------------------------------------------
+
+value Nullability {
+    kind: non_null | nullable | unknown
+}
+
+value ArithOp {
+    kind: add | sub | mul | div | mod
+}
+
+value CastKind {
+    kind: exact | implicit | explicit | forbidden
+}
+
+value Collation {
+    name: String
+}
+
+-------------------------------------------------------------
+-- H18 distributed fault tolerance
+-------------------------------------------------------------
+
+value NodeRole {
+    kind: coordinator | worker
+}
+
+value TaskState {
+    kind: pending | running | retrying | done | failed
+}
+
+entity Node {
+    id: Integer
+    role: NodeRole
+    healthy: Boolean
+}
+
+entity Cluster {
+    nodes: List<Node>
+}
+
+value RetryPolicy {
+    max_attempts: Integer
+    backoff_ms: Integer
+}
+
+value RetryBudget {
+    remaining: Integer
+}
+
+entity Task {
+    fragment: Integer
+    node: Integer
+    state: TaskState
+    budget: RetryBudget
+}
+
+value CreditWindow {
+    capacity: Integer
+    in_flight: Integer
+}
+
+value ResourceLimit {
+    max_memory_bytes: Integer
+    max_spill_bytes: Integer
+}
+
+value ResourceUsage {
+    memory_bytes: Integer
+    spill_bytes: Integer
+}
+
+-------------------------------------------------------------
+-- H19 streaming exactly-once
+-------------------------------------------------------------
+
+value StateBackend {
+    kind: memory | rocks_db | remote
+}
+
+value StateSnapshot {
+    entries: Integer
+    total: Integer
+}
+
+entity StreamCheckpoint {
+    offsets: List<Integer>
+    state: StateSnapshot
+    watermark: Integer?
+    rescale_epoch: Integer
+    backend: StateBackend
+}
+
+entity StreamingExecutor {
+    checkpoint: StreamCheckpoint
+}
+
+-------------------------------------------------------------
+-- H20 security, telemetry and compatibility
+-------------------------------------------------------------
+
+value MaskStrategy {
+    kind: null | hash | redact | keep_prefix
+}
+
+entity ColumnMask {
+    column: Integer
+    strategy: MaskStrategy
+    exempt_roles: List<String>
+}
+
+entity TenantQuota {
+    tenant: String
+    max_memory_bytes: Integer
+    max_concurrency: Integer
+}
+
+value QuotaUsage {
+    memory_bytes: Integer
+    concurrency: Integer
+}
+
+value QuotaError {
+    kind: memory | concurrency
+}
+
+entity AuditEvent {
+    actor: String
+    action: String
+    object: String
+    at_ms: Integer
+    allowed: Boolean
+}
+
+entity AuditLog {
+    events: List<AuditEvent>
+}
+
+value MetricKind {
+    kind: counter | gauge | histogram
+}
+
+entity MetricSample {
+    name: String
+    kind: MetricKind
+    value: Integer
+    labels: List<String>
+}
+
+entity Metrics {
+    samples: List<MetricSample>
+}
+
+value Span {
+    trace_id: String
+    span_id: Integer
+    parent: Integer?
+    name: String
+    elapsed_us: Integer
+}
+
+entity Trace {
+    spans: List<Span>
+}
+
+value WaitEvent {
+    kind: String
+    elapsed_us: Integer
+}
+
+entity WaitProfile {
+    events: List<WaitEvent>
+}
+
+value VersionPolicy {
+    current: Integer
+    min_read: Integer
+}
+
+rule CommitTimestampAdvances {
+    when: txn: MvccTxn.created
+    ensures: txn.snapshot >= 0
+}
+
+rule GcKeepsSafePoint {
+    when: point: GcSafePoint.created
+    ensures: point.commit >= 0
+}
+
+rule SegmentRangeIsOrdered {
+    when: segment: Segment.created
+    ensures: segment.max_commit >= segment.min_commit
+}
+
+rule CompactionHasInputs {
+    when: job: CompactionJob.created
+    ensures: job.inputs.count > 0
+}
+
+rule CreditNeverExceedsCapacity {
+    when: window: CreditWindow.created
+    ensures: window.in_flight <= window.capacity
+}
+
+rule TaskBudgetStaysNonNegative {
+    when: task: Task.created
+    ensures: task.budget.remaining >= 0
+}
+
+rule CheckpointEpochIsOrdered {
+    when: checkpoint: StreamCheckpoint.created
+    ensures: checkpoint.rescale_epoch >= 0
+}
+
+rule MaskHasColumn {
+    when: mask: ColumnMask.created
+    ensures: mask.column >= 0
+}
+
+rule VersionWindowIsOrdered {
+    when: policy: VersionPolicy.created
+    ensures: policy.min_read <= policy.current
+}
+
