@@ -199,9 +199,20 @@ pub fn ops() -> &'static [OpInfo] {
 }
 
 /// Look up an op by its fully-qualified name (`"std.filter"`).
+///
+/// The legacy `ops/*.td` registry is consulted first; `std.*` names that only
+/// exist in the tblgen source fall through to `schema_std_gen`.  This lets the
+/// merge (G1) switch consumers op by op instead of in one risky step.
 pub fn lookup_op(name: &str) -> Option<&'static OpInfo> {
-    OPS.iter().find(|op| op.name == name)
+    if let Some(op) = OPS.iter().find(|op| op.name == name) {
+        return Some(op);
+    }
+    if name.starts_with("std.") {
+        return crate::schema_std_gen::OPS.iter().find(|op| op.name == name);
+    }
+    None
 }
+
 
 /// FNV-1a hash of the `.td` sources that produced [`ops`].
 pub fn source_hash() -> u32 {

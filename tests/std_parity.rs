@@ -100,3 +100,24 @@ fn shared_ops_with_diverging_ports_are_locked() {
         "shared std ops changed port shape; reconcile cte regions instead of deleting"
     );
 }
+
+#[test]
+fn every_tblgen_std_op_resolves_through_lookup() {
+    for op in dendro_ir::schema_std_gen::OPS {
+        assert!(
+            dendro_ir::ops::lookup_op(op.name).is_some(),
+            "{} must resolve via lookup_op",
+            op.name
+        );
+    }
+}
+
+#[test]
+fn legacy_only_ops_still_resolve() {
+    for name in EXECUTION_ONLY {
+        assert!(
+            dendro_ir::ops::lookup_op(name).is_some(),
+            "{name} is still emitted by the legacy registry"
+        );
+    }
+}
