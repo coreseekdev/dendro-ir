@@ -167,3 +167,15 @@ G1 至此完成：单一 std 源 + 单一解析路径。后续若要彻底删除
 提交携带 `Change{table,key,op}` 列表（git 式 patch）。`merge_write_checked` 合并两个分支时：
 同一 `(table,key)` 且操作不同 → `TxnError::Conflict`；相同操作或不相交键 → 合并为双父提交。
 测试：`tests/txn_merge.rs`（3 例：互斥键合并、同行冲突、相同操作不冲突）。
+
+## 9. Flow 运行体 / Arrow 排序 / 去关联（2026-12-03）
+
+- **Flow 运行体**：`flow::FlowRunner` 按 exchange 依赖做拓扑排序，逐 fragment 执行；
+  输出按 router 分发——`Hash` 按键哈希拆到多个目标、`Mirror` 复制、`Single/PassThrough` 取第一个；
+  环路检测返回错误。测试 `tests/flow.rs`（5 例）。
+- **Arrow 排序/切片**：`ArrowChunk::sort` 用类型化比较 + `take` 内核物化，
+  `sort_stream` 先 `concat_batches` 做全局排序（与 Value VM 语义一致），`slice` 支持 LIMIT/OFFSET；
+  Arrow DAG 已接入 Sort。测试 `tests/arrow_sort.rs`（3 例）。
+- **子查询去关联**：`cascades_rules::DecorrelateExists` 把 `Filter(exists|in_subquery)`
+  改写为 `SemiJoin(outer, subquery)`（payload 标记 `decorrelated`），`with_decorrelation()` 组合使用；
+  悬空的子查询 group 报错。测试 `tests/decorrelation.rs`（4 例）。

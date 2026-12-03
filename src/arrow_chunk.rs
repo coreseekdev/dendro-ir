@@ -11,8 +11,11 @@ use std::sync::Arc;
 use arrow_array::{
     Array, ArrayRef, BooleanArray, Float64Array, Int64Array, NullArray, RecordBatch, StringArray,
 };
+use arrow_array::UInt32Array;
 use arrow_schema::{DataType, Field, Schema};
+use arrow_select::concat::concat_batches;
 use arrow_select::filter::filter_record_batch;
+use arrow_select::take::take;
 
 use crate::scalar::{CompareOp, CompiledFilter, ScalarProgram, Value};
 use crate::vm::Chunk;
@@ -25,6 +28,77 @@ impl ArrowChunk {
     pub fn filter_program(&self, program: &ScalarProgram) -> Option<Result<Self, String>> {
         let compiled = program.compile_filter()?;
         Some(self.filter_compiled(&compiled))
+    }
+
+    /// Columnar sort by the given keys; the comparator reads typed arrays, not
+    /// `Value`s, and materialisation goes through the `take` kernel.
+    pub fn sort(&self, keys: &[crate::memo::SortKey]) -> Result<Self, String> {
+        if keys.is_empty() {
+            return Ok(self.clone());
+        }
+        let rows = self.batch.num_rows();
+        let mut order: Vec<u32> = match self.selection() {
+            Some(selection) => selection.to_vec(),
+            None => (0..rows as u32).collect(),
+        };
+        let mut error: Option<String> = None;
+        order.sort_by(|left, right| {
+            if error.is_some() {
+                return std::cmp::Ordering::Equal;
+            }
+            match compare_rows(&self.batch, *left as usize, *right as usize, keys) {
+                Ok(ordering) => ordering,
+                Err(message) => {
+                    error = Some(message);
+                    std::cmp::Ordering::Equal
+                }
+            }
+        });
+        if let Some(message) = error {
+            return Err(message);
+        }
+        let indices = UInt32Array::from(order);
+        let columns: Vec<ArrayRef> = self
+            .batch
+            .columns()
+            .iter()
+            .map(|column| take(column.as_ref(), &indices, None))
+            .collect::<Result<_, _>>()
+            .map_err(|error| format!("arrow chunk: sort: {error}"))?;
+        let batch = RecordBatch::try_new(self.batch.schema(), columns)
+            .map_err(|error| format!("arrow chunk: sort: {error}"))?;
+        ArrowChunk::new(batch, None)
+    }
+
+    /// Sort a whole stream: chunks are concatenated first so the result is a
+    /// single globally ordered batch, matching the Value VM.
+    pub fn sort_stream(
+        chunks: &[ArrowChunk],
+        keys: &[crate::memo::SortKey],
+    ) -> Result<Self, String> {
+        match chunks {
+            [] => Err("arrow chunk: cannot sort an empty stream".to_string()),
+            [only] => only.sort(keys),
+            _ => {
+                let batches: Vec<RecordBatch> = chunks.iter().map(|c| c.batch.clone()).collect();
+                let schema = batches[0].schema();
+                let merged = concat_batches(&schema, &batches)
+                    .map_err(|error| format!("arrow chunk: concat: {error}"))?;
+                ArrowChunk::new(merged, None)?.sort(keys)
+            }
+        }
+    }
+
+    /// Row-wise slice, used by LIMIT/OFFSET over a columnar chunk.
+    pub fn slice(&self, offset: usize, length: usize) -> Result<Self, String> {
+        let rows = self.batch.num_rows();
+        if offset >= rows {
+            let batch = self.batch.slice(0, 0);
+            return ArrowChunk::new(batch, None);
+        }
+        let length = length.min(rows - offset);
+        let batch = self.batch.slice(offset, length);
+        ArrowChunk::new(batch, None)
     }
 
     fn filter_compiled(&self, filter: &CompiledFilter) -> Result<Self, String> {
@@ -144,6 +218,77 @@ fn build_mask(array: &ArrayRef, filter: &CompiledFilter) -> Result<BooleanArray,
         array.data_type(),
         filter.constant
     ))
+}
+
+enum SortValue {
+    Null,
+    Int(i64),
+    Float(f64),
+    Text(String),
+    Bool(bool),
+}
+
+fn sort_value(array: &ArrayRef, row: usize) -> SortValue {
+    if array.is_null(row) {
+        return SortValue::Null;
+    }
+    if let Some(values) = array.as_any().downcast_ref::<Int64Array>() {
+        return SortValue::Int(values.value(row));
+    }
+    if let Some(values) = array.as_any().downcast_ref::<Float64Array>() {
+        return SortValue::Float(values.value(row));
+    }
+    if let Some(values) = array.as_any().downcast_ref::<StringArray>() {
+        return SortValue::Text(values.value(row).to_string());
+    }
+    if let Some(values) = array.as_any().downcast_ref::<BooleanArray>() {
+        return SortValue::Bool(values.value(row));
+    }
+    SortValue::Null
+}
+
+fn compare_rows(
+    batch: &RecordBatch,
+    left: usize,
+    right: usize,
+    keys: &[crate::memo::SortKey],
+) -> Result<std::cmp::Ordering, String> {
+    for key in keys {
+        let array = batch.column(key.column as usize);
+        let left_value = sort_value(array, left);
+        let right_value = sort_value(array, right);
+        let ordering = match (&left_value, &right_value) {
+            (SortValue::Null, SortValue::Null) => std::cmp::Ordering::Equal,
+            (SortValue::Null, _) => {
+                if key.nulls_first {
+                    std::cmp::Ordering::Less
+                } else {
+                    std::cmp::Ordering::Greater
+                }
+            }
+            (_, SortValue::Null) => {
+                if key.nulls_first {
+                    std::cmp::Ordering::Greater
+                } else {
+                    std::cmp::Ordering::Less
+                }
+            }
+            (SortValue::Int(a), SortValue::Int(b)) => a.cmp(b),
+            (SortValue::Float(a), SortValue::Float(b)) => a.total_cmp(b),
+            (SortValue::Text(a), SortValue::Text(b)) => a.cmp(b),
+            (SortValue::Bool(a), SortValue::Bool(b)) => a.cmp(b),
+            _ => return Err("arrow chunk: sort keys have mixed types".to_string()),
+        };
+        let ordering = if key.descending {
+            ordering.reverse()
+        } else {
+            ordering
+        };
+        if ordering != std::cmp::Ordering::Equal {
+            return Ok(ordering);
+        }
+    }
+    Ok(std::cmp::Ordering::Equal)
 }
 
 #[derive(Clone, Debug)]

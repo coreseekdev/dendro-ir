@@ -298,6 +298,72 @@ pub fn with_pruning() -> Cascades {
     cascades
 }
 
+/// Rewrite `Filter(exists subquery)` into `SemiJoin(outer, subquery)`.
+///
+/// Payload convention: a logical filter carries `exists` (subquery group id)
+/// or `in_subquery` (same).  The rule adds the semi-join alternative to the
+/// same group instead of executing the subquery per row.
+pub struct DecorrelateExists;
+
+impl Rule for DecorrelateExists {
+    fn name(&self) -> &str {
+        "decorrelate-exists"
+    }
+
+    fn kind(&self) -> RuleKind {
+        RuleKind::Normalize
+    }
+
+    fn apply(&self, memo: &mut Memo, group: GroupId) -> Result<Vec<GroupId>, String> {
+        let filter = memo.group(group).exprs.iter().copied().find(|expr| {
+            let expression = memo.expr(*expr);
+            !expression.physical
+                && expression.op == OpKind::Filter
+                && (expression.payload.contains_key("exists")
+                    || expression.payload.contains_key("in_subquery"))
+        });
+        let Some(filter) = filter else {
+            return Ok(Vec::new());
+        };
+        let payload = memo.expr(filter).payload.clone();
+        let subquery = payload
+            .get("exists")
+            .or_else(|| payload.get("in_subquery"))
+            .ok_or_else(|| "decorrelate: missing subquery group".to_string())?
+            .parse::<u32>()
+            .map_err(|error| format!("decorrelate: bad subquery group: {error}"))?;
+        let subquery = GroupId(subquery);
+        if subquery.0 as usize >= memo.group_count() {
+            return Err(format!("decorrelate: missing group {subquery:?}"));
+        }
+        let children = memo.expr(filter).children.clone();
+        let Some(&outer) = children.first() else {
+            return Err("decorrelate: filter has no input".to_string());
+        };
+        let already = memo.group(group).exprs.iter().any(|expr| {
+            let expression = memo.expr(*expr);
+            expression.op == OpKind::SemiJoin
+                && expression.children == vec![outer, subquery]
+        });
+        if already {
+            return Ok(Vec::new());
+        }
+        memo.add_expr(
+            group,
+            MemoExpr::logical(OpKind::SemiJoin, vec![outer, subquery])
+                .with_payload("decorrelated", "exists"),
+        );
+        Ok(vec![outer, subquery])
+    }
+}
+
+/// Default rules plus decorrelation and the relational implementations.
+pub fn with_decorrelation() -> Cascades {
+    let mut cascades = with_relational_rules();
+    cascades.add_rule(DecorrelateExists);
+    cascades
+}
+
 /// Property-driven enforcer: if a group contains a requirement that no physical
 /// alternative satisfies, create a new group with a Sort/Exchange enforcer.
 pub struct EnforceProperties {

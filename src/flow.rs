@@ -1,12 +1,17 @@
-//! Flow-level scheduling.
+//! Flow-level scheduling and execution.
 //!
 //! A fragment plan says which fragment produces data and which consumes it; a
 //! flow says *how* it moves (router + stream) and, when a schedule is known,
-//! which nodes are on each end.  This is the layer a DistSQL-style runner needs
-//! before it can open transports per exchange.
+//! which nodes are on each end.  `FlowRunner` then executes fragments in
+//! dependency order and moves chunks along those flows.
 
+use std::collections::{BTreeMap, VecDeque};
+
+use crate::arrow_chunk::ArrowChunk;
 use crate::exec_plan::{ExchangeKind, ExecutionPlan, FragmentId, OperatorId};
+use crate::scalar::Value;
 use crate::schedule::{NodeId, Schedule};
+use crate::vm::Chunk;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum FlowRouter {
@@ -92,4 +97,202 @@ pub fn plan_flows_with_schedule(
         }
     }
     Ok(flows)
+}
+
+/// Identifies one in-flight flow payload.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct FlowKey {
+    pub source_fragment: FragmentId,
+    pub source_operator: OperatorId,
+    pub target_fragment: FragmentId,
+    pub target_operator: OperatorId,
+}
+
+/// Executes fragments in dependency order and moves chunks along flows.
+#[derive(Debug, Default)]
+pub struct FlowRunner {
+    queues: BTreeMap<FlowKey, VecDeque<Vec<ArrowChunk>>>,
+}
+
+impl FlowRunner {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn pending(&self) -> usize {
+        self.queues.values().map(VecDeque::len).sum()
+    }
+
+    /// Run every fragment once, in dependency order.
+    ///
+    /// `execute` receives the fragment id and the chunks routed to it, and
+    /// returns that fragment output.  Outputs are then routed along the
+    /// fragment exchange flows (Hash splits rows by key, Mirror copies).
+    pub fn run<F>(
+        &mut self,
+        plan: &ExecutionPlan,
+        schedule: Option<&Schedule>,
+        mut execute: F,
+    ) -> Result<BTreeMap<FragmentId, Vec<ArrowChunk>>, String>
+    where
+        F: FnMut(FragmentId, Vec<ArrowChunk>) -> Result<Vec<ArrowChunk>, String>,
+    {
+        let flows = plan_flows_with_schedule(plan, schedule)?;
+        let order = fragment_order(plan, &flows)?;
+        let mut outputs: BTreeMap<FragmentId, Vec<ArrowChunk>> = BTreeMap::new();
+
+        for fragment in order {
+            let inputs = self.take_inputs(fragment);
+            let output = execute(fragment, inputs)?;
+            let outgoing: Vec<&FlowSpec> = flows
+                .iter()
+                .filter(|flow| flow.source_fragment == fragment)
+                .collect();
+            if !outgoing.is_empty() {
+                self.route(&output, &outgoing)?;
+            }
+            outputs.insert(fragment, output);
+        }
+        Ok(outputs)
+    }
+
+    fn take_inputs(&mut self, fragment: FragmentId) -> Vec<ArrowChunk> {
+        let keys: Vec<FlowKey> = self
+            .queues
+            .keys()
+            .filter(|key| key.target_fragment == fragment)
+            .copied()
+            .collect();
+        let mut inputs = Vec::new();
+        for key in keys {
+            if let Some(queue) = self.queues.get_mut(&key) {
+                if let Some(chunks) = queue.pop_front() {
+                    inputs.extend(chunks);
+                }
+            }
+        }
+        inputs
+    }
+
+    fn route(&mut self, chunks: &[ArrowChunk], outgoing: &[&FlowSpec]) -> Result<(), String> {
+        let router = outgoing[0].router.clone();
+        let buckets = match router {
+            FlowRouter::Hash(keys) => split_by_hash(chunks, &keys, outgoing.len())?,
+            FlowRouter::Mirror => vec![chunks.to_vec(); outgoing.len()],
+            FlowRouter::Single | FlowRouter::PassThrough => {
+                let mut buckets = vec![Vec::new(); outgoing.len()];
+                buckets[0] = chunks.to_vec();
+                buckets
+            }
+        };
+        for (flow, bucket) in outgoing.iter().zip(buckets) {
+            let key = FlowKey {
+                source_fragment: flow.source_fragment,
+                source_operator: flow.source_operator,
+                target_fragment: flow.target_fragment,
+                target_operator: flow.target_operator,
+            };
+            self.queues.entry(key).or_default().push_back(bucket);
+        }
+        Ok(())
+    }
+}
+
+fn value_hash(value: &Value) -> u64 {
+    match value {
+        Value::Null => 0,
+        Value::Bool(value) => u64::from(*value),
+        Value::Int(value) => *value as u64,
+        Value::Float(value) => value.to_bits(),
+        Value::Text(value) => {
+            let mut hash = 0u64;
+            for byte in value.bytes() {
+                hash = hash.wrapping_mul(31).wrapping_add(u64::from(byte));
+            }
+            hash
+        }
+    }
+}
+
+/// Split rows across `buckets` by hashing the key columns.
+fn split_by_hash(
+    chunks: &[ArrowChunk],
+    keys: &[u32],
+    buckets: usize,
+) -> Result<Vec<Vec<ArrowChunk>>, String> {
+    if buckets == 0 {
+        return Ok(Vec::new());
+    }
+    let mut rows: Vec<Vec<Vec<Value>>> = vec![Vec::new(); buckets];
+    let mut width = 0usize;
+    for chunk in chunks {
+        let values = chunk.to_value_chunk()?;
+        width = width.max(values.column_count());
+        for index in 0..values.len() {
+            let row = values
+                .row(index)
+                .ok_or_else(|| "flow: row out of range".to_string())?;
+            let mut hash = 0u64;
+            for key in keys {
+                hash = hash
+                    .wrapping_mul(31)
+                    .wrapping_add(value_hash(row.get(*key as usize).unwrap_or(&Value::Null)));
+            }
+            rows[(hash as usize) % buckets].push(row);
+        }
+    }
+
+    let mut out = Vec::with_capacity(buckets);
+    for bucket in rows {
+        if bucket.is_empty() {
+            out.push(Vec::new());
+            continue;
+        }
+        let mut columns: Vec<Vec<Value>> = vec![Vec::with_capacity(bucket.len()); width];
+        for row in bucket {
+            for (index, column) in columns.iter_mut().enumerate() {
+                column.push(row.get(index).cloned().unwrap_or(Value::Null));
+            }
+        }
+        out.push(vec![ArrowChunk::from_value_chunk(&Chunk::new(columns)?)?]);
+    }
+    Ok(out)
+}
+
+fn fragment_order(plan: &ExecutionPlan, flows: &[FlowSpec]) -> Result<Vec<FragmentId>, String> {
+    let mut dependencies: BTreeMap<FragmentId, Vec<FragmentId>> = BTreeMap::new();
+    let mut total = 0usize;
+    for fragment in &plan.fragments {
+        dependencies.entry(fragment.id).or_default();
+        total += 1;
+    }
+    for flow in flows {
+        dependencies
+            .entry(flow.target_fragment)
+            .or_default()
+            .push(flow.source_fragment);
+    }
+    let mut order = Vec::with_capacity(total);
+    let mut ready: Vec<FragmentId> = dependencies
+        .iter()
+        .filter(|(_, deps)| deps.is_empty())
+        .map(|(id, _)| *id)
+        .collect();
+    while let Some(fragment) = ready.pop() {
+        order.push(fragment);
+        let mut newly_ready = Vec::new();
+        for (id, deps) in dependencies.iter_mut() {
+            if deps.contains(&fragment) {
+                deps.retain(|dep| *dep != fragment);
+                if deps.is_empty() && !order.contains(id) {
+                    newly_ready.push(*id);
+                }
+            }
+        }
+        ready.extend(newly_ready);
+    }
+    if order.len() != total {
+        return Err("flow: exchange graph has a cycle".to_string());
+    }
+    Ok(order)
 }

@@ -1547,6 +1547,14 @@ pub trait ArrowRuntime {
     ) -> Result<Vec<crate::arrow_chunk::ArrowChunk>, VmError> {
         Err("arrow vm: runtime does not implement aggregate".to_string())
     }
+
+    fn window(
+        &mut self,
+        _operator: &Operator,
+        _input: Vec<crate::arrow_chunk::ArrowChunk>,
+    ) -> Result<Vec<crate::arrow_chunk::ArrowChunk>, VmError> {
+        Err("arrow vm: runtime does not implement window".to_string())
+    }
 }
 
 #[derive(Default)]
@@ -1760,6 +1768,23 @@ fn eval_operator_arrow(
         ExecOp::Aggregate { .. } => {
             let input = single_input_arrow(plan, fragment, operator, runtime, cache, max_batches)?;
             runtime.aggregate(operator, input)?
+        }
+        ExecOp::Sort => {
+            let input = single_input_arrow(plan, fragment, operator, runtime, cache, max_batches)?;
+            let keys = operator
+                .properties
+                .as_ref()
+                .map(|properties| properties.ordering.clone())
+                .unwrap_or_default();
+            if input.is_empty() {
+                Vec::new()
+            } else {
+                vec![crate::arrow_chunk::ArrowChunk::sort_stream(&input, &keys)?]
+            }
+        }
+        ExecOp::Window => {
+            let input = single_input_arrow(plan, fragment, operator, runtime, cache, max_batches)?;
+            runtime.window(operator, input)?
         }
         ExecOp::Exchange(_) => {
             let mut out = Vec::new();

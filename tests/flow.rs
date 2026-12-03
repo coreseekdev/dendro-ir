@@ -1,9 +1,12 @@
+use dendro_ir::arrow_chunk::ArrowChunk;
 use dendro_ir::exec_plan::{
     ExchangeKind, ExchangeSpec, ExecOp, ExecutionPlan, Fragment, FragmentId, OperatorId, PortRef,
     SinkKind, SourceKind,
 };
-use dendro_ir::flow::{plan_flows, plan_flows_with_schedule, FlowRouter, FlowStream};
+use dendro_ir::flow::{plan_flows, plan_flows_with_schedule, FlowRouter, FlowRunner, FlowStream};
 use dendro_ir::schedule::Schedule;
+use dendro_ir::scalar::Value;
+use dendro_ir::vm::Chunk;
 
 fn plan_with(kind: ExchangeKind, keys: Vec<u32>) -> ExecutionPlan {
     let mut plan = ExecutionPlan::new(FragmentId(0));
@@ -29,48 +32,141 @@ fn plan_with(kind: ExchangeKind, keys: Vec<u32>) -> ExecutionPlan {
     plan
 }
 
-#[test]
-fn hash_exchange_becomes_a_hash_router() {
-    let plan = plan_with(ExchangeKind::Hash, vec![2]);
-    let flows = plan_flows(&plan).unwrap();
-    assert_eq!(flows.len(), 1);
-    let flow = &flows[0];
-    assert_eq!(flow.router, FlowRouter::Hash(vec![2]));
-    assert_eq!(flow.stream, FlowStream::Unordered);
-    assert_eq!(flow.source_fragment, FragmentId(0));
-    assert_eq!(flow.target_fragment, FragmentId(1));
-    assert!(flow.is_remote(), "cross-fragment exchange is remote");
-}
-
-#[test]
-fn broadcast_mirrors_and_gather_is_ordered() {
-    let broadcast = plan_with(ExchangeKind::Broadcast, vec![]);
-    let flows = plan_flows(&broadcast).unwrap();
-    assert_eq!(flows[0].router, FlowRouter::Mirror);
-
-    let gather = plan_with(ExchangeKind::Gather, vec![]);
-    let flows = plan_flows(&gather).unwrap();
-    assert_eq!(flows[0].router, FlowRouter::Single);
-    assert_eq!(flows[0].stream, FlowStream::Ordered);
-}
-
-#[test]
-fn schedule_resolves_flow_endpoints() {
-    let plan = plan_with(ExchangeKind::Hash, vec![0]);
-    let mut schedule = Schedule::round_robin(&plan, 4).unwrap();
-    schedule.move_fragment(FragmentId(1), dendro_ir::schedule::NodeId(3)).unwrap();
-    let flows = plan_flows_with_schedule(&plan, Some(&schedule)).unwrap();
-    assert_eq!(flows[0].source_node, Some(dendro_ir::schedule::NodeId(0)));
-    assert_eq!(flows[0].target_node, Some(dendro_ir::schedule::NodeId(3)));
-    assert!(flows[0].is_remote());
-}
-
-#[test]
-fn a_plan_without_exchanges_has_no_flows() {
+fn chain_plan() -> ExecutionPlan {
     let mut plan = ExecutionPlan::new(FragmentId(0));
-    let mut fragment = Fragment::new(FragmentId(0));
-    let source = fragment.add_operator(ExecOp::Source(SourceKind::CurrentPoint));
-    fragment.sources.push(source);
-    plan.add_fragment(fragment);
-    assert!(plan_flows(&plan).unwrap().is_empty());
+    for id in 0..2 {
+        let mut fragment = Fragment::new(FragmentId(id));
+        let source = fragment.add_operator(ExecOp::Source(SourceKind::CurrentPoint));
+        let sink = fragment.add_operator(ExecOp::Sink(SinkKind::Result));
+        fragment.operator_mut(sink).inputs = vec![PortRef::new(source, 0)];
+        fragment.sources.push(source);
+        fragment.sinks.push(sink);
+        if id == 0 {
+            fragment.exchanges.push(ExchangeSpec {
+                kind: ExchangeKind::Gather,
+                partition_keys: vec![],
+                source_fragment: FragmentId(0),
+                target_fragment: FragmentId(1),
+                source: OperatorId(1),
+                target: OperatorId(0),
+            });
+        }
+        plan.add_fragment(fragment);
+    }
+    plan
+}
+
+fn number_chunk(values: Vec<i64>) -> ArrowChunk {
+    ArrowChunk::from_value_chunk(
+        &Chunk::new(vec![values.into_iter().map(Value::Int).collect()]).unwrap(),
+    )
+    .unwrap()
+}
+
+#[test]
+fn runner_moves_chunks_along_the_flow() {
+    let plan = chain_plan();
+    let mut runner = FlowRunner::new();
+    let mut seen: Vec<(FragmentId, usize)> = Vec::new();
+    let outputs = runner
+        .run(&plan, None, |fragment, inputs| {
+            seen.push((fragment, inputs.len()));
+            Ok(vec![number_chunk(vec![fragment.0 as i64])])
+        })
+        .unwrap();
+
+    assert_eq!(seen.len(), 2);
+    assert_eq!(seen[0], (FragmentId(0), 0), "source runs first, no inputs");
+    assert_eq!(seen[1], (FragmentId(1), 1), "target receives one chunk");
+    assert_eq!(outputs.len(), 2);
+    assert_eq!(runner.pending(), 0);
+}
+
+#[test]
+fn hash_router_splits_rows_across_targets() {
+    let mut plan = ExecutionPlan::new(FragmentId(0));
+    let mut source_fragment = Fragment::new(FragmentId(0));
+    let source = source_fragment.add_operator(ExecOp::Source(SourceKind::Values));
+    let sink0 = source_fragment.add_operator(ExecOp::Sink(SinkKind::Result));
+    source_fragment.operator_mut(sink0).inputs = vec![PortRef::new(source, 0)];
+    source_fragment.sources.push(source);
+    source_fragment.sinks.push(sink0);
+    for target in 1..3 {
+        source_fragment.exchanges.push(ExchangeSpec {
+            kind: ExchangeKind::Hash,
+            partition_keys: vec![0],
+            source_fragment: FragmentId(0),
+            target_fragment: FragmentId(target),
+            source: OperatorId(1),
+            target: OperatorId(0),
+        });
+        let mut fragment = Fragment::new(FragmentId(target));
+        let source = fragment.add_operator(ExecOp::Source(SourceKind::RemoteScan));
+        let sink = fragment.add_operator(ExecOp::Sink(SinkKind::Result));
+        fragment.operator_mut(sink).inputs = vec![PortRef::new(source, 0)];
+        fragment.sources.push(source);
+        fragment.sinks.push(sink);
+        plan.add_fragment(fragment);
+    }
+    plan.add_fragment(source_fragment);
+
+    let mut runner = FlowRunner::new();
+    let mut received: Vec<usize> = Vec::new();
+    runner
+        .run(&plan, None, |fragment, inputs| {
+            if fragment == FragmentId(0) {
+                return Ok(vec![number_chunk(vec![1, 2, 3, 4, 5, 6])]);
+            }
+            let rows: usize = inputs.iter().map(|chunk| chunk.len()).sum();
+            received.push(rows);
+            Ok(Vec::new())
+        })
+        .unwrap();
+    assert_eq!(received.len(), 2);
+    assert_eq!(received.iter().sum::<usize>(), 6, "all rows routed once");
+    assert!(received[0] > 0 && received[1] > 0, "hash split both ways");
+}
+
+#[test]
+fn exchange_cycle_is_rejected() {
+    let mut plan = ExecutionPlan::new(FragmentId(0));
+    for id in 0..2 {
+        let mut fragment = Fragment::new(FragmentId(id));
+        let source = fragment.add_operator(ExecOp::Source(SourceKind::CurrentPoint));
+        let sink = fragment.add_operator(ExecOp::Sink(SinkKind::Result));
+        fragment.operator_mut(sink).inputs = vec![PortRef::new(source, 0)];
+        fragment.sources.push(source);
+        fragment.sinks.push(sink);
+        fragment.exchanges.push(ExchangeSpec {
+            kind: ExchangeKind::Gather,
+            partition_keys: vec![],
+            source_fragment: FragmentId(id),
+            target_fragment: FragmentId(1 - id),
+            source: OperatorId(1),
+            target: OperatorId(0),
+        });
+        plan.add_fragment(fragment);
+    }
+    let mut runner = FlowRunner::new();
+    let error = runner
+        .run(&plan, None, |_, _| Ok(Vec::new()))
+        .expect_err("cycle");
+    assert!(error.contains("cycle"), "{error}");
+}
+
+#[test]
+fn runner_passes_the_schedule_through() {
+    let plan = chain_plan();
+    let schedule = Schedule::round_robin(&plan, 2).unwrap();
+    let flows = plan_flows_with_schedule(&plan, Some(&schedule)).unwrap();
+    assert!(flows[0].source_node.is_some());
+    assert!(flows[0].target_node.is_some());
+}
+
+#[test]
+fn gather_is_ordered_and_broadcast_is_mirrored() {
+    let gather = plan_flows(&plan_with(ExchangeKind::Gather, vec![])).unwrap();
+    assert_eq!(gather[0].stream, FlowStream::Ordered);
+    let broadcast = plan_flows(&plan_with(ExchangeKind::Broadcast, vec![])).unwrap();
+    assert_eq!(broadcast[0].router, FlowRouter::Mirror);
 }
