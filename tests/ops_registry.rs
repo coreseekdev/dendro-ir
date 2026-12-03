@@ -83,9 +83,14 @@ fn registry_covers_p1c2_expression_ops() {
         );
         assert_eq!(OpInfo::arity(info.results), (1, 1), "{name}");
         for port in info.results {
-            let scalar = Constraint::AnyOf(&[Constraint::Expr, Constraint::Bool]);
+            let legacy = Constraint::AnyOf(&[Constraint::Expr, Constraint::Bool]);
+            let migrated = Constraint::AnyOf(&[Constraint::Scalar, Constraint::Bool]);
             assert!(
-                port.constraint == Constraint::Bool || port.constraint == scalar,
+                port.constraint == Constraint::Bool
+                    || port.constraint == Constraint::Scalar
+                    || port.constraint == Constraint::Expr
+                    || port.constraint == legacy
+                    || port.constraint == migrated,
                 "{name} result port `{}` is not scalar: {:?}",
                 port.name,
                 port.constraint
@@ -147,7 +152,7 @@ fn verifier_rejects_unregistered_op() {
     assert!(
         errors.iter().any(|error| {
             error.message.contains("std.not_registered")
-                && error.message.contains("not registered in ops/*.td")
+                && error.message.contains("not registered")
         }),
         "missing registration diagnostic: {errors:?}"
     );

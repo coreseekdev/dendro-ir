@@ -8,7 +8,7 @@
 //!   cargo run -p dendro-ir --bin regen-ops -- --ops-dir DIR --out FILE
 //!
 //! The DSL is intentionally smaller than TableGen: no inheritance, no
-//! multiclass, no `let` overrides.  See `ops/std.td` for the grammar.
+//! multiclass, no `let` overrides.  See `ops/constraints.td` for the grammar.
 //! `assemblyFormat` is preserved verbatim; P1c does not generate parsers.
 //!
 //! Determinism: ops are emitted sorted by name and the generated header embeds

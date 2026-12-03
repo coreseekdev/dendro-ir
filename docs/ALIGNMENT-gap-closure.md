@@ -77,5 +77,10 @@
   仅保留 tblgen 的 `(name 属性 + body region)`；结果类型在迁移期接受 `!plan`/`!rel`；
   `tests/cte_region.rs` 验证 region 形态通过、operand 形态被拒，`std_parity` 形状差异清零。
 
-G1 收尾仍需：迁移 `binary/column/const/unary` 的最后一个使用方、让 `lookup_op` 只读 `schema_std_gen`、
-删除 `ops/std.td`。
+- G1 收尾（2，完成）：4 个旧表达式 op 已作为 legacy 定义迁入 tblgen；`std.*` 的全部 48 个 op
+  只在 `tools/tblgen/std.td` 定义；`ops/std.td` 删除，其约束声明移到 `ops/constraints.td`，
+  `ops/*.td` 只剩 mysql/pg/sqlite 6 个方言 op；`lookup_op` 对 `std.*` 一律读 `schema_std_gen`。
+  迁移期让关系端口接受 `!plan`/`!rel`、表达式端口接受 `Expr`/`Scalar`，旧模块继续可校验。
+
+G1 至此完成：单一 std 源 + 单一解析路径。后续若要彻底删除 legacy 表达式 op，只需等
+`dendro-sql` 的 bridge 停止发射它们。

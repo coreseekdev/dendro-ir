@@ -16,7 +16,8 @@ class Std_Op<string mnemonic, list<Trait> traits = []>
 
 class Std_RelOp<string mnemonic, list<Trait> traits = []>
     : Std_Op<mnemonic, [Pure] # traits> {
-  let results = (outs Rel:$result);
+  // Transitional: legacy modules still use !plan; new lowering emits !rel.
+  let results = (outs AnyOf<[Plan, Rel]>:$result);
 }
 
 // ---------------------------------------------------------------------------
@@ -48,63 +49,63 @@ def Values : Std_RelOp<"values"> {
 def Scan : Std_RelOp<"scan"> {
   // as_of/branch are part of the scan contract: a plan never reads "latest"
   // implicitly, so a cached or replicated plan stays reproducible.
-  let arguments = (ins Table:$table, StrAttr:$as_of, StrAttr:$branch);
+  let arguments = (ins Optional<Table>:$table, StrAttr:$as_of, StrAttr:$branch);
   let assemblyFormat = "$table attr-dict `:` type($result)";
 }
 
 def Field : Std_Op<"field", [Pure]> {
   // D2: a field is addressed by stable ColId, never by name or ordinal.
-  let arguments = (ins Rel:$input, ColIdAttr:$col, StrAttr:$name);
+  let arguments = (ins AnyOf<[Plan, Rel]>:$input, ColIdAttr:$col, StrAttr:$name);
   let results = (outs Scalar:$result);
   let assemblyFormat = "$input `,` $col attr-dict `:` type($result)";
 }
 
 def Filter : Std_RelOp<"filter"> {
-  let arguments = (ins Rel:$input, Bool:$pred);
+  let arguments = (ins AnyOf<[Plan, Rel]>:$input, Bool:$pred);
   let assemblyFormat = "$input `,` $pred attr-dict `:` type($result)";
 }
 
 def Project : Std_RelOp<"project"> {
-  let arguments = (ins Rel:$input, Variadic<Scalar>:$exprs,
+  let arguments = (ins AnyOf<[Plan, Rel]>:$input, Variadic<Scalar>:$exprs,
                     ListAttr<StrAttr>:$names, BoolAttr:$wildcard);
   let assemblyFormat = "$input `,` $exprs attr-dict `:` type($result)";
 }
 
 def Join : Std_RelOp<"join"> {
-  let arguments = (ins Rel:$left, Rel:$right, Bool:$on, StrAttr:$kind);
+  let arguments = (ins AnyOf<[Plan, Rel]>:$left, AnyOf<[Plan, Rel]>:$right, Bool:$on, StrAttr:$kind);
   let assemblyFormat = "$left `,` $right `,` $on attr-dict `:` type($result)";
 }
 
 def Aggregate : Std_RelOp<"aggregate"> {
-  let arguments = (ins Rel:$input, Variadic<Scalar>:$exprs,
+  let arguments = (ins AnyOf<[Plan, Rel]>:$input, Variadic<Scalar>:$exprs,
                     I64Attr:$keys_len, ListAttr<AggSpec>:$aggs);
   let assemblyFormat = "$input `,` $exprs attr-dict `:` type($result)";
 }
 
 def Window : Std_RelOp<"window"> {
-  let arguments = (ins Rel:$input, Variadic<Scalar>:$exprs,
+  let arguments = (ins AnyOf<[Plan, Rel]>:$input, Variadic<Scalar>:$exprs,
                     ListAttr<WindowSpec>:$calls);
   let assemblyFormat = "$input `,` $exprs attr-dict `:` type($result)";
 }
 
 def Distinct : Std_RelOp<"distinct"> {
-  let arguments = (ins Rel:$input);
+  let arguments = (ins AnyOf<[Plan, Rel]>:$input);
   let assemblyFormat = "$input attr-dict `:` type($result)";
 }
 
 def Sort : Std_RelOp<"sort"> {
-  let arguments = (ins Rel:$input, Variadic<Scalar>:$keys,
+  let arguments = (ins AnyOf<[Plan, Rel]>:$input, Variadic<Scalar>:$keys,
                     ListAttr<BoolAttr>:$asc);
   let assemblyFormat = "$input `,` $keys attr-dict `:` type($result)";
 }
 
 def Limit : Std_RelOp<"limit"> {
-  let arguments = (ins Rel:$input, I64Attr:$limit, I64Attr:$offset);
+  let arguments = (ins AnyOf<[Plan, Rel]>:$input, I64Attr:$limit, I64Attr:$offset);
   let assemblyFormat = "$input attr-dict `:` type($result)";
 }
 
 def SetOp : Std_RelOp<"setop"> {
-  let arguments = (ins Rel:$left, Rel:$right, StrAttr:$kind);
+  let arguments = (ins AnyOf<[Plan, Rel]>:$left, AnyOf<[Plan, Rel]>:$right, StrAttr:$kind);
   let assemblyFormat = "$left `,` $right attr-dict `:` type($result)";
 }
 
@@ -117,15 +118,15 @@ def Cte : Std_Op<"cte", [Pure, Region]> {
 }
 
 def Subquery : Std_Op<"subquery", [Pure, Region]> {
-  let arguments = (ins Rel:$outer);
+  let arguments = (ins AnyOf<[Plan, Rel]>:$outer);
   let regions = (region AnyRegion:$body);
-  let results = (outs Rel:$result);
+  let results = (outs AnyOf<[Plan, Rel]>:$result);
 }
 
 def RecursiveCte : Std_Op<"recursive_cte", [Pure, Region]> {
-  let arguments = (ins Rel:$base, StrAttr:$name);
+  let arguments = (ins AnyOf<[Plan, Rel]>:$base, StrAttr:$name);
   let regions = (region AnyRegion:$step);
-  let results = (outs Rel:$result);
+  let results = (outs AnyOf<[Plan, Rel]>:$result);
 }
 
 // ---------------------------------------------------------------------------
@@ -222,12 +223,12 @@ def Like : Std_Op<"like", [Pure]> {
 // ---------------------------------------------------------------------------
 
 def Insert : Std_Op<"insert", [Effectful]> {
-  let arguments = (ins Table:$table, Rel:$input);
+  let arguments = (ins Table:$table, AnyOf<[Plan, Rel]>:$input);
   let results = (outs Token:$result);
 }
 
 def Update : Std_Op<"update", [Effectful]> {
-  let arguments = (ins Table:$table, Rel:$input, Bool:$pred);
+  let arguments = (ins Table:$table, AnyOf<[Plan, Rel]>:$input, Bool:$pred);
   let results = (outs Token:$result);
 }
 
@@ -251,24 +252,26 @@ def Yield : Std_Op<"yield", [Terminator]> {
 // ---------------------------------------------------------------------------
 
 def SemiJoin : Std_RelOp<"semi_join"> {
-  let arguments = (ins Rel:$input, Rel:$sub, AnyOf<[Scalar, Bool]>:$key);
+  let arguments = (ins AnyOf<[Plan, Rel]>:$input, AnyOf<[Plan, Rel]>:$sub, AnyOf<[Scalar, Bool]>:$key);
   let assemblyFormat = "$input `,` $sub `,` $key attr-dict `:` type($result)";
 }
 
 def SubqueryScan : Std_RelOp<"subquery_scan"> {
-  let arguments = (ins Rel:$plan);
+  let arguments = (ins AnyOf<[Plan, Rel]>:$plan);
   let assemblyFormat = "$plan attr-dict `:` type($result)";
 }
 
 def IterativeScan : Std_RelOp<"iterative_scan"> {
-  let arguments = (ins Rel:$base, Rel:$recursive);
+  let arguments = (ins AnyOf<[Plan, Rel]>:$base, AnyOf<[Plan, Rel]>:$recursive);
   let assemblyFormat = "$base `,` $recursive attr-dict `:` type($result)";
 }
 
 def Upsert : Std_RelOp<"upsert"> {
   // INSERT ... ON CONFLICT shape; the variadic expressions carry the target
   // columns and assignments.
-  let arguments = (ins Rel:$input, Variadic<AnyOf<[Scalar, Bool]>>:$exprs);
+  // Matches the MySQL ON DUPLICATE KEY UPDATE shape so legalize can treat the
+  // rename as lossless; expression typing moves to Scalar with the bridge.
+  let arguments = (ins AnyOf<[Plan, Rel]>:$input, Variadic<AnyOf<[Expr, Bool]>>:$exprs);
   let assemblyFormat = "$input `,` $exprs attr-dict `:` type($result)";
 }
 
@@ -305,4 +308,35 @@ def CondBr : Std_Op<"cond_br", [Terminator]> {
 def Unreachable : Std_Op<"unreachable", [Terminator]> {
   let arguments = (ins);
   let assemblyFormat = "attr-dict";
+}
+
+// ---------------------------------------------------------------------------
+// Legacy expression ops (pre-D3)
+// ---------------------------------------------------------------------------
+// Kept so modules produced before the expression rewrite still verify.  New
+// lowering emits field/arith/compare/logic/not/concat/literal instead; these
+// four are removed once the bridge no longer emits them.
+
+def LegacyColumn : Std_Op<"column", [Pure]> {
+  let arguments = (ins);
+  let results = (outs AnyOf<[Scalar, Bool]>:$result);
+  let assemblyFormat = "attr-dict `:` type($result)";
+}
+
+def LegacyBinary : Std_Op<"binary", [Pure]> {
+  let arguments = (ins AnyOf<[Scalar, Bool]>:$lhs, AnyOf<[Scalar, Bool]>:$rhs);
+  let results = (outs AnyOf<[Scalar, Bool]>:$result);
+  let assemblyFormat = "$lhs `,` $rhs attr-dict `:` type($result)";
+}
+
+def LegacyUnary : Std_Op<"unary", [Pure]> {
+  let arguments = (ins AnyOf<[Scalar, Bool]>:$expr);
+  let results = (outs AnyOf<[Scalar, Bool]>:$result);
+  let assemblyFormat = "$expr attr-dict `:` type($result)";
+}
+
+def LegacyConst : Std_Op<"const", [Pure]> {
+  let arguments = (ins);
+  let results = (outs Any:$result);
+  let assemblyFormat = "attr-dict `:` type($result)";
 }

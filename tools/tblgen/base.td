@@ -74,6 +74,7 @@ def Dendro : Dialect<"dendro">;
 
 def Rel : Type<"rel">;
 def Plan : Type<"plan">;
+def Expr : Type<"expr">;
 def Scalar : Type<"scalar">;
 def Bool : Type<"bool">;
 def Table : Type<"table">;

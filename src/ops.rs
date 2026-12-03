@@ -204,13 +204,14 @@ pub fn ops() -> &'static [OpInfo] {
 /// exist in the tblgen source fall through to `schema_std_gen`.  This lets the
 /// merge (G1) switch consumers op by op instead of in one risky step.
 pub fn lookup_op(name: &str) -> Option<&'static OpInfo> {
-    if let Some(op) = OPS.iter().find(|op| op.name == name) {
-        return Some(op);
-    }
+    // std.* resolves through the tblgen table (single source of truth); the
+    // legacy registry only covers the per-dialect ops that live in ops/*.td.
     if name.starts_with("std.") {
-        return crate::schema_std_gen::OPS.iter().find(|op| op.name == name);
+        if let Some(op) = crate::schema_std_gen::OPS.iter().find(|op| op.name == name) {
+            return Some(op);
+        }
     }
-    None
+    OPS.iter().find(|op| op.name == name)
 }
 
 

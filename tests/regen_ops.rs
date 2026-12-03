@@ -45,8 +45,8 @@ fn check_detects_stale_definitions() {
     let root = std::env::temp_dir().join(format!("dendro-ir-regen-{}", std::process::id()));
     let ops_dir = root.join("ops");
     fs::create_dir_all(&ops_dir).expect("create temp ops dir");
-    let source = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("ops/std.td");
-    let mut text = fs::read_to_string(&source).expect("read ops/std.td");
+    let source = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("ops/constraints.td");
+    let mut text = fs::read_to_string(&source).expect("read ops/constraints.td");
     text.push_str(
         "\ndef Std_Extra : Std_Op<\"std.extra\", [Pure]> {\n\
          \x20 let arguments = (ins);\n\

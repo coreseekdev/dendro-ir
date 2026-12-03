@@ -243,8 +243,8 @@ fn check_ops(module: &Module, errors: &mut Vec<VerifyError>) {
         }
         let Some(info) = lookup_op(&op.name) else {
             errors.push(VerifyError::new(format!(
-                "op {i} ({}): not registered in ops/*.td; add a definition and run \
-                 `cargo run -p dendro-ir --bin regen-ops`",
+                "op {i} ({}): not registered; std ops live in tools/tblgen/std.td \
+                 (regenerate with dendro-tblgen), dialects in ops/*.td (regen-ops)",
                 op.name
             )));
             continue;

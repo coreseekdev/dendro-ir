@@ -35,7 +35,11 @@ fn std_dialect_has_the_relational_core() {
 fn field_binds_its_relation_and_yields_a_scalar() {
     let field = op("std.field");
     assert_eq!(field.operands[0].name, "input");
-    assert_eq!(field.operands[0].constraint, Constraint::Rel);
+    // Transitional: legacy modules still pass !plan relations.
+    assert_eq!(
+        field.operands[0].constraint,
+        Constraint::AnyOf(&[Constraint::Plan, Constraint::Rel])
+    );
     assert_eq!(field.results[0].constraint, Constraint::Scalar);
     assert_eq!(field.attrs[0].name, "col");
     assert_eq!(field.attrs[1].name, "name");
@@ -49,7 +53,10 @@ fn scan_takes_a_table_symbol() {
     let scan = op("std.scan");
     assert_eq!(scan.operands[0].constraint, Constraint::Table);
     assert_eq!(scan.attrs[0].name, "as_of");
-    assert_eq!(scan.results[0].constraint, Constraint::Rel);
+    assert_eq!(
+        scan.results[0].constraint,
+        Constraint::AnyOf(&[Constraint::Plan, Constraint::Rel])
+    );
 }
 
 #[test]

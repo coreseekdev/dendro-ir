@@ -1,10 +1,13 @@
 # 设计：Dendro std dialect 初稿（semantic IR）
 
-> 对齐注意（2026-12-02）：mono-repo 初始设计 ir-spec/02 的 PlanNode 使用
-> ColId + schema + placement/coverage；本 std 草案仍用 std.field 的 index+name，
-> 且 std.scan 只有 table/as_of，没有 placement。两者尚未合并；差异与合并状态见
-> docs/ALIGNMENT-htap-ir-design.md §1.5/§3。合并前不要把本草案当作已对齐的
-> 逻辑 IR。
+> 对齐注意（2026-12-02，更新）：mono-repo 初始设计 ir-spec/02 的 PlanNode 使用
+> ColId + schema + placement/coverage。本草案已把 `std.field` 改为 ColId
+> (`ColIdAttr`)，`std.scan` 增加 `branch`（`as_of` 原有）；placement/coverage
+> 仍未进入 op 属性，差异见 docs/ALIGNMENT-htap-ir-design.md §1.5/§3。
+>
+> G1（2026-12-02 完成）：`tools/tblgen/std.td` 现在是 `std.*` 的唯一事实源；
+> `ops/std.td` 已删除，约束声明移到 `ops/constraints.td`，`ops/*.td` 只保留方言扩展；
+> `ops::lookup_op` 对 `std.*` 一律读 `schema_std_gen`。
 >
 
 > 状态：设计草稿（2026-12-02）。这是 `tools/tblgen/std.td` 的说明，不是最终
