@@ -1,0 +1,76 @@
+//! Session-level entry: binds a plan to a catalog/branch snapshot and caches
+//! the encoded plan keyed by `PlanKey`.
+
+use crate::bitcode::BitcodeProgram;
+use crate::exec_plan::ExecutionPlan;
+use crate::plan_cache::PlanCache;
+use crate::plan_key::PlanKey;
+
+#[derive(Clone, Debug)]
+pub struct Session {
+    catalog_version: String,
+    branch: String,
+    snapshot: Option<u64>,
+    cache: PlanCache,
+}
+
+impl Session {
+    pub fn new(
+        catalog_version: impl Into<String>,
+        branch: impl Into<String>,
+        capacity: usize,
+    ) -> Self {
+        Self {
+            catalog_version: catalog_version.into(),
+            branch: branch.into(),
+            snapshot: None,
+            cache: PlanCache::new(capacity),
+        }
+    }
+
+    /// Pin plans to a specific commit; the snapshot becomes part of the key.
+    pub fn with_snapshot(mut self, snapshot: u64) -> Self {
+        self.snapshot = Some(snapshot);
+        self
+    }
+
+    pub fn catalog_version(&self) -> &str {
+        &self.catalog_version
+    }
+
+    pub fn branch(&self) -> &str {
+        &self.branch
+    }
+
+    pub fn snapshot(&self) -> Option<u64> {
+        self.snapshot
+    }
+
+    pub fn cache(&self) -> &PlanCache {
+        &self.cache
+    }
+
+    pub fn cache_mut(&mut self) -> &mut PlanCache {
+        &mut self.cache
+    }
+
+    /// Key for a plan under this session's catalog/branch/snapshot.
+    pub fn plan_key(&self, plan: &ExecutionPlan) -> Result<PlanKey, String> {
+        let mut key = plan.plan_key(self.catalog_version.clone(), self.branch.clone())?;
+        if let Some(snapshot) = self.snapshot {
+            key = key.with_snapshot(snapshot);
+        }
+        Ok(key)
+    }
+
+    /// Return the cached encoding, encoding and storing it on a miss.
+    pub fn cached(&mut self, plan: &ExecutionPlan) -> Result<&BitcodeProgram, String> {
+        let key = self.plan_key(plan)?;
+        self.cache.fetch(key, || plan.to_bitcode())
+    }
+
+    /// Drop every cached plan (catalog or branch changed).
+    pub fn invalidate(&mut self) {
+        self.cache.clear();
+    }
+}

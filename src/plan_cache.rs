@@ -77,6 +77,41 @@ impl PlanCache {
         self.entries.last().map(|entry| &entry.program)
     }
 
+    /// Look up without touching hit/miss counters or LRU order.
+    pub fn peek(&self, key: &PlanKey) -> Option<&BitcodeProgram> {
+        self.entries
+            .iter()
+            .find(|entry| entry.key.matches(key))
+            .map(|entry| &entry.program)
+    }
+
+    /// Look up `key`, encoding and storing on a miss.  Exactly one hit or miss
+    /// is recorded per call, and a hit refreshes the LRU position.
+    pub fn fetch<F>(&mut self, key: PlanKey, create: F) -> Result<&BitcodeProgram, String>
+    where
+        F: FnOnce() -> Result<BitcodeProgram, String>,
+    {
+        if let Some(index) = self.entries.iter().position(|entry| entry.key.matches(&key)) {
+            self.hits += 1;
+            let entry = self.entries.remove(index);
+            self.entries.push(entry);
+            return self
+                .entries
+                .last()
+                .map(|entry| &entry.program)
+                .ok_or_else(|| "plan cache: hit without entry".to_string());
+        }
+        self.misses += 1;
+        if self.capacity == 0 {
+            return Err("plan cache: zero capacity".to_string());
+        }
+        self.insert(key, create()?);
+        self.entries
+            .last()
+            .map(|entry| &entry.program)
+            .ok_or_else(|| "plan cache: insert lost the entry".to_string())
+    }
+
     /// Insert a plan, evicting the least recently used entry when full.
     pub fn insert(&mut self, key: PlanKey, program: BitcodeProgram) {
         if self.capacity == 0 {

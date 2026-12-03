@@ -35,6 +35,7 @@ pub mod plan_passes;
 pub mod policy;
 pub mod rls;
 pub mod schema_gen;
+pub mod session;
 pub mod scalar;
 pub mod schedule;
 pub mod schema_std_gen;
