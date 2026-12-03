@@ -518,6 +518,30 @@ fn eval_operator(
                 _ => runtime.aggregate(operator, input)?,
             }
         }
+        ExecOp::SemiJoin { .. } => {
+            if operator.inputs.len() != 2 {
+                return Err("vm: semi join requires two inputs".to_string());
+            }
+            let left =
+                eval_operator(plan, fragment, operator.inputs[0].operator, runtime, cache, max_batches)?;
+            let right =
+                eval_operator(plan, fragment, operator.inputs[1].operator, runtime, cache, max_batches)?;
+            builtin_semi_join(operator, left, right)?
+        }
+        ExecOp::SetOp { .. } => {
+            if operator.inputs.len() != 2 {
+                return Err("vm: set operation requires two inputs".to_string());
+            }
+            let left =
+                eval_operator(plan, fragment, operator.inputs[0].operator, runtime, cache, max_batches)?;
+            let right =
+                eval_operator(plan, fragment, operator.inputs[1].operator, runtime, cache, max_batches)?;
+            builtin_setop(operator, left, right)?
+        }
+        ExecOp::Distinct => {
+            let input = single_input(plan, fragment, operator, runtime, cache, max_batches)?;
+            builtin_distinct(input)?
+        }
         ExecOp::Sort => {
             let input = single_input(plan, fragment, operator, runtime, cache, max_batches)?;
             let keys = operator
@@ -1305,6 +1329,170 @@ fn window_values_equal(left: &[Value], right: &[Value]) -> bool {
             (Value::Float(x), Value::Float(y)) => x.to_bits() == y.to_bits(),
             _ => a == b,
         })
+}
+
+/// Semi/anti join.  Payload: `[kind_code, anti_flag, left_col, right_col, ...]`.
+fn builtin_semi_join(
+    operator: &Operator,
+    left: Vec<Chunk>,
+    right: Vec<Chunk>,
+) -> Result<Vec<Chunk>, VmError> {
+    if operator.payload.len() < 2 {
+        return Err("vm: semi join payload is empty".to_string());
+    }
+    let anti = operator.payload[1] != 0;
+    let pairs = parse_pairs(&operator.payload[2..])?;
+    let width = left.first().map_or(0, Chunk::column_count);
+    let mut keys: std::collections::HashSet<String> = std::collections::HashSet::new();
+    for chunk in &right {
+        for index in 0..chunk.len() {
+            let row = chunk
+                .row(index)
+                .ok_or_else(|| "vm: row out of range".to_string())?;
+            keys.insert(row_key(&row, pairs.iter().map(|(_, right)| *right))?);
+        }
+    }
+    let mut columns: Vec<Vec<Value>> = vec![Vec::new(); width];
+    for chunk in &left {
+        for index in 0..chunk.len() {
+            let row = chunk
+                .row(index)
+                .ok_or_else(|| "vm: row out of range".to_string())?;
+            let key = row_key(&row, pairs.iter().map(|(left, _)| *left))?;
+            if keys.contains(&key) != anti {
+                for (column, value) in row.iter().enumerate() {
+                    columns[column].push(value.clone());
+                }
+            }
+        }
+    }
+    Ok(vec![Chunk::new(columns)?])
+}
+
+/// UNION / EXCEPT / INTERSECT, with or without duplicates.
+fn builtin_setop(
+    operator: &Operator,
+    left: Vec<Chunk>,
+    right: Vec<Chunk>,
+) -> Result<Vec<Chunk>, VmError> {
+    let (kind, all) = match &operator.op {
+        ExecOp::SetOp { kind, all } => (*kind, *all),
+        _ => return Err("vm: not a set operation".to_string()),
+    };
+    let width = left.first().map_or(0, Chunk::column_count);
+    let mut left_rows: Vec<Vec<Value>> = Vec::new();
+    for chunk in &left {
+        for index in 0..chunk.len() {
+            left_rows.push(
+                chunk
+                    .row(index)
+                    .ok_or_else(|| "vm: row out of range".to_string())?,
+            );
+        }
+    }
+    let mut right_rows: Vec<Vec<Value>> = Vec::new();
+    for chunk in &right {
+        for index in 0..chunk.len() {
+            right_rows.push(
+                chunk
+                    .row(index)
+                    .ok_or_else(|| "vm: row out of range".to_string())?,
+            );
+        }
+    }
+
+    let mut out: Vec<Vec<Value>> = Vec::new();
+    match kind {
+        crate::exec_plan::SetOpKind::Union => {
+            out.extend(left_rows.iter().cloned());
+            out.extend(right_rows.iter().cloned());
+            if !all {
+                let mut seen = std::collections::HashSet::new();
+                out.retain(|row| seen.insert(format!("{row:?}")));
+            }
+        }
+        crate::exec_plan::SetOpKind::Except => {
+            let mut remaining = std::collections::HashMap::new();
+            for row in &right_rows {
+                *remaining.entry(format!("{row:?}")).or_insert(0usize) += 1;
+            }
+            let mut seen = std::collections::HashSet::new();
+            for row in &left_rows {
+                let key = format!("{row:?}");
+                if !all && !seen.insert(key.clone()) {
+                    continue;
+                }
+                match remaining.get_mut(&key) {
+                    Some(count) if *count > 0 => {
+                        if all {
+                            *count -= 1;
+                        }
+                    }
+                    _ => out.push(row.clone()),
+                }
+            }
+        }
+        crate::exec_plan::SetOpKind::Intersect => {
+            let mut remaining = std::collections::HashMap::new();
+            for row in &right_rows {
+                *remaining.entry(format!("{row:?}")).or_insert(0usize) += 1;
+            }
+            let mut seen = std::collections::HashSet::new();
+            for row in &left_rows {
+                let key = format!("{row:?}");
+                if !all && !seen.insert(key.clone()) {
+                    continue;
+                }
+                match remaining.get_mut(&key) {
+                    Some(count) if *count > 0 => {
+                        out.push(row.clone());
+                        if all {
+                            *count -= 1;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    let mut columns: Vec<Vec<Value>> = vec![Vec::new(); width];
+    for row in out {
+        for (index, column) in columns.iter_mut().enumerate() {
+            column.push(row.get(index).cloned().unwrap_or(Value::Null));
+        }
+    }
+    Ok(vec![Chunk::new(columns)?])
+}
+
+fn builtin_distinct(input: Vec<Chunk>) -> Result<Vec<Chunk>, VmError> {
+    let width = input.first().map_or(0, Chunk::column_count);
+    let mut seen = std::collections::HashSet::new();
+    let mut columns: Vec<Vec<Value>> = vec![Vec::new(); width];
+    for chunk in &input {
+        for index in 0..chunk.len() {
+            let row = chunk
+                .row(index)
+                .ok_or_else(|| "vm: row out of range".to_string())?;
+            if !seen.insert(format!("{row:?}")) {
+                continue;
+            }
+            for (column, value) in row.iter().enumerate() {
+                columns[column].push(value.clone());
+            }
+        }
+    }
+    Ok(vec![Chunk::new(columns)?])
+}
+
+fn parse_pairs(payload: &[u32]) -> Result<Vec<(usize, usize)>, VmError> {
+    if !payload.len().is_multiple_of(2) {
+        return Err("vm: join payload must be left/right column pairs".to_string());
+    }
+    Ok(payload
+        .chunks(2)
+        .map(|pair| (pair[0] as usize, pair[1] as usize))
+        .collect())
 }
 
 /// Stable sort of every input row by the required ordering keys.

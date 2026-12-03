@@ -147,6 +147,15 @@ fn run(plan: &dendro_ir::exec_plan::ExecutionPlan) -> Vec<Value> {
     sink.0
 }
 
+
+fn run_dag(plan: &dendro_ir::exec_plan::ExecutionPlan) -> Vec<Value> {
+    let mut sink = Collect::default();
+    Vm::new()
+        .execute_dag(plan, FragmentId(0), &mut Rows, &mut sink)
+        .expect("vm dag");
+    sink.0
+}
+
 #[test]
 fn lowers_scan_filter_project_end_to_end() {
     let plan = lower(&filter_module(), &lower_options()).expect("lower");
@@ -193,3 +202,29 @@ fn unmapped_column_is_reported() {
     let error = lower(&module, &options).expect_err("column is not mapped");
     assert!(matches!(error, LowerError::UnknownColumn { .. }), "{error}");
 }
+#[test]
+fn setop_is_lowered() {
+    use dendro_ir::model::Attr;
+
+    let mut module = Module::new();
+    let (_func, entry) = module.add_function("q", vec![], plan_type());
+    let (_left_op, left) = module.add_op(entry, "std.values", vec![], vec![plan_type()], BTreeMap::new(), vec![]);
+    let (_right_op, right) = module.add_op(entry, "std.values", vec![], vec![plan_type()], BTreeMap::new(), vec![]);
+    let (_setop, setop) = module.add_op(
+        entry,
+        "std.setop",
+        vec![left[0], right[0]],
+        vec![plan_type()],
+        attrs(&[
+            ("kind", Attr::Str("union".to_string())),
+            ("all", Attr::Bool(true)),
+        ]),
+        vec![],
+    );
+    module.add_op(entry, "std.return", vec![setop[0]], vec![], BTreeMap::new(), vec![]);
+
+    let plan = lower(&module, &lower_options()).expect("lower setop");
+    // Both sources yield the same three rows, so UNION ALL returns six.
+    assert_eq!(run_dag(&plan).len(), 6);
+}
+

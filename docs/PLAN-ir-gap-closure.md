@@ -128,6 +128,9 @@ S7 最后
 
 ## 6. 执行记录
 
+- S2（完成）：`ExecOp::{SemiJoin,SetOp,Distinct}`，bitcode opcode 51–55；VM 实现 semi/anti、
+  UNION/EXCEPT/INTERSECT（含 ALL 的多重集语义）、DISTINCT；lowering 映射 `std.semi_join/setop/distinct`。
+  测试 `tests/vm_setops.rs`（6 例）+ `tests/lower.rs` setop 用例。
 - S1（完成，commit 见下）：`src/lower.rs` 支持 scan/values/filter/project/join/aggregate/sort/limit/return；
   表达式 lowering 覆盖 field/literal/compare/logic/arith/not；未支持算子返回 `Unsupported{op,hint}`。
   `tests/lower.rs` 4 例（端到端、bitcode 往返、未支持报错、列未映射报错）。

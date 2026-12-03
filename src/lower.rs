@@ -8,6 +8,7 @@
 use std::collections::BTreeMap;
 
 use crate::exec_plan::{
+    SetOpKind,
     AggregateKind, AggregateMode, ExecOp, ExecutionPlan, Fragment, FragmentId, JoinKind,
     Operator, OperatorId, PortRef, SinkKind, SourceKind,
 };
@@ -206,6 +207,59 @@ impl Lowerer<'_> {
                 self.bind(op, id);
             }
             "std.aggregate" => self.lower_aggregate(op)?,
+            "std.semi_join" => {
+                let input = self.operand(op, 0)?;
+                let sub = self.operand(op, 1)?;
+                let key = self.operand_value(op, 2)?;
+                let pairs = self.join_pairs(key)?;
+                let anti = matches!(op.attrs.get("anti"), Some(Attr::Bool(true)));
+                let mut payload = vec![0, u32::from(anti)];
+                for (left, right) in pairs {
+                    payload.push(left);
+                    payload.push(right);
+                }
+                let id = self.add(
+                    ExecOp::SemiJoin {
+                        kind: JoinKind::Hash,
+                        anti,
+                    },
+                    vec![input, sub],
+                    Vec::new(),
+                );
+                self.fragment.operator_mut(id).payload = payload;
+                self.bind(op, id);
+            }
+            "std.setop" => {
+                let left = self.operand(op, 0)?;
+                let right = self.operand(op, 1)?;
+                let kind = match op.attrs.get("kind") {
+                    Some(Attr::Str(value)) => match value.to_ascii_lowercase().as_str() {
+                        "union" => SetOpKind::Union,
+                        "except" => SetOpKind::Except,
+                        "intersect" => SetOpKind::Intersect,
+                        _ => {
+                            return Err(LowerError::BadAttr {
+                                op: op.name.clone(),
+                                attr: "kind".to_string(),
+                            });
+                        }
+                    },
+                    _ => {
+                        return Err(LowerError::BadAttr {
+                            op: op.name.clone(),
+                            attr: "kind".to_string(),
+                        });
+                    }
+                };
+                let all = matches!(op.attrs.get("all"), Some(Attr::Bool(true)));
+                let id = self.add(ExecOp::SetOp { kind, all }, vec![left, right], Vec::new());
+                self.bind(op, id);
+            }
+            "std.distinct" => {
+                let input = self.operand(op, 0)?;
+                let id = self.add(ExecOp::Distinct, vec![input], Vec::new());
+                self.bind(op, id);
+            }
             // Expression ops produce no operator; they are compiled when a
             // relational operator references them.
             "std.table" | "std.field" | "std.literal" | "std.compare" | "std.logic"

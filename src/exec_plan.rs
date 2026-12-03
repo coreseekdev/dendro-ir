@@ -51,6 +51,13 @@ pub enum JoinKind {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SetOpKind {
+    Union,
+    Except,
+    Intersect,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AggregateKind {
     Hash,
     Stream,
@@ -111,6 +118,13 @@ pub enum ExecOp {
     PolicyFilter(u32),
     Project,
     Join(JoinKind),
+    /// Semi/anti join: payload is `[anti_flag, left_col, right_col, ...]`.
+    SemiJoin { kind: JoinKind, anti: bool },
+    SetOp {
+        kind: SetOpKind,
+        all: bool,
+    },
+    Distinct,
     Aggregate {
         kind: AggregateKind,
         mode: AggregateMode,
@@ -752,6 +766,26 @@ fn encode_exec_op(op: &ExecOp) -> Result<(u32, Vec<u32>), String> {
                 AggregateMode::Dedup => 4,
             }],
         ),
+        ExecOp::SemiJoin { kind, anti } => (
+            B::SemiJoin,
+            vec![
+                match kind {
+                    JoinKind::Hash => 0,
+                    JoinKind::Merge => 1,
+                    JoinKind::NestedLoop => 2,
+                },
+                u32::from(*anti),
+            ],
+        ),
+        ExecOp::SetOp { kind, all } => (
+            match kind {
+                SetOpKind::Union => B::SetOpUnion,
+                SetOpKind::Except => B::SetOpExcept,
+                SetOpKind::Intersect => B::SetOpIntersect,
+            },
+            vec![u32::from(*all)],
+        ),
+        ExecOp::Distinct => (B::Distinct, Vec::new()),
         ExecOp::Sort => (B::Sort, Vec::new()),
         ExecOp::Window => (B::Window, Vec::new()),
         ExecOp::Limit => (B::Limit, Vec::new()),
@@ -838,6 +872,27 @@ fn decode_exec_op(opcode: u32, payload: &[u32]) -> Result<ExecOp, String> {
                 mode,
             }
         }
+        B::SemiJoin => ExecOp::SemiJoin {
+            kind: match payload.first().copied().unwrap_or(0) {
+                1 => JoinKind::Merge,
+                2 => JoinKind::NestedLoop,
+                _ => JoinKind::Hash,
+            },
+            anti: payload.get(1).copied().unwrap_or(0) != 0,
+        },
+        B::SetOpUnion => ExecOp::SetOp {
+            kind: SetOpKind::Union,
+            all: payload.first().copied().unwrap_or(0) != 0,
+        },
+        B::SetOpExcept => ExecOp::SetOp {
+            kind: SetOpKind::Except,
+            all: payload.first().copied().unwrap_or(0) != 0,
+        },
+        B::SetOpIntersect => ExecOp::SetOp {
+            kind: SetOpKind::Intersect,
+            all: payload.first().copied().unwrap_or(0) != 0,
+        },
+        B::Distinct => ExecOp::Distinct,
         B::Sort => ExecOp::Sort,
         B::Window => ExecOp::Window,
         B::Limit => ExecOp::Limit,

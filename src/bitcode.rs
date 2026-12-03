@@ -69,6 +69,11 @@ pub enum Opcode {
     SinkExport = 48,
     SinkCopy = 49,
     PolicyFilter = 50,
+    SemiJoin = 51,
+    SetOpUnion = 52,
+    SetOpExcept = 53,
+    SetOpIntersect = 54,
+    Distinct = 55,
 }
 
 impl Opcode {
@@ -111,6 +116,11 @@ impl Opcode {
             48 => Ok(Self::SinkExport),
             49 => Ok(Self::SinkCopy),
             50 => Ok(Self::PolicyFilter),
+            51 => Ok(Self::SemiJoin),
+            52 => Ok(Self::SetOpUnion),
+            53 => Ok(Self::SetOpExcept),
+            54 => Ok(Self::SetOpIntersect),
+            55 => Ok(Self::Distinct),
             other => Err(format!("unknown bitcode opcode {other}")),
         }
     }
