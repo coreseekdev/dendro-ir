@@ -192,8 +192,8 @@ G1 至此完成：单一 std 源 + 单一解析路径。后续若要彻底删除
 - **Allium spec 同步**：新增 Branch/Commit/Change/TxnContext、Flow、TableStats、PlanKey 实体；
   PlanNode.kind 增加 semi_join/window/setop/distinct；ExecutionPlan 增加 flows/txn；
   新增 6 条规则 + 5 条不变式（提交归属分支、flow 端点、统计有序、PlanKey 完整、屏障位于 scan 之上）；
-  已解决的历史 open question 删除（窗口 frame 已在 §12 解决），保留 4 条真实的未决问题
-  （合并策略、编码阈值、stats 版本、写-only/tombstone）。
+  已解决的历史 open question 删除（窗口 frame 见 §12；编码阈值、stats 版本、写-only 见 §13），
+  仅保留 1 条真实的未决问题（分支合并策略）。
   `tests/spec.rs` 在 allium 可用时断言零 error/warning 与零 analyse findings。
 
 ## 11. 会话级 plan cache + Arrow exchange/window 向量化（2026-12-03）
@@ -207,7 +207,7 @@ G1 至此完成：单一 std 源 + 单一解析路径。后续若要彻底删除
 - **Arrow window**：`ArrowChunk::window` 解析同一 payload 后交给 `src/window.rs` 计算（物化行 →
   统一语义 → 转回 `RecordBatch`），与 Value VM 逐行一致；payload 不合法时返回 `None` 回退 runtime hook，
   因此“无 hook 必须失败”的既有约束保留。测试 `tests/arrow_window.rs`（11 例，与 Value VM 逐行对比）。
-- **范围说明**：线性 Arrow VM 仍不支持 Window（保持显式报错）；两个 VM 的窗口语义已统一到 `src/window.rs`（见 §12）。
+- **范围说明**：线性 Arrow VM 只额外接受 Window（缓冲式，见 §13）；两个 VM 的窗口语义已统一到 `src/window.rs`（见 §12）。
 
 ## 12. 窗口 frame / NTILE / LAG / LEAD + git 式分支语法（2026-12-03）
 
@@ -222,8 +222,8 @@ G1 至此完成：单一 std 源 + 单一解析路径。后续若要彻底删除
 - 函数：0 row_number、1 rank、2 dense_rank、3 ntile、4 lag、5 lead、6 count、7 sum、8 avg、9 min、10 max。
   `arg_column = u32::MAX` 表示无参数（排名、`count(*)`）；`offset` 是 NTILE 桶数或 LAG/LEAD 偏移。
 - frame：ROWS 全部边界组合；GROUPS 按 peer 组计数；RANGE 支持
-  UNBOUNDED PRECEDING / CURRENT ROW / UNBOUNDED FOLLOWING，**数值偏移的 RANGE 显式拒绝**
-  （前端改用 ROWS/GROUPS，不能静默近似）。空帧：count=0，其余为 NULL。
+  UNBOUNDED PRECEDING / CURRENT ROW / UNBOUNDED FOLLOWING 与**数值偏移**（PG 语义，见 §13.4）。
+  空帧：count=0，其余为 NULL。
 - frame 排除（EXCLUDE）：尾段第 8 个字 `exclude`（0 no_others / 1 current_row / 2 group / 3 ties，缺省 0）。
   在帧边界确定后逐行剔除：current_row 去掉当前行；group 去掉当前行及其全部 peer；
   ties 去掉 peer 但保留当前行。count(*) 与其他聚合同样遵守。
@@ -233,8 +233,8 @@ G1 至此完成：单一 std 源 + 单一解析路径。后续若要彻底删除
 - 降界：`std.window` 新增可选属性 `frame`（rows/range/groups）、`frame_start`/`frame_end`
   （`unbounded_preceding` / `N preceding` / `current_row` / `N following` / `unbounded_following`）、
   `arg`（expr 下标，lag/lead/聚合必填）、`offset`（ntile 必填且非 0，lag/lead 默认 1）。
-- 测试：`tests/vm_window.rs` 18 例、`tests/arrow_window.rs` 11 例（逐行对比）、
-  `tests/lower_ops.rs` 新增 frame 编码/默认帧/lag 缺参/range 偏移与非法 exclude 拒绝 4 例。
+- 测试：`tests/vm_window.rs`（21 例）、`tests/arrow_window.rs`（13 例，逐行对比）、
+  `tests/lower_ops.rs`（frame 编码/默认帧/lag 缺参/RANGE 偏移/非法 exclude 与非法排序键）。
 
 ### 12.2 git 式分支语句
 
@@ -265,3 +265,49 @@ REOPEN BRANCH <name>
   冲突、CHECKPOINT、AS OF 提交与时间戳、时间旅行子句剥离）。
 - spec：`WindowFrame`、`PlanNode.frame`、`BranchStatement` 实体与
   `BranchStatementsNameABranch` 规则已加入 `spec/htap-ir.allium`；窗口 frame 的 open question 关闭。
+
+## 13. 统计版本 / 统计驱动编码 / 线性 Arrow Window / RANGE 偏移（2026-12-03）
+
+### 13.1 统计可更新，版本进计划键
+
+- `meta::StatsCatalog`：`upsert(table, TableStats)` 写入并递增 `version`，
+  `remove` 成功时同样递增；`ANALYZE`/引擎侧刷新都走这里。
+- `PlanKey` 新增 `stats_version`（默认 0，`with_stats_version` 可钉）；`matches` 要求相等，
+  所以用旧统计算出的计划不会命中缓存。
+- `Session` 持有 `stats_version`：`set_stats_version` 值变化时清空 `PlanCache`，
+  `plan_key` 自动带上该版本。测试：`tests/stats_version.rs`（4 例）。
+
+### 13.2 编码按统计选
+
+- `payload::choose_encoding_from_stats(rows, ndv, &ColumnStats)`：`ndv*4 < rows` 选字典；
+  否则用 `ColumnStats::value_bits()`（min/max 跨度，负区间按跨度而非绝对值）判断 8 位内可 bitpack；
+  其余 Plain。规划器应优先用它，不再传“猜的宽度”。`choose_encoding` 保留为低层入口。
+- `ColumnStats::value_bits` 用 `u64` 环绕减法计算 `max-min`，`-100..=100` 得到 8 位。
+
+### 13.3 线性 Arrow VM 支持 Window（缓冲式）
+
+- `ArrowVm::execute`（线性链）遇到 Window 时改走 `execute_buffered`：先把 source 全部收进内存，
+  顺序执行 Filter/Project/Limit，Window 处 `concat` 后调用统一语义，再把结果流式推给 sink。
+- 语义不变：payload 不合法仍回退 runtime hook；无 hook 时依旧 fail-closed（`tests/arrow_window_hook.rs`）。
+- Window 是流水线断点，所以线性路径对它是“有界缓冲”，不是逐 chunk 流式；帧内聚合目前
+  每行重算（正确性优先，最坏 O(n²)），前缀和/滑动窗口属于后续性能优化。
+
+### 13.4 RANGE 数值偏移（PG 规则）
+
+- `RANGE BETWEEN n PRECEDING/FOLLOWING` 中 `n` 是**值偏移**而不是行数：
+  要求恰好一个 ORDER BY 列，且该列值为数值（Int/Float）；否则报错。
+- 方向：升序时 `PRECEDING` 取 `value >= current - n`，降序时取 `value <= current + n`；
+  `FOLLOWING` 对称。
+- NULL：当前行排序值为 NULL 时帧就是它的 peer 组（NULL 无法加减偏移）；
+  当前行非 NULL 时 NULL 行不在帧内。
+- payload：RANGE 数值偏移在 exclude 字之后追加 4 个字（start/end 的 f64 位模式，各 2 字）；
+  没有数值偏移时保持 8 字尾段，旧计划不受影响。
+- 降界：`frame_start = "15 preceding"`（小数允许）等；ROWS/GROUPS 仍要求非负整数。
+- 测试：`tests/vm_window.rs` 的升/降序、NULL peer、单排序键用例；
+  `tests/arrow_window.rs` 逐行对比；`tests/lower_ops.rs` 数值偏移降界与“多排序键拒绝”。
+
+### 13.5 写-only / tombstone 决策
+
+IR **保留逻辑 DML**（`ChangeOp::{Insert,Update,Delete}`、`ExecOp::Dml` 与 `DmlSpec`），
+不把 UPDATE/DELETE 提前降成 append-only mutation；具体存储形态（tombstone、delete vector、
+覆盖写）由各数据库实现决定。IR 只承诺逻辑语义与冲突检测。spec 已用 `DmlStatement` 实体记录该决策。

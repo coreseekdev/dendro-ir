@@ -37,16 +37,32 @@ pub enum FrameMode {
     Groups,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// A frame bound.  `ROWS`/`GROUPS` use the amount as a row or peer-group
+/// count; `RANGE` uses it as a value offset added to the ORDER BY key.
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Bound {
     UnboundedPreceding,
-    Preceding(u32),
+    Preceding(f64),
     CurrentRow,
-    Following(u32),
+    Following(f64),
     UnboundedFollowing,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+impl Bound {
+    /// Row/peer-group count for `ROWS`/`GROUPS` (validated to be integral).
+    pub fn count(self) -> Option<usize> {
+        match self {
+            Bound::Preceding(amount) | Bound::Following(amount) => Some(amount as usize),
+            _ => None,
+        }
+    }
+
+    pub fn is_numeric_offset(self) -> bool {
+        matches!(self, Bound::Preceding(_) | Bound::Following(_))
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct FrameSpec {
     pub mode: FrameMode,
     pub start: Bound,
@@ -63,7 +79,7 @@ pub enum FrameExclusion {
     Ties,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct WindowSpec {
     pub partitions: Vec<usize>,
     pub order: Vec<(usize, bool)>,
@@ -141,11 +157,26 @@ impl WindowSpec {
                     3 => FrameMode::Groups,
                     other => return Err(format!("vm: unknown window frame mode {other}")),
                 };
-                let frame = FrameSpec {
+                let mut frame = FrameSpec {
                     mode,
-                    start: decode_bound("start", tail[1], tail[2])?,
-                    end: decode_bound("end", tail[3], tail[4])?,
+                    start: decode_bound("start", tail[1], tail[2] as f64)?,
+                    end: decode_bound("end", tail[3], tail[4] as f64)?,
                 };
+                // RANGE offsets are values, not row counts: the f64 bit patterns
+                // follow the exclusion word when a numeric bound is present.
+                if mode == FrameMode::Range
+                    && (frame.start.is_numeric_offset() || frame.end.is_numeric_offset())
+                {
+                    let bits = tail
+                        .get(8..12)
+                        .ok_or_else(|| "vm: window range offset truncated".to_string())?;
+                    if frame.start.is_numeric_offset() {
+                        frame.start = with_amount(frame.start, decode_f64(&bits[0..2]));
+                    }
+                    if frame.end.is_numeric_offset() {
+                        frame.end = with_amount(frame.end, decode_f64(&bits[2..4]));
+                    }
+                }
                 validate_frame(frame)?;
                 let arg = if tail[5] == NO_ARG {
                     None
@@ -189,13 +220,13 @@ impl WindowSpec {
 /// Relative position of a bound inside a partition; used to reject frames whose
 /// start lies after their end.  `ROWS`/`GROUPS` offsets and the
 /// unbounded/current bounds all share this ordering.
-fn rank_of(bound: Bound) -> i64 {
+fn rank_of(bound: Bound) -> f64 {
     match bound {
-        Bound::UnboundedPreceding => i64::MIN,
-        Bound::Preceding(amount) => -(amount as i64),
-        Bound::CurrentRow => 0,
-        Bound::Following(amount) => amount as i64,
-        Bound::UnboundedFollowing => i64::MAX,
+        Bound::UnboundedPreceding => f64::NEG_INFINITY,
+        Bound::Preceding(amount) => -amount,
+        Bound::CurrentRow => 0.0,
+        Bound::Following(amount) => amount,
+        Bound::UnboundedFollowing => f64::INFINITY,
     }
 }
 
@@ -203,19 +234,22 @@ fn rank_of(bound: Bound) -> i64 {
 /// encodes the tail before the VM ever sees it).
 pub fn validate_bounds(
     start_kind: u32,
-    start_n: u32,
+    start_amount: f64,
     end_kind: u32,
-    end_n: u32,
+    end_amount: f64,
 ) -> Result<(), String> {
+    if start_amount < 0.0 || end_amount < 0.0 {
+        return Err("vm: window frame offsets must not be negative".to_string());
+    }
     let frame = FrameSpec {
         mode: FrameMode::Rows,
-        start: decode_bound("start", start_kind, start_n)?,
-        end: decode_bound("end", end_kind, end_n)?,
+        start: decode_bound("start", start_kind, start_amount)?,
+        end: decode_bound("end", end_kind, end_amount)?,
     };
     validate_frame(frame)
 }
 
-fn decode_bound(which: &str, kind: u32, amount: u32) -> Result<Bound, String> {
+fn decode_bound(which: &str, kind: u32, amount: f64) -> Result<Bound, String> {
     match kind {
         0 => Ok(Bound::UnboundedPreceding),
         1 => Ok(Bound::Preceding(amount)),
@@ -224,6 +258,29 @@ fn decode_bound(which: &str, kind: u32, amount: u32) -> Result<Bound, String> {
         4 => Ok(Bound::UnboundedFollowing),
         other => Err(format!("vm: unknown window frame {which} bound {other}")),
     }
+}
+
+fn with_amount(bound: Bound, amount: f64) -> Bound {
+    match bound {
+        Bound::Preceding(_) => Bound::Preceding(amount),
+        Bound::Following(_) => Bound::Following(amount),
+        other => other,
+    }
+}
+
+fn decode_f64(words: &[u32]) -> f64 {
+    let bits = u64::from(words[0]) | (u64::from(words[1]) << 32);
+    f64::from_bits(bits)
+}
+
+fn encode_f64(value: f64) -> [u32; 2] {
+    let bits = value.to_bits();
+    [bits as u32, (bits >> 32) as u32]
+}
+
+/// Encode a RANGE bound amount into the two payload words the VM decodes.
+pub fn encode_range_amount(value: f64) -> [u32; 2] {
+    encode_f64(value)
 }
 
 fn validate_frame(frame: FrameSpec) -> Result<(), String> {
@@ -235,18 +292,6 @@ fn validate_frame(frame: FrameSpec) -> Result<(), String> {
     }
     if rank_of(frame.start) > rank_of(frame.end) {
         return Err("vm: window frame start is after its end".to_string());
-    }
-    if frame.mode == FrameMode::Range {
-        let offset = matches!(
-            frame.start,
-            Bound::Preceding(_) | Bound::Following(_)
-        ) || matches!(frame.end, Bound::Preceding(_) | Bound::Following(_));
-        if offset {
-            return Err(
-                "vm: RANGE frames with numeric offsets are not supported; use ROWS or GROUPS"
-                    .to_string(),
-            );
-        }
     }
     Ok(())
 }
@@ -318,7 +363,7 @@ pub fn compute(rows: Vec<Vec<Value>>, spec: &WindowSpec) -> Result<Vec<Vec<Value
                     }
                 }
                 _ => {
-                    let (lo, hi) = frame_bounds(&sorted, position, spec.frame)?;
+                    let (lo, hi) = frame_bounds(&sorted, position, spec)?;
                     aggregate(&sorted, lo, hi, position, spec)?
                 }
             };
@@ -403,63 +448,155 @@ fn same_peer(left: &[Value], right: &[Value], order: &[(usize, bool)]) -> bool {
 fn frame_bounds(
     rows: &[SortedRow],
     position: usize,
-    frame: FrameSpec,
+    spec: &WindowSpec,
 ) -> Result<(usize, usize), String> {
+    let frame = spec.frame;
     let len = rows.len();
     let lo = match frame.mode {
         FrameMode::Rows => row_bound(frame.start, position, len, true),
-        FrameMode::Range => match frame.start {
-            Bound::UnboundedPreceding => 0,
-            Bound::CurrentRow => rows[position].peer_start,
-            Bound::UnboundedFollowing => return Err(frame_error(frame)),
-            Bound::Preceding(_) | Bound::Following(_) => return Err(frame_error(frame)),
-        },
         FrameMode::Groups => {
             let group = rows[position].peer_group;
             match frame.start {
                 Bound::UnboundedPreceding => 0,
                 Bound::CurrentRow => rows[position].peer_start,
-                Bound::Preceding(n) => match group.checked_sub(n as usize) {
+                Bound::Preceding(_) => match group.checked_sub(frame.start.count().unwrap_or(0)) {
                     Some(target) => group_range(rows, target).0,
                     None => 0,
                 },
-                Bound::Following(n) => match group.checked_add(n as usize) {
+                Bound::Following(_) => match group.checked_add(frame.start.count().unwrap_or(0)) {
                     Some(target) if target <= last_group(rows) => group_range(rows, target).0,
                     _ => len,
                 },
                 Bound::UnboundedFollowing => return Err(frame_error(frame)),
             }
         }
+        FrameMode::Range => range_start(rows, position, spec)?,
     };
     let hi = match frame.mode {
         FrameMode::Rows => row_bound(frame.end, position, len, false),
-        FrameMode::Range => match frame.end {
-            Bound::UnboundedFollowing => len,
-            Bound::CurrentRow => rows[position].peer_end,
-            Bound::UnboundedPreceding => return Err(frame_error(frame)),
-            Bound::Preceding(_) | Bound::Following(_) => return Err(frame_error(frame)),
-        },
         FrameMode::Groups => {
             let group = rows[position].peer_group;
             match frame.end {
                 Bound::UnboundedFollowing => len,
                 Bound::CurrentRow => rows[position].peer_end,
-                Bound::Preceding(n) => match group.checked_sub(n as usize) {
+                Bound::Preceding(_) => match group.checked_sub(frame.end.count().unwrap_or(0)) {
                     Some(target) => group_range(rows, target).1,
                     None => 0,
                 },
-                Bound::Following(n) => match group.checked_add(n as usize) {
+                Bound::Following(_) => match group.checked_add(frame.end.count().unwrap_or(0)) {
                     Some(target) if target <= last_group(rows) => group_range(rows, target).1,
                     _ => len,
                 },
                 Bound::UnboundedPreceding => return Err(frame_error(frame)),
             }
         }
+        FrameMode::Range => range_end(rows, position, spec)?,
     };
     if hi <= lo {
         return Ok((0, 0));
     }
     Ok((lo, hi))
+}
+
+/// PostgreSQL RANGE semantics: the offset is added to the single ORDER BY value.
+/// A NULL ordering value has no meaningful offset, so its frame is exactly its
+/// peer group; rows with NULL keys are never inside a non-NULL frame.
+fn range_start(
+    rows: &[SortedRow],
+    position: usize,
+    spec: &WindowSpec,
+) -> Result<usize, String> {
+    let len = rows.len();
+    let frame = spec.frame;
+    match frame.start {
+        Bound::UnboundedPreceding => Ok(0),
+        Bound::CurrentRow => Ok(rows[position].peer_start),
+        Bound::UnboundedFollowing => Err(frame_error(frame)),
+        _ => {
+            let Some((base, direction, column)) = range_base(rows, position, spec)? else {
+                return Ok(rows[position].peer_start);
+            };
+            let threshold = signed_threshold(frame.start);
+            for (index, row) in rows.iter().enumerate() {
+                if let Some(value) = numeric_cell(row, column)? {
+                    if direction * (value - base) >= threshold {
+                        return Ok(index);
+                    }
+                }
+            }
+            Ok(len)
+        }
+    }
+}
+
+fn range_end(rows: &[SortedRow], position: usize, spec: &WindowSpec) -> Result<usize, String> {
+    let len = rows.len();
+    let frame = spec.frame;
+    match frame.end {
+        Bound::UnboundedFollowing => Ok(len),
+        Bound::CurrentRow => Ok(rows[position].peer_end),
+        Bound::UnboundedPreceding => Err(frame_error(frame)),
+        _ => {
+            let Some((base, direction, column)) = range_base(rows, position, spec)? else {
+                return Ok(rows[position].peer_end);
+            };
+            let threshold = signed_threshold(frame.end);
+            let mut hi = 0usize;
+            for (index, row) in rows.iter().enumerate() {
+                if let Some(value) = numeric_cell(row, column)? {
+                    if direction * (value - base) <= threshold {
+                        hi = index + 1;
+                    }
+                }
+            }
+            Ok(hi)
+        }
+    }
+}
+
+fn signed_threshold(bound: Bound) -> f64 {
+    match bound {
+        Bound::Preceding(amount) => -amount,
+        Bound::Following(amount) => amount,
+        _ => 0.0,
+    }
+}
+
+fn range_base(
+    rows: &[SortedRow],
+    position: usize,
+    spec: &WindowSpec,
+) -> Result<Option<(f64, f64, usize)>, String> {
+    if spec.order.len() != 1 {
+        return Err(
+            "vm: RANGE with offset requires exactly one ORDER BY column".to_string(),
+        );
+    }
+    let (column, ascending) = spec.order[0];
+    let current = rows[position].row.get(column).cloned().unwrap_or(Value::Null);
+    if current.is_null() {
+        return Ok(None);
+    }
+    let base = numeric_value(&current)?;
+    Ok(Some((base, if ascending { 1.0 } else { -1.0 }, column)))
+}
+
+fn numeric_cell(row: &SortedRow, column: usize) -> Result<Option<f64>, String> {
+    match row.row.get(column) {
+        None => Ok(None),
+        Some(value) if value.is_null() => Ok(None),
+        Some(value) => numeric_value(value).map(Some),
+    }
+}
+
+fn numeric_value(value: &Value) -> Result<f64, String> {
+    match value {
+        Value::Int(value) => Ok(*value as f64),
+        Value::Float(value) => Ok(*value),
+        other => Err(format!(
+            "vm: RANGE offset requires a numeric ORDER BY column, found {other:?}"
+        )),
+    }
 }
 
 fn frame_error(frame: FrameSpec) -> String {
@@ -469,7 +606,7 @@ fn frame_error(frame: FrameSpec) -> String {
 fn row_bound(bound: Bound, position: usize, len: usize, start: bool) -> usize {
     match bound {
         Bound::UnboundedPreceding => 0,
-        Bound::Preceding(n) => position.saturating_sub(n as usize),
+        Bound::Preceding(_) => position.saturating_sub(bound.count().unwrap_or(0)),
         Bound::CurrentRow => {
             if start {
                 position
@@ -477,8 +614,8 @@ fn row_bound(bound: Bound, position: usize, len: usize, start: bool) -> usize {
                 position + 1
             }
         }
-        Bound::Following(n) => {
-            let target = position.saturating_add(n as usize);
+        Bound::Following(_) => {
+            let target = position.saturating_add(bound.count().unwrap_or(0));
             if start {
                 target.min(len)
             } else {

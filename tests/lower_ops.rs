@@ -364,13 +364,12 @@ fn window_lowering_requires_lag_argument_and_rejects_range_offsets() {
         "{error:?}"
     );
 
-    let error = build(&[
+    let _ = build(&[
         ("arg", Attr::Int(0)),
         ("frame", Attr::Str("range".to_string())),
         ("frame_start", Attr::Str("1 preceding".to_string())),
     ])
-    .expect_err("range offsets are unsupported");
-    assert!(matches!(error, LowerError::Unsupported { .. }), "{error:?}");
+    .expect("RANGE offsets are value offsets and now lower");
 
     let error = build(&[
         ("arg", Attr::Int(0)),
@@ -384,5 +383,90 @@ fn window_lowering_requires_lag_argument_and_rejects_range_offsets() {
     let error = build(&[("arg", Attr::Int(0)), ("exclude", Attr::Str("bogus".to_string()))])
         .expect_err("unknown exclusion");
     assert!(matches!(&error, LowerError::BadAttr { attr, .. } if attr == "exclude"), "{error:?}");
+}
+
+
+#[test]
+fn window_lowering_range_offsets_use_values() {
+    let mut module = Module::new();
+    let (_func, entry) = module.add_function("q", vec![], plan_type());
+    let (values, first) = values_and_field(entry, &mut module);
+    let (_second_op, second) = module.add_op(
+        entry,
+        "std.field",
+        vec![first],
+        vec![Type::I64],
+        attrs(&[("col_id", Attr::Int(1))]),
+        vec![],
+    );
+    let (_window_op, window) = module.add_op(
+        entry,
+        "std.window",
+        vec![values, first, second[0]],
+        vec![plan_type()],
+        attrs(&[
+            ("partition", Attr::Str("0".to_string())),
+            ("order", Attr::Str("1".to_string())),
+            ("func", Attr::Str("sum".to_string())),
+            ("arg", Attr::Int(1)),
+            ("frame", Attr::Str("range".to_string())),
+            ("frame_start", Attr::Str("15 preceding".to_string())),
+            ("frame_end", Attr::Str("current row".to_string())),
+        ]),
+        vec![],
+    );
+    module.add_op(entry, "std.return", vec![window[0]], vec![], BTreeMap::new(), vec![]);
+    let plan = lower(&module, &options()).expect("lower range offset");
+    let chunk = Chunk::new(vec![
+        vec![Value::Int(1); 4],
+        vec![
+            Value::Int(10),
+            Value::Int(20),
+            Value::Int(30),
+            Value::Int(40),
+        ],
+    ])
+    .unwrap();
+    let rows = run(&plan, vec![chunk]);
+    let sums: Vec<Value> = rows.iter().map(|row| row[2].clone()).collect();
+    assert_eq!(
+        sums,
+        vec![Value::Int(10), Value::Int(30), Value::Int(50), Value::Int(70)]
+    );
+}
+
+#[test]
+fn window_lowering_range_offsets_need_one_order_key() {
+    use dendro_ir::lower::LowerError;
+
+    let mut module = Module::new();
+    let (_func, entry) = module.add_function("q", vec![], plan_type());
+    let (values, first) = values_and_field(entry, &mut module);
+    let (_second_op, second) = module.add_op(
+        entry,
+        "std.field",
+        vec![first],
+        vec![Type::I64],
+        attrs(&[("col_id", Attr::Int(1))]),
+        vec![],
+    );
+    let (_window_op, window) = module.add_op(
+        entry,
+        "std.window",
+        vec![values, first, second[0]],
+        vec![plan_type()],
+        attrs(&[
+            ("partition", Attr::Str("0".to_string())),
+            ("order", Attr::Str("0,1".to_string())),
+            ("func", Attr::Str("sum".to_string())),
+            ("arg", Attr::Int(1)),
+            ("frame", Attr::Str("range".to_string())),
+            ("frame_start", Attr::Str("15 preceding".to_string())),
+        ]),
+        vec![],
+    );
+    module.add_op(entry, "std.return", vec![window[0]], vec![], BTreeMap::new(), vec![]);
+    let error = lower(&module, &options()).expect_err("two order keys");
+    assert!(matches!(error, LowerError::Unsupported { .. }), "{error:?}");
 }
 

@@ -485,6 +485,14 @@ pub struct ColumnStats {
     pub buckets: Vec<HistogramBucket>,
 }
 
+impl ColumnStats {
+    /// Bits needed to encode any value in `[min, max]`; 0 for a constant column.
+    pub fn value_bits(&self) -> u32 {
+        let span = (self.max as u64).wrapping_sub(self.min as u64);
+        64 - span.leading_zeros()
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct TableStats {
     pub rows: u64,
@@ -514,6 +522,61 @@ impl TableStats {
     pub fn with_column(mut self, column: impl Into<String>, stats: ColumnStats) -> Self {
         self.columns.insert(column.into(), stats);
         self
+    }
+}
+
+/// Table statistics plus a monotonic version.
+///
+/// `ANALYZE` (or any engine-side refresh) writes through [`Self::upsert`], which
+/// bumps [`Self::version`].  Sessions pin that version in their `PlanKey`, so a
+/// plan costed with stale statistics can never be reused: the key stops
+/// matching and the cache misses.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct StatsCatalog {
+    version: u64,
+    tables: BTreeMap<u32, TableStats>,
+}
+
+impl StatsCatalog {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Current statistics version; 0 means "no statistics collected yet".
+    pub fn version(&self) -> u64 {
+        self.version
+    }
+
+    pub fn get(&self, table: u32) -> Option<&TableStats> {
+        self.tables.get(&table)
+    }
+
+    pub fn len(&self) -> usize {
+        self.tables.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.tables.is_empty()
+    }
+
+    /// Store fresh statistics for `table` and bump the version.
+    pub fn upsert(&mut self, table: u32, stats: TableStats) -> u64 {
+        self.tables.insert(table, stats);
+        self.version = self.version.wrapping_add(1);
+        self.version
+    }
+
+    /// Drop statistics for `table` (also a version bump: plans must re-cost).
+    pub fn remove(&mut self, table: u32) -> Option<TableStats> {
+        let removed = self.tables.remove(&table);
+        if removed.is_some() {
+            self.version = self.version.wrapping_add(1);
+        }
+        removed
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = (u32, &TableStats)> {
+        self.tables.iter().map(|(table, stats)| (*table, stats))
     }
 }
 

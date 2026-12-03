@@ -1,7 +1,8 @@
 //! The Arrow VM must fail closed when a runtime does not implement `window`.
 //!
-//! There is no silent fallback to the Value VM: the DAG path reports the
-//! missing hook, the linear path rejects the operator before calling any hook.
+//! There is no silent fallback to the Value VM: plans whose window payload is
+//! not understood by the columnar path report the missing hook, on both the DAG
+//! and the buffered linear path.
 
 use std::cell::Cell;
 use std::rc::Rc;
@@ -133,16 +134,26 @@ fn dag_window_uses_the_hook_when_implemented() {
 }
 
 #[test]
-fn linear_arrow_vm_rejects_window_before_any_hook() {
+fn linear_arrow_vm_buffers_window_and_uses_the_hook() {
     let calls = Rc::new(Cell::new(0));
     let mut runtime = WithWindow {
         chunks: vec![chunk()],
         calls: Rc::clone(&calls),
     };
     let mut sink = Collect::default();
+    ArrowVm::new()
+        .execute(&plan(), FragmentId(0), &mut runtime, &mut sink)
+        .expect("linear path buffers the window input");
+    assert_eq!(calls.get(), 1);
+    assert_eq!(sink.0, 2);
+}
+
+#[test]
+fn linear_arrow_vm_fails_closed_without_a_hook() {
+    let mut runtime = Plain(vec![chunk()]);
+    let mut sink = Collect::default();
     let error = ArrowVm::new()
         .execute(&plan(), FragmentId(0), &mut runtime, &mut sink)
-        .expect_err("linear path has no window support");
-    assert!(error.contains("linear Arrow VM"), "{error}");
-    assert_eq!(calls.get(), 0, "the hook is never reached in the linear path");
+        .expect_err("no hook, no window support");
+    assert!(error.contains("does not implement window"), "{error}");
 }

@@ -405,14 +405,104 @@ fn frame_start_after_end_is_rejected() {
     assert!(error.contains("frame start is after its end"), "{error}");
 }
 
+/// RANGE offsets are values: `n` is encoded as f64 bits after the exclusion.
+fn window_spec_value(
+    partition: &[u32],
+    order: &[(u32, bool)],
+    function: u32,
+    frame: (u32, u32, f64, u32, f64),
+    arg: u32,
+    offset: u32,
+) -> Vec<u32> {
+    let mut payload = vec![partition.len() as u32];
+    payload.extend_from_slice(partition);
+    payload.push(order.len() as u32);
+    for (column, ascending) in order {
+        payload.push(*column);
+        payload.push(u32::from(*ascending));
+    }
+    payload.push(function);
+    payload.push(frame.0);
+    payload.push(frame.1);
+    payload.push(0);
+    payload.push(frame.3);
+    payload.push(0);
+    payload.push(arg);
+    payload.push(offset);
+    payload.push(0);
+    for value in [frame.2, frame.4] {
+        let bits = value.to_bits();
+        payload.extend([bits as u32, (bits >> 32) as u32]);
+    }
+    payload
+}
+
 #[test]
-fn range_frame_with_offsets_is_rejected() {
-    let payload = window_spec(&[0], &[(1, true)], 7, (RANGE, PRECEDING, 1, CURRENT_ROW, 0), 1, 1);
+fn range_offsets_follow_values_not_row_counts() {
+    let chunk = two_columns(
+        &vec![Value::Int(1); 4],
+        &[Value::Int(10), Value::Int(20), Value::Int(30), Value::Int(40)],
+    );
+    let order = [(1u32, true)];
+    let preceding = window_spec_value(&[0], &order, 7, (RANGE, PRECEDING, 15.0, CURRENT_ROW, 0.0), 1, 1);
+    let sums: Vec<Value> = run(preceding, chunk.clone())
+        .into_iter()
+        .map(|row| row[2].clone())
+        .collect();
+    assert_eq!(
+        sums,
+        vec![Value::Int(10), Value::Int(30), Value::Int(50), Value::Int(70)]
+    );
+
+    let following = window_spec_value(&[0], &order, 7, (RANGE, CURRENT_ROW, 0.0, FOLLOWING, 15.0), 1, 1);
+    let sums: Vec<Value> = run(following, chunk)
+        .into_iter()
+        .map(|row| row[2].clone())
+        .collect();
+    assert_eq!(
+        sums,
+        vec![Value::Int(30), Value::Int(50), Value::Int(70), Value::Int(40)]
+    );
+}
+
+#[test]
+fn range_offsets_respect_descending_order() {
+    let chunk = two_columns(
+        &vec![Value::Int(1); 4],
+        &[Value::Int(10), Value::Int(20), Value::Int(30), Value::Int(40)],
+    );
+    let payload = window_spec_value(&[0], &[(1, false)], 7, (RANGE, PRECEDING, 15.0, CURRENT_ROW, 0.0), 1, 1);
+    let rows = run(payload, chunk);
+    // Sorted descending: 40, 30, 20, 10.  PRECEDING looks at larger values.
+    assert_eq!(rows[0][1], Value::Int(40));
+    assert_eq!(rows[0][2], Value::Int(40), "nothing precedes 40");
+    assert_eq!(rows[1][2], Value::Int(70), "40 + 30");
+    assert_eq!(rows[2][2], Value::Int(50), "30 + 20");
+    assert_eq!(rows[3][2], Value::Int(30), "20 + 10");
+}
+
+#[test]
+fn range_offsets_treat_null_keys_as_peer_only() {
+    let chunk = two_columns(
+        &[Value::Int(1), Value::Int(1), Value::Int(1)],
+        &[Value::Int(10), Value::Null, Value::Int(30)],
+    );
+    let payload = window_spec_value(&[0], &[(1, true)], 7, (RANGE, PRECEDING, 15.0, CURRENT_ROW, 0.0), 1, 1);
+    let rows = run(payload, chunk);
+    // Ascending with NULLS LAST: 10, 30, NULL.
+    assert_eq!(rows[0][2], Value::Int(10), "10 is alone: NULL is outside the value window");
+    assert_eq!(rows[1][2], Value::Int(30), "30's window is [15, 30], NULL excluded");
+    assert_eq!(rows[2][2], Value::Null, "NULL row: frame is its peer group, whose value is NULL");
+}
+
+#[test]
+fn range_offsets_require_a_single_order_key() {
+    let payload = window_spec_value(&[], &[(0, true), (1, true)], 7, (RANGE, PRECEDING, 1.0, CURRENT_ROW, 0.0), 0, 1);
     let mut runtime = FixedRuntime(vec![ints(&[1])]);
     let mut sink = Collect::default();
     let error = Vm::new()
         .execute_dag(&plan(payload), FragmentId(0), &mut runtime, &mut sink)
-        .expect_err("range offsets are not supported");
-    assert!(error.contains("RANGE frames with numeric offsets"), "{error}");
+        .expect_err("two order keys");
+    assert!(error.contains("exactly one ORDER BY column"), "{error}");
 }
 

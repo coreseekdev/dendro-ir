@@ -6,8 +6,9 @@
 //! loop.  The bitcode program is decoded into an ExecutionPlan and executed
 //! through the same path.
 //!
-//! The linear path supports Source -> Filter/Project/Limit -> Sink; the DAG
-//! path adds joins and aggregates through Runtime hooks.
+//! The linear path supports Source -> Filter/Project/Limit -> Sink, plus a
+//! buffered Window (the one pipeline breaker it accepts); the DAG path adds
+//! joins and aggregates through Runtime hooks.
 
 use std::collections::{BTreeMap, HashMap};
 
@@ -1887,6 +1888,14 @@ impl ArrowVm {
             return Err("arrow vm: fragment must have one sink".to_string());
         }
         let mut chain = linear_chain(fragment, fragment.sinks[0])?;
+        // A window is a pipeline breaker: it needs the whole input before it can
+        // rank rows, so the linear path buffers instead of rejecting it.
+        if chain
+            .iter()
+            .any(|id| matches!(fragment.operator(*id).op, ExecOp::Window))
+        {
+            return self.execute_buffered(plan, fragment, &chain, runtime, sink);
+        }
         let _sink = chain
             .pop()
             .ok_or_else(|| "arrow vm: empty chain".to_string())?;
@@ -1913,16 +1922,7 @@ impl ArrowVm {
                 let operator = fragment.operator(*operator_id);
                 match &operator.op {
                     ExecOp::Filter | ExecOp::PolicyFilter(_) => {
-                        current = match operator.scalars.first() {
-                            Some(scalar) => match plan.scalar_programs.get(*scalar as usize) {
-                                Some(program) => match current.filter_program(program) {
-                                    Some(Ok(filtered)) => filtered,
-                                    _ => runtime.filter(operator, current)?,
-                                },
-                                None => runtime.filter(operator, current)?,
-                            },
-                            None => runtime.filter(operator, current)?,
-                        };
+                        current = arrow_filter_chunk(plan, operator, current, runtime)?;
                     }
                     ExecOp::Project => {
                         current = runtime.project(operator, current)?;
@@ -1947,6 +1947,91 @@ impl ArrowVm {
 }
 
 impl ArrowVm {
+    /// Linear chain with a pipeline breaker (Window): buffer the input, run the
+    /// blocking operator once, then stream the result through the rest of the
+    /// chain.  Only filters/projects/limits are allowed around the window.
+    fn execute_buffered(
+        &self,
+        plan: &ExecutionPlan,
+        fragment: &Fragment,
+        chain: &[OperatorId],
+        runtime: &mut dyn ArrowRuntime,
+        sink: &mut dyn ArrowSink,
+    ) -> Result<VmStats, VmError> {
+        let source = chain
+            .first()
+            .ok_or_else(|| "arrow vm: empty chain".to_string())?;
+        let source_operator = fragment.operator(*source);
+        if !matches!(source_operator.op, ExecOp::Source(_)) {
+            return Err("arrow vm: chain does not start at Source".to_string());
+        }
+        let mut source = runtime.open_source(source_operator)?;
+        let mut chunks = Vec::new();
+        while let Some(chunk) = source.next()? {
+            if let Some(max) = self.max_batches {
+                if chunks.len() >= max {
+                    return Err(format!("arrow vm: exceeded {max} batches"));
+                }
+            }
+            chunks.push(chunk);
+        }
+        let mut limit = ArrowLimitState::from_chain(fragment, chain);
+        for operator_id in chain.iter().skip(1) {
+            let operator = fragment.operator(*operator_id);
+            match &operator.op {
+                ExecOp::Sink(_) => break,
+                ExecOp::Filter | ExecOp::PolicyFilter(_) => {
+                    let mut out = Vec::with_capacity(chunks.len());
+                    for chunk in chunks {
+                        out.push(arrow_filter_chunk(plan, operator, chunk, runtime)?);
+                    }
+                    chunks = out;
+                }
+                ExecOp::Project => {
+                    let mut out = Vec::with_capacity(chunks.len());
+                    for chunk in chunks {
+                        out.push(runtime.project(operator, chunk)?);
+                    }
+                    chunks = out;
+                }
+                ExecOp::Limit => {
+                    let mut out = Vec::with_capacity(chunks.len());
+                    for chunk in chunks {
+                        out.push(limit.apply(chunk)?);
+                    }
+                    chunks = out;
+                }
+                ExecOp::Window => {
+                    if chunks.is_empty() || chunks.iter().all(crate::arrow_chunk::ArrowChunk::is_empty)
+                    {
+                        chunks = Vec::new();
+                    } else {
+                        let merged = crate::arrow_chunk::ArrowChunk::concat(&chunks)?;
+                        chunks = match merged.window(operator) {
+                            Some(Ok(chunk)) => vec![chunk],
+                            _ => runtime.window(operator, chunks)?,
+                        };
+                    }
+                }
+                other => {
+                    return Err(format!(
+                        "arrow vm: operator {:?} is not supported in the linear Arrow VM",
+                        other
+                    ));
+                }
+            }
+        }
+        let mut stats = VmStats::default();
+        for chunk in chunks {
+            stats.batches += 1;
+            stats.rows += chunk.len();
+            if sink.push(chunk)? == FlowControl::Stop {
+                break;
+            }
+        }
+        Ok(stats)
+    }
+
     pub fn execute_dag(
         &self,
         plan: &ExecutionPlan,
@@ -2204,6 +2289,24 @@ fn arrow_hash_exchange(
         out.push(crate::arrow_chunk::ArrowChunk::concat(&parts)?);
     }
     Ok(out)
+}
+
+fn arrow_filter_chunk(
+    plan: &ExecutionPlan,
+    operator: &Operator,
+    chunk: crate::arrow_chunk::ArrowChunk,
+    runtime: &mut dyn ArrowRuntime,
+) -> Result<crate::arrow_chunk::ArrowChunk, VmError> {
+    match operator.scalars.first() {
+        Some(scalar) => match plan.scalar_programs.get(*scalar as usize) {
+            Some(program) => match chunk.filter_program(program) {
+                Some(Ok(filtered)) => Ok(filtered),
+                _ => runtime.filter(operator, chunk),
+            },
+            None => runtime.filter(operator, chunk),
+        },
+        None => runtime.filter(operator, chunk),
+    }
 }
 
 fn single_input_arrow(

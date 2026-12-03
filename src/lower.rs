@@ -636,6 +636,7 @@ impl Lowerer<'_> {
             payload.push(self.field_ordinal(value, &op.name)?);
         }
         let ordered = !order.is_empty();
+        let order_len = order.len();
         payload.push(order.len() as u32);
         for (index, ascending) in order {
             let value = *exprs.get(index).ok_or_else(|| LowerError::BadAttr {
@@ -668,11 +669,11 @@ impl Lowerer<'_> {
             }
         };
         let default_end = if ordered {
-            (4, 0)
+            (4, 0.0)
         } else {
-            (2, 0)
+            (2, 0.0)
         };
-        let (start_kind, start_n) = parse_bound(op, "frame_start", (0, 0))?;
+        let (start_kind, start_n) = parse_bound(op, "frame_start", (0, 0.0))?;
         let (end_kind, end_n) = parse_bound(op, "frame_end", default_end)?;
         if start_kind == 4 || end_kind == 0 || (start_kind > 4) || (end_kind > 4) {
             return Err(LowerError::BadAttr {
@@ -680,10 +681,14 @@ impl Lowerer<'_> {
                 attr: "frame".to_string(),
             });
         }
-        if mode == 2 && (matches!(start_kind, 1 | 3) || matches!(end_kind, 1 | 3)) {
+        // PostgreSQL: RANGE offsets need exactly one ORDER BY column to add the
+        // offset to.
+        let numeric_range =
+            mode == 2 && (matches!(start_kind, 1 | 3) || matches!(end_kind, 1 | 3));
+        if numeric_range && order_len != 1 {
             return Err(LowerError::Unsupported {
                 op: op.name.clone(),
-                hint: "RANGE frames with numeric offsets are not supported; use ROWS or GROUPS"
+                hint: "RANGE with offset PRECEDING/FOLLOWING requires exactly one ORDER BY column"
                     .to_string(),
             });
         }
@@ -764,10 +769,40 @@ impl Lowerer<'_> {
                 });
             }
         };
-        payload.extend([mode, start_kind, start_n, end_kind, end_n]);
+        // ROWS/GROUPS carry an integral count in the bound word; RANGE carries
+        // the value in the two f64 words appended after the exclusion.
+        let amount_word = |amount: f64| -> Result<u32, LowerError> {
+            if numeric_range {
+                return Ok(0);
+            }
+            if amount < 0.0 || amount.fract() != 0.0 || amount > f64::from(u32::MAX) {
+                return Err(LowerError::BadAttr {
+                    op: op.name.clone(),
+                    attr: "frame".to_string(),
+                });
+            }
+            Ok(amount as u32)
+        };
+        let start_word = amount_word(start_n)?;
+        let end_word = amount_word(end_n)?;
+        payload.extend([mode, start_kind, start_word, end_kind, end_word]);
         payload.push(arg.unwrap_or(crate::window::NO_ARG));
         payload.push(offset);
         payload.push(exclude);
+        if numeric_range {
+            let start_bits = if matches!(start_kind, 1 | 3) {
+                crate::window::encode_range_amount(start_n)
+            } else {
+                [0, 0]
+            };
+            let end_bits = if matches!(end_kind, 1 | 3) {
+                crate::window::encode_range_amount(end_n)
+            } else {
+                [0, 0]
+            };
+            payload.extend(start_bits);
+            payload.extend(end_bits);
+        }
         let id = self.add(ExecOp::Window, vec![input], Vec::new());
         self.fragment.operator_mut(id).payload = payload;
         self.bind(op, id);
@@ -945,8 +980,8 @@ fn parse_indices(op: &Operation, name: &str) -> Result<Vec<usize>, LowerError> {
 fn parse_bound(
     op: &Operation,
     name: &str,
-    default: (u32, u32),
-) -> Result<(u32, u32), LowerError> {
+    default: (u32, f64),
+) -> Result<(u32, f64), LowerError> {
     let Some(attr) = op.attrs.get(name) else {
         return Ok(default);
     };
@@ -957,21 +992,26 @@ fn parse_bound(
         });
     };
     let text = spec.trim().to_ascii_lowercase().replace([' ', ':'], "_");
+    let amount = |raw: &str| -> Option<f64> {
+        raw.parse::<f64>()
+            .ok()
+            .filter(|value| value.is_finite() && *value >= 0.0)
+    };
     let parsed = match text.as_str() {
-        "unbounded_preceding" => Some((0, 0)),
-        "current_row" => Some((2, 0)),
-        "unbounded_following" => Some((4, 0)),
-        "preceding" => Some((1, 1)),
-        "following" => Some((3, 1)),
+        "unbounded_preceding" => Some((0, 0.0)),
+        "current_row" => Some((2, 0.0)),
+        "unbounded_following" => Some((4, 0.0)),
+        "preceding" => Some((1, 1.0)),
+        "following" => Some((3, 1.0)),
         _ => {
             if let Some(rest) = text.strip_prefix("preceding_") {
-                rest.parse::<u32>().ok().map(|amount| (1, amount))
+                amount(rest).map(|value| (1, value))
             } else if let Some(rest) = text.strip_prefix("following_") {
-                rest.parse::<u32>().ok().map(|amount| (3, amount))
+                amount(rest).map(|value| (3, value))
             } else if let Some(head) = text.strip_suffix("_preceding") {
-                head.parse::<u32>().ok().map(|amount| (1, amount))
+                amount(head).map(|value| (1, value))
             } else if let Some(head) = text.strip_suffix("_following") {
-                head.parse::<u32>().ok().map(|amount| (3, amount))
+                amount(head).map(|value| (3, value))
             } else {
                 None
             }

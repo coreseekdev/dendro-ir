@@ -11,6 +11,7 @@ pub struct Session {
     catalog_version: String,
     branch: String,
     snapshot: Option<u64>,
+    stats_version: u64,
     cache: PlanCache,
 }
 
@@ -24,6 +25,7 @@ impl Session {
             catalog_version: catalog_version.into(),
             branch: branch.into(),
             snapshot: None,
+            stats_version: 0,
             cache: PlanCache::new(capacity),
         }
     }
@@ -54,9 +56,24 @@ impl Session {
         &mut self.cache
     }
 
-    /// Key for a plan under this session's catalog/branch/snapshot.
+    pub fn stats_version(&self) -> u64 {
+        self.stats_version
+    }
+
+    /// Point the session at a statistics version; cached plans are costed
+    /// against the old stats, so they are dropped.
+    pub fn set_stats_version(&mut self, stats_version: u64) {
+        if self.stats_version != stats_version {
+            self.stats_version = stats_version;
+            self.cache.clear();
+        }
+    }
+
+    /// Key for a plan under this session's catalog/branch/snapshot/stats.
     pub fn plan_key(&self, plan: &ExecutionPlan) -> Result<PlanKey, String> {
-        let mut key = plan.plan_key(self.catalog_version.clone(), self.branch.clone())?;
+        let mut key = plan
+            .plan_key(self.catalog_version.clone(), self.branch.clone())?
+            .with_stats_version(self.stats_version);
         if let Some(snapshot) = self.snapshot {
             key = key.with_snapshot(snapshot);
         }
@@ -75,6 +92,12 @@ impl Session {
         self.branch = branch.into();
         self.snapshot = None;
         self.cache.clear();
+    }
+
+    /// Builder form of [`Self::set_stats_version`] for a fresh session.
+    pub fn with_stats_version(mut self, stats_version: u64) -> Self {
+        self.stats_version = stats_version;
+        self
     }
 
     /// Drop every cached plan (catalog or branch changed).

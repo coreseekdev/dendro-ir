@@ -16,6 +16,9 @@ pub struct PlanKey {
     pub isa_version: u32,
     /// Commit the plan was bound against (git-like snapshot).
     pub snapshot: Option<u64>,
+    /// Version of the table statistics the plan was costed with.  Bumped
+    /// whenever `ANALYZE`/stats updates land, so stale cost decisions miss.
+    pub stats_version: u64,
 }
 
 impl PlanKey {
@@ -41,11 +44,18 @@ impl PlanKey {
             branch: branch.into(),
             isa_version: program.isa_version,
             snapshot: None,
+            stats_version: 0,
         })
     }
 
     pub fn with_snapshot(mut self, snapshot: u64) -> Self {
         self.snapshot = Some(snapshot);
+        self
+    }
+
+    /// Pin the statistics version used to cost the plan.
+    pub fn with_stats_version(mut self, stats_version: u64) -> Self {
+        self.stats_version = stats_version;
         self
     }
 
@@ -61,6 +71,7 @@ impl PlanKey {
             && self.branch == other.branch
             && self.isa_version == other.isa_version
             && self.snapshot == other.snapshot
+            && self.stats_version == other.stats_version
     }
 }
 

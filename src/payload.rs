@@ -32,7 +32,29 @@ impl ColumnEncoding {
     }
 }
 
-/// Pick an encoding from cardinality and width.
+/// Pick an encoding from table statistics: cardinality decides dictionary,
+/// the min/max span decides bit packing.  This is the entry point planners
+/// should use — no width guess is needed.
+pub fn choose_encoding_from_stats(
+    rows: u64,
+    ndv: u64,
+    stats: &crate::meta::ColumnStats,
+) -> ColumnEncoding {
+    if rows == 0 {
+        return ColumnEncoding::Plain;
+    }
+    // Few distinct values relative to the row count: a dictionary pays for itself.
+    if ndv > 0 && ndv.saturating_mul(4) < rows {
+        return ColumnEncoding::Dictionary;
+    }
+    let bits = stats.value_bits();
+    if bits > 0 && bits <= 8 {
+        return ColumnEncoding::BitPacked;
+    }
+    ColumnEncoding::Plain
+}
+
+/// Pick an encoding from an explicit cardinality and width estimate.
 pub fn choose_encoding(rows: u64, ndv: u64, width_bits: u32) -> ColumnEncoding {
     if ndv > 0 && ndv.saturating_mul(4) < rows {
         return ColumnEncoding::Dictionary;

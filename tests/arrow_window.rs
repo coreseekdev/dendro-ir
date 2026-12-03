@@ -327,3 +327,74 @@ fn ntile_lag_lead_parity() {
     }
 }
 
+
+fn framed_value(
+    partition: &[u32],
+    order: &[(u32, bool)],
+    function: u32,
+    frame: (u32, u32, f64, u32, f64),
+    arg: u32,
+    offset: u32,
+) -> Vec<u32> {
+    let mut payload = vec![partition.len() as u32];
+    payload.extend_from_slice(partition);
+    payload.push(order.len() as u32);
+    for (column, ascending) in order {
+        payload.push(*column);
+        payload.push(u32::from(*ascending));
+    }
+    payload.push(function);
+    payload.push(frame.0);
+    payload.push(frame.1);
+    payload.push(0);
+    payload.push(frame.3);
+    payload.push(0);
+    payload.push(arg);
+    payload.push(offset);
+    payload.push(0);
+    for value in [frame.2, frame.4] {
+        let bits = value.to_bits();
+        payload.extend([bits as u32, (bits >> 32) as u32]);
+    }
+    payload
+}
+
+#[test]
+fn range_offset_parity() {
+    let values = chunk(vec![
+        vec![Value::Int(1); 4],
+        vec![
+            Value::Int(10),
+            Value::Int(20),
+            Value::Int(30),
+            Value::Int(40),
+        ],
+    ]);
+    let payloads = [
+        framed_value(&[0], &[(1, true)], 7, (2, 1, 15.0, 2, 0.0), 1, 1),
+        framed_value(&[0], &[(1, false)], 7, (2, 1, 15.0, 2, 0.0), 1, 1),
+        framed_value(&[0], &[(1, true)], 7, (2, 2, 0.0, 3, 15.0), 1, 1),
+    ];
+    for payload in payloads {
+        assert_parity(payload, vec![values.clone()]);
+    }
+}
+
+#[test]
+fn linear_arrow_vm_runs_a_window() {
+    let values = chunk(vec![
+        vec![Value::Int(1); 3],
+        vec![Value::Int(30), Value::Int(10), Value::Int(20)],
+    ]);
+    let payload = framed(&[0], &[(1, true)], 7, (2, 0, 0, 2, 0), 1, 1);
+    let expected = run_value(payload.clone(), vec![values.clone()]);
+    let arrow = ArrowChunk::from_value_chunk(&values).unwrap();
+    let mut runtime = ArrowSource(vec![arrow]);
+    let mut sink = ArrowCollect::default();
+    ArrowVm::new()
+        .execute(&plan(payload), FragmentId(0), &mut runtime, &mut sink)
+        .expect("linear window");
+    let actual: Vec<String> = sink.0.into_iter().flatten().collect();
+    assert_eq!(expected, actual);
+}
+

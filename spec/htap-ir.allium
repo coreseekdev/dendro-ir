@@ -132,6 +132,12 @@ entity TxnContext {
 -- Flows (distributed data movement)
 -- ------------------------------------------------------------
 
+entity DmlStatement {
+    kind: insert | update | delete
+    table: Integer
+    logical: Boolean
+}
+
 entity BranchStatement {
     kind: create | drop | use | show | merge | checkpoint | reopen
     name: String
@@ -240,6 +246,11 @@ rule BranchStatementsNameABranch {
     ensures: stmt.name != ""
 }
 
+rule DmlStaysLogical {
+    when: dml: DmlStatement.created
+    ensures: dml.logical = true
+}
+
 rule BarrierStaysAboveScan {
     when: policy: PolicyFilter.created
     requires: policy.uses_barrier
@@ -308,6 +319,3 @@ invariant BranchesHaveNames {
 ------------------------------------------------------------
 
 open question "分支合并冲突的策略：拒绝并要求手工解决，还是提供 auto-merge（同键同 op 可合并）？"
-open question "列编码选择阈值：字典/bitpack 的切换点是否需要按统计而非固定比例？"
-open question "catalog stats 的版本键：manifest version 足够，还是需要独立 stats version？"
-open question "写-only/tombstone：UPDATE/DELETE 在 IR 中保留为逻辑 DML，还是降为 append-only mutation？"
