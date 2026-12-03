@@ -68,6 +68,8 @@
   `RelType::bind_ids`/`column_by_id` 提供绑定与寻址。
 - G3：`ExecutionPlan::plan_key(catalog, branch)` 与 `to_bitcode_with_key`；编码后 `metadata.plan_hash`
   即 key 的十六进制，解码后保持一致。
+- G1 消费方切流：`ops::lookup_op` 对 `std.*` 回退到 `schema_std_gen`，tblgen-only 的 op 已可解析，
+  剩余工作可以逐 op 切换而不必一次性替换注册表。
 - G5：tblgen `scan` 增加 `branch`（`as_of` 已有）；`payload::ScanSpec` 增加 `as_of`/`branch`，
   旧 payload 无尾部字段时解码为 None，新 payload 经 bitcode 往返保留。
 
