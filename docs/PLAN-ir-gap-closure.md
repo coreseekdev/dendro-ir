@@ -1,6 +1,6 @@
 # PLAN：IR 缺口收敛（lowering / 物理算子 / 类型持久化 / 校验 / 代价）
 
-> 状态：待执行（2026-12-03 拟定）。执行证据以测试与提交为准，不以计划为准。
+> 状态：S1–S5 已完成（2026-12-03）；S6–S10 待执行。执行证据以测试与提交为准，不以计划为准。
 
 ## 0. 基线
 
@@ -87,27 +87,66 @@
 - 若时间允许：`ScalarStep::Cast { to: u8 }` + VM 实现（Int↔Float↔Text 的窄集），支撑 `std.cast` lowering；
 - 验收：`tests/cost_model.rs` 增加 join 选择性用例；cast 用例（如放开）。
 
-### S6 — 规则与文本（可拆分）
+### S6 — lowering 完整性（window / aggregate 函数 / 多键 join / LIMIT 生效）
 
-- `SortElimination`：child provided ordering 已满足 required 时，用 child 替代 Sort；
-- `AggregatePushdown`（可选）：filter 下推到 aggregate 的 group key；
-- `text`：pretty/sexp 打印 `txn` 与 `flow` 注解（当前只在 bitcode 中）；
-- 验收：`tests/sort_elimination.rs`；文本 round-trip 含 txn。
+背景：S1 的 lowering 只覆盖“能跑通”的最小子集，以下四处在测试里被规避，必须补齐。
 
-### S7 — placement / coverage（延后）
+- **LIMIT 语义**：`ExecOp::Limit` 当前在 VM 里是直通（payload 不生效）。实现 `[limit, offset]`，
+  Value 与 Arrow 两条路径都要裁剪；lowering 写 payload；`tests/vm_limit.rs`。
+- **聚合函数**：`std.aggregate` 的 `aggs` 属性目前无法表达（`Attr` 只有 Str/Int/Bool），lowering 产出的
+  payload 是 `agg_count=0`。先按字符串约定 `"sum:0,count:*"` 解析为 `(func, arg_index)`，再写 payload；
+  若约定不够用，再评估给 `Attr` 增加 `List`（见决策 D4）。验收 sum/count/min/max 各一例。
+- **WINDOW lowering**：`std.window` 仍报 `Unsupported`。按 VM 的 payload 约定
+  `[分区数, 分区列.., 排序列数, (列,升序).., 函数]` 生成 payload，分区/排序列必须是 field；
+  验收 row_number 与 rank 各一例。
+- **多键 join**：`std.join` 的 `on` 目前只接受单对 field 相等。支持 `std.logic(AND)` 链拆成多对，
+  非等值条件返回 `Unsupported`。验收两键 join。
 
-- 物理 IR 增加 locality/coverage 字段，交接给调度层；只做字段与校验，不做调度策略。
+验收：`tests/lower_ops.rs` + `tests/vm_limit.rs`；lowering 不再有“能降级但语义为空”的算子。
+
+### S7 — 多 block 与子查询 lowering
+
+- 支持 region 内多 block 的**线性**链（branch 仍报 `Unsupported`，留给控制流阶段）；
+- `std.subquery_scan`：把子 region 递归 lower 成同一 fragment 的子计划并串接；
+- `std.cte`：body region 内联（非递归），`std.iterative_scan` 继续 `Unsupported`；
+- 诊断：嵌套 lower 失败时保留外层算子名与内层错误（错误链，不丢上下文）。
+
+验收：`tests/lower_regions.rs`（subquery_scan 端到端、cte 内联、错误链）。
+
+### S8 — 规则补齐
+
+- `SortElimination`：child 的 provided ordering 已满足 required 时用 child 替代 Sort；
+- `LimitPushdownThroughProject`；`AggregatePushdown`（filter 谓词只引用 group key 时）；
+- 多表 join 重排：3 表以内枚举顺序，超出保持现状（不引入搜索爆炸）；
+- 验收：`tests/rules_extra.rs`，每类规则至少一正一反（不该触发时不触发）。
+
+### S9 — 文本形式补齐
+
+- `text::pretty` / `text::sexp` 打印并解析 plan 级 `txn` 与 `flow` 注解（目前只在 bitcode 里）；
+- 保证 `print → parse` 后 bitcode 字节一致（golden 对比）；
+- 验收：`tests/text_plan.rs`。
+
+### S10 — placement / coverage（字段与校验）
+
+- 物理 IR 增加 locality / coverage 字段（`ScanSpec` 或 `Source` 属性），只做字段、编解码与校验，
+- 不做调度策略；与 `src/schedule.rs` 的 node 分配解耦。
+- 验收：`tests/placement.rs`（字段往返 + 校验拒绝非法组合）。
 
 ## 3. 依赖顺序
 
 ```text
-S1 lowering ──┬─> S2 exec ops ──> S1 补映射（semi/setop/distinct）
-              ├─> S4 verifier schema（依赖 S3 的 schema 字段）
-              └─> S6 规则
-S3 bitcode types ──> S4
-S5 代价/cast 独立
-S7 最后
+S1 lowering ──> S2 exec ops ──> S6 lowering 完整性（limit/聚合函数/window/多键 join）
+                  │                    │
+                  │                    └─> S7 多 block / 子查询
+                  ├─> S3 bitcode schema ──> S4 verifier schema
+                  ├─> S5 代价/cast
+                  └─> S8 规则补齐（依赖 S6 的 window/聚合 payload）
+S9 文本形式（依赖 S7 的 txn/flow 形态稳定）
+S10 placement/coverage 最后
 ```
+
+依赖要点：S6 之前不要动 S8 的规则，否则规则要跟着 payload 约定改两次；S9 必须在 S7 之后，
+否则文本要重写。
 
 ## 4. 每阶段的完成定义（DoD）
 
@@ -125,10 +164,32 @@ S7 最后
 | D1 lowering 入口 | A. 纯函数 `lower(&Module)`；B. `exec.Factory` trait 抽象 | **A**（先直连，等 DistSQL 运行体再做 trait） |
 | D2 schema 存放 | A. `Operator.output`；B. fragment 级表 | **A**（与算子同生命周期，便于校验） |
 | D3 SetOp 语义 | A. UNION/EXCEPT/INTERSECT × ALL；B. 仅 UNION | **A**（一次做全，VM 成本不高） |
+| D4 聚合/窗口属性 | A. 字符串约定（`"sum:0,count:*"`）；B. 扩展 `Attr::List` | **A**（先不动 model，验证约定够用再改） |
+| D5 LIMIT 语义 | A. payload `[limit, offset]`；B. 仅 limit | **A**（offset 在分页场景必需） |
 
 ## 6. 执行记录
 
-状态：**S1–S5 全部完成**（S6/S7 不在本次 goal 范围）。
+状态：**S1–S5 全部完成**；下一阶段为 S6–S10（见下）。
+
+### 6.1 下一阶段（S6–S10）的执行顺序与出口条件
+
+1. **S6 lowering 完整性**：先修 LIMIT（当前 VM 直通，是正确性问题），再补聚合函数 payload、
+   WINDOW、多键 join。出口：`tests/lower_ops.rs` + `tests/vm_limit.rs` 全绿，且 lowering 不再产生“空语义”算子。
+2. **S7 多 block/子查询**：subquery_scan → 同 fragment 子计划；cte 内联；iterative_scan 仍报错。
+   出口：`tests/lower_regions.rs`。
+3. **S8 规则补齐**：SortElimination、LimitPushdownThroughProject、AggregatePushdown、3 表内重排。
+   出口：`tests/rules_extra.rs`，含“不该触发”的反例。
+4. **S9 文本形式**：txn/flow 打印与解析，print→parse→encode 字节一致。出口：`tests/text_plan.rs`。
+5. **S10 placement/coverage**：只做字段、编解码、校验，不做调度策略。出口：`tests/placement.rs`。
+
+### 6.2 S1–S5 暴露的已知缺口（S6 的输入）
+
+- `std.limit` 已 lowering，但 VM 的 `Limit` 分支是直通，**limit 实际未生效**；
+- `std.aggregate` 降级后 `agg_count=0`，即聚合函数完全缺失；
+- `std.window` 仍 `Unsupported`；
+- `std.join` 只支持单对 field 等值；
+- `lower()` 只接受单 block，`subquery_scan/cte` 未映射；
+- lowering 未设置 `Operator.output`（S3 的 schema 字段目前要靠手搭计划才能验证）。
 
 - S5（完成）：`CostModel::estimate_join_rows/join_selectivity`（NDV 已知用 1/max(ndv)，否则 10% 笛卡尔积），
   `Implement` 的 join 输出改用该估计；`ScalarStep::Cast` + `CastKind`（int↔float、int→text、text→int），
