@@ -11,7 +11,13 @@
 //! MERGE BRANCH <from> INTO <into>
 //! CHECKPOINT [AS '<message>']
 //! REOPEN BRANCH <name>
+//! SHOW CONFLICTS
+//! RESOLVE <table> <key> WITH OURS|THEIRS|DELETE|(<row values>)
 //! ```
+//!
+//! `MERGE` records conflicting rows instead of aborting: the merge commit keeps
+//! the target branch's row and lists the conflicts, and they stay active until a
+//! `RESOLVE` commit on that branch clears them (`CommitGraph::conflicts`).
 //!
 //! and the table version clause
 //! `FROM <table> FOR SYSTEM_TIME AS OF '<commit|epoch-ms|ISO8601>'`, which
@@ -20,10 +26,11 @@
 //! `as_of` snapshot (`ScanSpec::as_of`), so a plan never reads "latest"
 //! implicitly.
 
+use crate::scalar::Value;
 use crate::session::Session;
-use crate::txn::{CommitGraph, CommitId, TxnError};
+use crate::txn::{Change, CommitGraph, CommitId, TxnError};
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum BranchStatement {
     Create {
         name: String,
@@ -48,6 +55,24 @@ pub enum BranchStatement {
     Reopen {
         name: String,
     },
+    ShowConflicts,
+    Resolve {
+        table: u32,
+        key: i64,
+        choice: ResolveChoice,
+    },
+}
+
+/// How `RESOLVE` settles a row.
+#[derive(Clone, Debug, PartialEq)]
+pub enum ResolveChoice {
+    /// Keep the target branch's row (also clears the conflict).
+    Ours,
+    /// Take the merged branch's row.
+    Theirs,
+    Delete,
+    /// Write an explicit row image.
+    Row(Vec<Value>),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -73,10 +98,21 @@ pub struct BranchRow {
     pub parent: Option<String>,
 }
 
+/// One active conflict, rendered for `SHOW CONFLICTS`.
 #[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ConflictRow {
+    pub table: u32,
+    pub key: i64,
+    pub base: Option<String>,
+    pub ours: Option<String>,
+    pub theirs: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
 pub enum BranchOutcome {
     Command { tag: String, affected: u64 },
     Rows(Vec<BranchRow>),
+    Conflicts(Vec<ConflictRow>),
 }
 
 /// Parse a branch statement.  `Ok(None)` means the text is not a branch
@@ -148,7 +184,123 @@ pub fn parse(sql: &str) -> Result<Option<BranchStatement>, BranchError> {
         require_end(rest)?;
         return Ok(Some(BranchStatement::Reopen { name }));
     }
+    if let Some(rest) = keyword(text, "SHOW CONFLICTS") {
+        require_end(rest)?;
+        return Ok(Some(BranchStatement::ShowConflicts));
+    }
+    if let Some(rest) = keyword(text, "RESOLVE") {
+        let (table, rest) = ident(rest, "table id")?;
+        let table = table.parse::<u32>().map_err(|_| {
+            BranchError::Syntax("RESOLVE needs a numeric table id".to_string())
+        })?;
+        let (key, rest) = ident(rest, "row key")?;
+        let key = key.parse::<i64>().map_err(|_| {
+            BranchError::Syntax("RESOLVE needs a numeric row key".to_string())
+        })?;
+        let rest = keyword(rest, "WITH")
+            .ok_or_else(|| BranchError::Syntax("RESOLVE needs WITH <choice>".to_string()))?;
+        let choice = if let Some(rest) = keyword(rest, "OURS") {
+            require_end(rest)?;
+            ResolveChoice::Ours
+        } else if let Some(rest) = keyword(rest, "THEIRS") {
+            require_end(rest)?;
+            ResolveChoice::Theirs
+        } else if let Some(rest) = keyword(rest, "DELETE") {
+            require_end(rest)?;
+            ResolveChoice::Delete
+        } else {
+            let (values, rest) = parse_row(rest)?;
+            require_end(rest)?;
+            ResolveChoice::Row(values)
+        };
+        return Ok(Some(BranchStatement::Resolve { table, key, choice }));
+    }
     Ok(None)
+}
+
+/// Parse a row image literal: `(1, 'text', NULL, 1.5, true)`.
+fn parse_row(text: &str) -> Result<(Vec<Value>, &str), BranchError> {
+    let trimmed = text.trim_start();
+    if !trimmed.starts_with('(') {
+        return Err(BranchError::Syntax(
+            "RESOLVE expects OURS, THEIRS, DELETE or a row literal".to_string(),
+        ));
+    }
+    let mut values = Vec::new();
+    let mut token = String::new();
+    let mut quoted = false;
+    let mut quote: Option<char> = None;
+    let mut index = 1usize;
+    while index < trimmed.len() {
+        let ch = trimmed[index..]
+            .chars()
+            .next()
+            .ok_or_else(|| BranchError::Syntax("unterminated row literal".to_string()))?;
+        match quote {
+            Some(active) if ch == active => {
+                let next = trimmed[index + ch.len_utf8()..].chars().next();
+                if next == Some(active) {
+                    token.push(active);
+                    index += 2 * ch.len_utf8();
+                } else {
+                    quote = None;
+                    index += ch.len_utf8();
+                }
+            }
+            Some(_) => {
+                token.push(ch);
+                index += ch.len_utf8();
+            }
+            None => match ch {
+                '\'' | '"' => {
+                    quoted = true;
+                    quote = Some(ch);
+                    index += ch.len_utf8();
+                }
+                ',' => {
+                    values.push(parse_value(token.trim(), quoted)?);
+                    token.clear();
+                    quoted = false;
+                    index += 1;
+                }
+                ')' => {
+                    if !token.trim().is_empty() || quoted {
+                        values.push(parse_value(token.trim(), quoted)?);
+                    }
+                    return Ok((values, &trimmed[index + 1..]));
+                }
+                _ => {
+                    token.push(ch);
+                    index += ch.len_utf8();
+                }
+            },
+        }
+    }
+    Err(BranchError::Syntax("unterminated row literal".to_string()))
+}
+
+fn parse_value(token: &str, quoted: bool) -> Result<Value, BranchError> {
+    if quoted {
+        return Ok(Value::Text(token.to_string()));
+    }
+    if token.eq_ignore_ascii_case("null") {
+        return Ok(Value::Null);
+    }
+    if token.eq_ignore_ascii_case("true") {
+        return Ok(Value::Bool(true));
+    }
+    if token.eq_ignore_ascii_case("false") {
+        return Ok(Value::Bool(false));
+    }
+    if let Ok(value) = token.parse::<i64>() {
+        return Ok(Value::Int(value));
+    }
+    if let Ok(value) = token.parse::<f64>() {
+        return Ok(Value::Float(value));
+    }
+    Err(BranchError::Syntax(format!(
+        "cannot parse row value `{token}` (quote text)"
+    )))
 }
 
 /// Run a parsed statement against the commit graph and the session.
@@ -231,8 +383,51 @@ pub fn execute(
                 return Ok(command("MERGE BRANCH (fast-forward)", 0));
             }
             let txn = graph.begin_write(into)?;
-            graph.merge_write_checked(&txn, source, format!("merge {from} into {into}"))?;
-            Ok(command("MERGE BRANCH", 0))
+            let outcome =
+                graph.merge_write_recorded(&txn, source, format!("merge {from} into {into}"))?;
+            if outcome.conflicts.is_empty() {
+                Ok(command("MERGE BRANCH", 0))
+            } else {
+                Ok(BranchOutcome::Command {
+                    tag: format!("MERGE BRANCH ({} conflicts)", outcome.conflicts.len()),
+                    affected: outcome.conflicts.len() as u64,
+                })
+            }
+        }
+        BranchStatement::ShowConflicts => {
+            let rows = graph
+                .conflicts(session.branch())
+                .into_iter()
+                .map(|conflict| ConflictRow {
+                    table: conflict.table,
+                    key: conflict.key,
+                    base: conflict.base.map(|image| format!("{image:?}")),
+                    ours: conflict.ours.map(|image| format!("{image:?}")),
+                    theirs: conflict.theirs.map(|image| format!("{image:?}")),
+                })
+                .collect();
+            Ok(BranchOutcome::Conflicts(rows))
+        }
+        BranchStatement::Resolve { table, key, choice } => {
+            let branch = session.branch().to_string();
+            let conflict = graph
+                .conflicts(&branch)
+                .into_iter()
+                .find(|conflict| conflict.table == *table && conflict.key == *key)
+                .ok_or(TxnError::UnknownConflict {
+                    table: *table,
+                    key: *key,
+                })?;
+            let change = resolve_change(&conflict, choice)?;
+            let txn = graph.begin_write(&branch)?;
+            graph.commit_resolution(
+                &txn,
+                *table,
+                *key,
+                change,
+                format!("resolve table {table} key {key}"),
+            )?;
+            Ok(command("RESOLVE", 1))
         }
         BranchStatement::Checkpoint { message } => {
             let branch = session.branch().to_string();
@@ -250,6 +445,37 @@ pub fn execute(
             Ok(command("REOPEN BRANCH", 0))
         }
     }
+}
+
+/// Turn a `RESOLVE` choice into the change that must be applied.  `Ours`
+/// needs no data change: the merge kept ours in place.
+fn resolve_change(
+    conflict: &crate::txn::MergeConflict,
+    choice: &ResolveChoice,
+) -> Result<Option<Change>, TxnError> {
+    let table = conflict.table;
+    let key = conflict.key;
+    let before = conflict.ours.clone().or_else(|| conflict.base.clone());
+    let change = match choice {
+        ResolveChoice::Ours => None,
+        ResolveChoice::Theirs => match (&conflict.theirs, before) {
+            (Some(after), Some(before)) => Some(Change::update(table, key, before, after.clone())),
+            (Some(after), None) => Some(Change::insert(table, key, after.clone())),
+            (None, Some(before)) => Some(Change::delete(table, key, before)),
+            (None, None) => {
+                return Err(TxnError::MissingRowImage { table, key });
+            }
+        },
+        ResolveChoice::Delete => match before {
+            Some(before) => Some(Change::delete(table, key, before)),
+            None => return Err(TxnError::MissingRowImage { table, key }),
+        },
+        ResolveChoice::Row(values) => match before {
+            Some(before) => Some(Change::update(table, key, before, values.clone())),
+            None => Some(Change::insert(table, key, values.clone())),
+        },
+    };
+    Ok(change)
 }
 
 fn command(tag: impl Into<String>, affected: u64) -> BranchOutcome {

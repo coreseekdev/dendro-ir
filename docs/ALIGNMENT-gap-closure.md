@@ -283,6 +283,28 @@ REOPEN BRANCH <name>
 - 测试：`tests/txn_merge.rs` 8 例（不相交合并、改 vs 删、同值收敛、同 op 不同值冲突、
   双删收敛、分叉前变更不重放、全量冲突返回、校验器拒绝跨表不变式）。
 
+### 12.4 冲突表与 RESOLVE（2026-12-03）
+
+- **落表**：`BranchStatement::Merge` 改走 `CommitGraph::merge_write_recorded`——冲突不再让
+  merge 失败，而是写进合并提交的 `conflicts` 字段；冲突键保留目标分支（ours）的行，
+  非冲突键正常应用。合并提交 + 冲突列表就是“冲突表”的版本化来源，不需要额外物理表。
+- **查询**：`SHOW CONFLICTS` 返回 `ConflictRow{table,key,base,ours,theirs}`（行镜像渲染为文本）；
+  `CommitGraph::conflicts(branch)` 沿第一父链回放：合并提交写入冲突，`resolutions` 删除冲突，
+  得到当前活跃集合。
+- **RESOLVE**：`RESOLVE <table> <key> WITH OURS|THEIRS|DELETE|(<row values>)`
+  在当前会话分支上生成一个解决提交：
+  - `OURS`：不产生数据变更，只记录解决（合并时已保留 ours）；
+  - `THEIRS`：按对方镜像写 update/insert/delete；
+  - `DELETE`：删除该行（需要 ours/base 镜像作为 before）；
+  - `(<values>)`：写显式行镜像（update 或 insert）。
+  行字面量支持 `NULL`、`true/false`、整数、浮点、单/双引号字符串（`''` 转义）。
+- **语义细节**：折叠历史时，未解决的冲突会“钉住” ours（`conflict_pin`），防止第二父链的
+  变更在 `row_at`/`diff_from` 中覆盖目标分支；解决提交在其后应用，因此最终值正确。
+- 仍保留 `merge_write_checked`（冲突即 abort）和 `merge_write_checked_with`（不变式校验），
+  供“发布必须干净”的调用方使用；按表策略开关仍待定。
+- 测试：`tests/branch.rs` 11 例（含落表 + SHOW、THEIRS/OURS 解决、行字面量与未知冲突），
+  `tests/txn_merge.rs` 8 例。
+
 ## 13. 统计版本 / 统计驱动编码 / 线性 Arrow Window / RANGE 偏移（2026-12-03）
 
 ### 13.1 统计可更新，版本进计划键

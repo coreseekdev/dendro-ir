@@ -136,6 +136,11 @@ entity MergeConflict {
     theirs: RowImage?
 }
 
+entity Resolution {
+    table_id: Integer
+    key: Integer
+}
+
 entity TxnContext {
     branch: Branch
     base: Commit?
@@ -258,6 +263,11 @@ rule BranchStatementsNameABranch {
     when: stmt: BranchStatement.created
     requires: stmt.kind != show
     ensures: stmt.name != ""
+}
+
+rule ResolutionsNameARow {
+    when: resolution: Resolution.created
+    ensures: resolution.table_id >= 0 and resolution.key >= 0
 }
 
 rule MergeConflictsNameARow {

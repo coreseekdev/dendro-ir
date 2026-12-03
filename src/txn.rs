@@ -33,6 +33,11 @@ pub struct Commit {
     pub at_ms: u64,
     /// Row-level changes carried by this commit (git-like patch).
     pub changes: Vec<Change>,
+    /// Conflicts this merge could not apply.  They stay active until a later
+    /// commit on the branch resolves them.
+    pub conflicts: Vec<MergeConflict>,
+    /// Conflicts this commit resolved.
+    pub resolutions: Vec<Resolution>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -144,6 +149,11 @@ pub enum TxnError {
     /// A merge validator rejected the merged change set (invariant across
     /// tables, e.g. an entity whose parent row disappeared).
     InvariantViolation(String),
+    /// `RESOLVE` named a row that has no active conflict on this branch.
+    UnknownConflict { table: u32, key: i64 },
+    /// The chosen side of a conflict carries no row image, so it cannot be
+    /// applied without inventing one.
+    MissingRowImage { table: u32, key: i64 },
     /// `main` cannot be dropped: it is the root of every branch.
     ProtectedBranch(String),
     /// An `AS OF` literal that is neither a commit id nor a timestamp.
@@ -175,6 +185,13 @@ impl std::fmt::Display for TxnError {
             TxnError::InvariantViolation(message) => {
                 write!(f, "merge would break an invariant: {message}")
             }
+            TxnError::UnknownConflict { table, key } => {
+                write!(f, "no active conflict on table {table} key {key}")
+            }
+            TxnError::MissingRowImage { table, key } => write!(
+                f,
+                "conflict on table {table} key {key} has no row image for the chosen side"
+            ),
             TxnError::ProtectedBranch(name) => write!(f, "cannot drop branch `{name}`"),
             TxnError::BadAsOf(raw) => write!(
                 f,
@@ -185,6 +202,23 @@ impl std::fmt::Display for TxnError {
 }
 
 impl std::error::Error for TxnError {}
+
+/// A conflict resolution recorded on a commit.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Resolution {
+    pub table: u32,
+    pub key: i64,
+}
+
+/// Result of a merge that records conflicts instead of aborting.
+#[derive(Clone, Debug, PartialEq)]
+pub struct MergeOutcome {
+    pub commit: CommitId,
+    /// Changes that merged cleanly and were applied by the commit.
+    pub changes: Vec<Change>,
+    /// Conflicts left for `RESOLVE`.
+    pub conflicts: Vec<MergeConflict>,
+}
 
 /// One row that both sides changed differently.
 #[derive(Clone, Debug, PartialEq)]
@@ -229,6 +263,27 @@ pub struct AcceptAll;
 impl MergeCheck for AcceptAll {
     fn check(&self, _graph: &CommitGraph, _merged: &[Change]) -> Result<(), TxnError> {
         Ok(())
+    }
+}
+
+/// Effective change for a merge's unresolved conflict: the target branch's row
+/// stays, so folds and diffs must not let the other side's history overwrite it.
+fn conflict_pin(conflict: &MergeConflict) -> Change {
+    match &conflict.ours {
+        Some(row) => Change {
+            table: conflict.table,
+            key: conflict.key,
+            op: ChangeOp::Update,
+            before: conflict.base.clone(),
+            after: Some(row.clone()),
+        },
+        None => Change {
+            table: conflict.table,
+            key: conflict.key,
+            op: ChangeOp::Delete,
+            before: conflict.base.clone(),
+            after: None,
+        },
     }
 }
 
@@ -340,6 +395,20 @@ impl CommitGraph {
         changes: Vec<Change>,
         at_ms: u64,
     ) -> Result<CommitId, TxnError> {
+        self.new_commit_full(parents, branch, message, changes, Vec::new(), Vec::new(), at_ms)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn new_commit_full(
+        &mut self,
+        parents: Vec<CommitId>,
+        branch: &str,
+        message: &str,
+        changes: Vec<Change>,
+        conflicts: Vec<MergeConflict>,
+        resolutions: Vec<Resolution>,
+        at_ms: u64,
+    ) -> Result<CommitId, TxnError> {
         if !parents.is_empty() {
             for parent in &parents {
                 if !self.commits.contains_key(parent) {
@@ -367,6 +436,8 @@ impl CommitGraph {
             message: message.to_string(),
             at_ms,
             changes,
+            conflicts,
+            resolutions,
         };
         self.commits.insert(id, commit);
         self.branches.insert(branch.to_string(), id);
@@ -447,8 +518,20 @@ impl CommitGraph {
     ) -> BTreeMap<(u32, i64), Change> {
         let mut out = BTreeMap::new();
         for commit in self.history_since(base, tip) {
-            for change in self.changes_of(commit) {
+            let Some(entry) = self.commits.get(&commit) else {
+                continue;
+            };
+            for change in &entry.changes {
                 out.insert((change.table, change.key), change.clone());
+            }
+            // A merge keeps ours for every unresolved conflict: without this
+            // pin the second parent's change would win when the history is
+            // folded in parent order.
+            for conflict in &entry.conflicts {
+                out.insert(
+                    (conflict.table, conflict.key),
+                    conflict_pin(conflict),
+                );
             }
         }
         out
@@ -486,13 +569,21 @@ impl CommitGraph {
     pub fn row_at(&self, commit: CommitId, table: u32, key: i64) -> Option<RowImage> {
         let mut row = None;
         for id in self.history_since(None, commit) {
-            for change in self.changes_of(id) {
+            let Some(entry) = self.commits.get(&id) else {
+                continue;
+            };
+            for change in &entry.changes {
                 if change.table == table && change.key == key {
                     row = if change.op == ChangeOp::Delete {
                         None
                     } else {
                         change.after.clone()
                     };
+                }
+            }
+            for conflict in &entry.conflicts {
+                if conflict.table == table && conflict.key == key {
+                    row = conflict.ours.clone();
                 }
             }
         }
@@ -541,6 +632,122 @@ impl CommitGraph {
         }
         check.check(self, &merged.changes)?;
         self.new_commit_with(vec![head, other], &txn.branch, &message.into(), merged.changes)
+    }
+
+    /// Merge `other` into the branch, **recording** conflicts instead of
+    /// aborting.  Conflicting keys keep the target branch's row; the merge
+    /// commit lists them and [`Self::conflicts`] exposes them until a
+    /// resolution commit lands.
+    pub fn merge_write_recorded(
+        &mut self,
+        txn: &WriteTxn,
+        other: CommitId,
+        message: impl Into<String>,
+    ) -> Result<MergeOutcome, TxnError> {
+        self.merge_write_recorded_with(txn, other, message, &AcceptAll)
+    }
+
+    /// Recorded merge with a pre-commit invariant check.
+    pub fn merge_write_recorded_with(
+        &mut self,
+        txn: &WriteTxn,
+        other: CommitId,
+        message: impl Into<String>,
+        check: &dyn MergeCheck,
+    ) -> Result<MergeOutcome, TxnError> {
+        let head = self
+            .branches
+            .get(&txn.branch)
+            .copied()
+            .ok_or_else(|| TxnError::UnknownBranch(txn.branch.clone()))?;
+        if head != txn.expected_head {
+            return Err(TxnError::NonFastForward {
+                expected: txn.expected_head,
+                actual: head,
+            });
+        }
+        let merged = self.merge_changes(head, other);
+        check.check(self, &merged.changes)?;
+        let conflicts = merged.conflicts;
+        let commit = self.new_commit_full(
+            vec![head, other],
+            &txn.branch,
+            &message.into(),
+            merged.changes.clone(),
+            conflicts.clone(),
+            Vec::new(),
+            0,
+        )?;
+        Ok(MergeOutcome {
+            commit,
+            changes: merged.changes,
+            conflicts,
+        })
+    }
+
+    /// Resolve one conflict: record the resolution and, when `change` is given,
+    /// apply it in the same commit.
+    pub fn commit_resolution(
+        &mut self,
+        txn: &WriteTxn,
+        table: u32,
+        key: i64,
+        change: Option<Change>,
+        message: impl Into<String>,
+    ) -> Result<CommitId, TxnError> {
+        let head = self
+            .branches
+            .get(&txn.branch)
+            .copied()
+            .ok_or_else(|| TxnError::UnknownBranch(txn.branch.clone()))?;
+        if head != txn.expected_head {
+            return Err(TxnError::NonFastForward {
+                expected: txn.expected_head,
+                actual: head,
+            });
+        }
+        let changes: Vec<Change> = change.into_iter().collect();
+        self.new_commit_full(
+            vec![head],
+            &txn.branch,
+            &message.into(),
+            changes,
+            Vec::new(),
+            vec![Resolution { table, key }],
+            0,
+        )
+    }
+
+    /// Active conflicts on a branch: conflicts introduced by merge commits on
+    /// its first-parent chain that no later commit resolved.
+    pub fn conflicts(&self, branch: &str) -> Vec<MergeConflict> {
+        let Some(head) = self.branches.get(branch).copied() else {
+            return Vec::new();
+        };
+        let mut chain = Vec::new();
+        let mut seen = std::collections::BTreeSet::new();
+        let mut current = Some(head);
+        while let Some(id) = current {
+            if !seen.insert(id) {
+                break;
+            }
+            chain.push(id);
+            current = self.commits.get(&id).and_then(|commit| commit.parents.first().copied());
+        }
+        chain.reverse();
+        let mut active: BTreeMap<(u32, i64), MergeConflict> = BTreeMap::new();
+        for id in chain {
+            let Some(commit) = self.commits.get(&id) else {
+                continue;
+            };
+            for conflict in &commit.conflicts {
+                active.insert((conflict.table, conflict.key), conflict.clone());
+            }
+            for resolution in &commit.resolutions {
+                active.remove(&(resolution.table, resolution.key));
+            }
+        }
+        active.into_values().collect()
     }
 
     /// True when `ancestor` is reachable from `descendant` through parents.

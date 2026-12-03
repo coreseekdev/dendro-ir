@@ -1,5 +1,6 @@
 use dendro_ir::branch::{
     execute, parse, rewrite_time_travel, BranchError, BranchOutcome, BranchStatement,
+    ResolveChoice,
 };
 use dendro_ir::session::Session;
 use dendro_ir::scalar::Value;
@@ -68,6 +69,42 @@ fn parses_every_branch_statement() {
             name: "main".to_string(),
         }
     );
+
+    assert_eq!(parse_ok("SHOW CONFLICTS"), BranchStatement::ShowConflicts);
+    assert_eq!(
+        parse_ok("RESOLVE 3 7 WITH THEIRS"),
+        BranchStatement::Resolve {
+            table: 3,
+            key: 7,
+            choice: ResolveChoice::Theirs,
+        }
+    );
+    assert_eq!(
+        parse_ok("RESOLVE 3 7 WITH (1, 'a', NULL, 1.5, true)"),
+        BranchStatement::Resolve {
+            table: 3,
+            key: 7,
+            choice: ResolveChoice::Row(vec![
+                Value::Int(1),
+                Value::Text("a".to_string()),
+                Value::Null,
+                Value::Float(1.5),
+                Value::Bool(true),
+            ]),
+        }
+    );
+    assert_eq!(
+        parse_ok("RESOLVE 3 7 WITH DELETE"),
+        BranchStatement::Resolve {
+            table: 3,
+            key: 7,
+            choice: ResolveChoice::Delete,
+        }
+    );
+    assert!(matches!(
+        parse("RESOLVE 3 7 WITH nope").unwrap_err(),
+        BranchError::Syntax(_)
+    ));
 
     assert!(parse("SELECT 1").unwrap().is_none());
     assert!(matches!(
@@ -246,18 +283,142 @@ fn merge_reports_row_conflicts() {
             vec![Change::delete(1, 7, vec![Value::Int(0)])],
         )
         .unwrap();
-    let error = execute(&mut graph, &mut session, &parse_ok("MERGE BRANCH main INTO feature"))
-        .expect_err("same row, different op");
-    match error {
-        TxnError::Conflicts(conflicts) => {
-            assert_eq!(conflicts.len(), 1);
-            assert_eq!((conflicts[0].table, conflicts[0].key), (1, 7));
-            // MERGE main INTO feature: ours is feature's delete, theirs main's update.
-            assert_eq!(conflicts[0].ours, None);
-            assert_eq!(conflicts[0].theirs, Some(vec![Value::Int(1)]));
+    let outcome = execute(&mut graph, &mut session, &parse_ok("MERGE BRANCH main INTO feature"))
+        .expect("conflicts are recorded, not fatal");
+    assert_eq!(
+        outcome,
+        BranchOutcome::Command {
+            tag: "MERGE BRANCH (1 conflicts)".to_string(),
+            affected: 1
         }
-        other => panic!("unexpected error: {other:?}"),
-    }
+    );
+    let conflicts = graph.conflicts("feature");
+    assert_eq!(conflicts.len(), 1);
+    assert_eq!((conflicts[0].table, conflicts[0].key), (1, 7));
+    // MERGE main INTO feature: ours is feature's delete, theirs main's update.
+    assert_eq!(conflicts[0].ours, None);
+    assert_eq!(conflicts[0].theirs, Some(vec![Value::Int(1)]));
+
+    execute(&mut graph, &mut session, &parse_ok("USE BRANCH feature")).unwrap();
+    let outcome = execute(&mut graph, &mut session, &parse_ok("SHOW CONFLICTS")).unwrap();
+    let BranchOutcome::Conflicts(rows) = outcome else {
+        panic!("show conflicts returns rows");
+    };
+    assert_eq!(rows.len(), 1);
+    assert_eq!((rows[0].table, rows[0].key), (1, 7));
+    assert_eq!(rows[0].theirs.as_deref(), Some("[Int(1)]"));
+
+    // The conflicting key keeps ours until resolved.
+    let head = graph.head("feature").unwrap();
+    assert!(graph.changes_of(head).iter().all(|change| change.key != 7));
+    assert_eq!(graph.row_at(head, 1, 7), None);
+}
+
+#[test]
+fn resolve_theirs_applies_the_other_side() {
+    let mut graph = CommitGraph::new();
+    let mut session = session("main");
+    execute(&mut graph, &mut session, &parse_ok("CREATE BRANCH feature")).unwrap();
+    let base = graph.head("main").unwrap();
+    graph
+        .commit_changes_on(
+            "main",
+            vec![base],
+            "ours-update",
+            vec![Change::update(4, 1, vec![Value::Int(0)], vec![Value::Int(2)])],
+        )
+        .unwrap();
+    graph
+        .commit_changes_on(
+            "feature",
+            vec![base],
+            "theirs-update",
+            vec![Change::update(4, 1, vec![Value::Int(0)], vec![Value::Int(3)])],
+        )
+        .unwrap();
+    execute(&mut graph, &mut session, &parse_ok("MERGE BRANCH main INTO feature")).unwrap();
+    assert_eq!(graph.conflicts("feature").len(), 1);
+    execute(&mut graph, &mut session, &parse_ok("USE BRANCH feature")).unwrap();
+
+    execute(&mut graph, &mut session, &parse_ok("RESOLVE 4 1 WITH THEIRS")).unwrap();
+    assert!(graph.conflicts("feature").is_empty(), "resolution clears the row");
+    // MERGE main INTO feature: ours is feature's 3, theirs is main's 2.
+    let head = graph.head("feature").unwrap();
+    assert_eq!(graph.row_at(head, 4, 1), Some(vec![Value::Int(2)]));
+    assert!(graph
+        .changes_of(head)
+        .iter()
+        .any(|change| change.table == 4 && change.key == 1 && change.after == Some(vec![Value::Int(2)])));
+}
+
+#[test]
+fn resolve_ours_keeps_the_target_row() {
+    let mut graph = CommitGraph::new();
+    let mut session = session("main");
+    execute(&mut graph, &mut session, &parse_ok("CREATE BRANCH feature")).unwrap();
+    let base = graph.head("main").unwrap();
+    graph
+        .commit_changes_on(
+            "main",
+            vec![base],
+            "ours",
+            vec![Change::update(4, 2, vec![Value::Int(0)], vec![Value::Int(7)])],
+        )
+        .unwrap();
+    graph
+        .commit_changes_on(
+            "feature",
+            vec![base],
+            "theirs",
+            vec![Change::update(4, 2, vec![Value::Int(0)], vec![Value::Int(8)])],
+        )
+        .unwrap();
+    execute(&mut graph, &mut session, &parse_ok("MERGE BRANCH main INTO feature")).unwrap();
+    execute(&mut graph, &mut session, &parse_ok("USE BRANCH feature")).unwrap();
+
+    execute(&mut graph, &mut session, &parse_ok("RESOLVE 4 2 WITH OURS")).unwrap();
+    assert!(graph.conflicts("feature").is_empty());
+    // MERGE main INTO feature: ours is feature's 8.
+    let head = graph.head("feature").unwrap();
+    assert_eq!(graph.row_at(head, 4, 2), Some(vec![Value::Int(8)]), "ours stays");
+}
+
+#[test]
+fn resolve_delete_row_literal_and_unknown_conflict() {
+    let mut graph = CommitGraph::new();
+    let mut session = session("main");
+    execute(&mut graph, &mut session, &parse_ok("CREATE BRANCH feature")).unwrap();
+    let base = graph.head("main").unwrap();
+    graph
+        .commit_changes_on(
+            "main",
+            vec![base],
+            "ours",
+            vec![Change::update(5, 1, vec![Value::Int(0)], vec![Value::Int(1)])],
+        )
+        .unwrap();
+    graph
+        .commit_changes_on(
+            "feature",
+            vec![base],
+            "theirs",
+            vec![Change::update(5, 1, vec![Value::Int(0)], vec![Value::Int(2)])],
+        )
+        .unwrap();
+    execute(&mut graph, &mut session, &parse_ok("MERGE BRANCH main INTO feature")).unwrap();
+    execute(&mut graph, &mut session, &parse_ok("USE BRANCH feature")).unwrap();
+
+    let error = execute(&mut graph, &mut session, &parse_ok("RESOLVE 5 9 WITH OURS"))
+        .expect_err("no conflict on that row");
+    assert!(matches!(error, TxnError::UnknownConflict { table: 5, key: 9 }));
+
+    execute(&mut graph, &mut session, &parse_ok("RESOLVE 5 1 WITH (42, 'x')")).unwrap();
+    let head = graph.head("feature").unwrap();
+    assert_eq!(
+        graph.row_at(head, 5, 1),
+        Some(vec![Value::Int(42), Value::Text("x".to_string())])
+    );
+    assert!(graph.conflicts("feature").is_empty());
 }
 
 #[test]
