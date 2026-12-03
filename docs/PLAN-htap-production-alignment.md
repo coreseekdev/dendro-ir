@@ -379,7 +379,7 @@ cascades_rules 覆盖计划形状。
 
 验收：`tests/fault_tolerance.rs`（重试耗尽、信用窗口、配额、故障重分配）。
 
-状态（2026-12-04，完成）：`src/fault.rs`；测试 4 例。
+状态（2026-12-04，完成）：`src/fault.rs` + `Schedule::reassign`；测试 5 例。
 
 ### H19 流式 exactly-once
 
@@ -391,7 +391,7 @@ cascades_rules 覆盖计划形状。
 
 验收：`tests/streaming_exactly_once.rs`（重启不重不丢、gap、late、rescale）。
 
-状态（2026-12-04，完成）：`src/stream_exec.rs`；测试 4 例。
+状态（2026-12-04，完成）：`src/stream_exec.rs`（含 delete 去重）；测试 5 例。
 
 ### H20 安全、可观测与兼容
 

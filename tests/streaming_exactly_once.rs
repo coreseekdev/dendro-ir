@@ -33,6 +33,24 @@ fn restart_dedupes_redelivered_offsets_and_keeps_state() {
 }
 
 #[test]
+fn deletes_are_checkpointed_and_not_replayed() {
+    let mut ex = executor();
+    assert!(ex.insert(0, 0, b"a", 10, 100).unwrap());
+    assert!(ex.insert(0, 1, b"b", 5, 101).unwrap());
+    assert!(ex.delete(0, 2, b"a", 102).unwrap());
+    assert_eq!(ex.total(), 5);
+    let checkpoint = ex.checkpoint();
+
+    let mut restored = executor();
+    restored.restore(&checkpoint);
+    assert_eq!(restored.total(), 5);
+    assert!(!restored.delete(0, 2, b"a", 102).unwrap(), "replayed delete");
+    assert_eq!(restored.total(), 5);
+    assert!(restored.insert(0, 3, b"a", 7, 103).unwrap());
+    assert_eq!(restored.total(), 12);
+}
+
+#[test]
 fn offset_gaps_are_rejected_without_advancing() {
     let mut ex = executor();
     assert!(ex.insert(0, 0, b"a", 1, 10).unwrap());

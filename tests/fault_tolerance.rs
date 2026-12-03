@@ -2,10 +2,11 @@
 
 use std::collections::BTreeMap;
 
+use dendro_ir::exec_plan::{ExecOp, ExecutionPlan, Fragment, FragmentId, PortRef, SinkKind, SourceKind};
 use dendro_ir::fault::{
     Cluster, CreditWindow, Node, ResourceLimit, ResourceUsage, RetryPolicy, Task, TaskState,
 };
-use dendro_ir::schedule::NodeId;
+use dendro_ir::schedule::{NodeId, Schedule};
 
 #[test]
 fn retry_budget_is_consumed_and_tasks_fail_when_exhausted() {
@@ -54,6 +55,24 @@ fn memory_and_spill_limits_are_enforced() {
     assert!(!usage.spill(20, limit), "would exceed spill budget");
     usage.release_memory(20);
     assert_eq!(usage.memory_bytes, 0);
+}
+
+#[test]
+fn schedule_can_move_a_fragment_to_a_healthy_node() {
+    let mut fragment = Fragment::new(FragmentId(0));
+    let source = fragment.add_operator(ExecOp::Source(SourceKind::Values));
+    let sink = fragment.add_operator(ExecOp::Sink(SinkKind::Result));
+    fragment.operator_mut(sink).inputs = vec![PortRef::new(source, 0)];
+    fragment.sources.push(source);
+    fragment.sinks.push(sink);
+    let mut plan = ExecutionPlan::new(FragmentId(0));
+    plan.add_fragment(fragment);
+
+    let mut schedule = Schedule::round_robin(&plan, 3).expect("schedule");
+    assert_eq!(schedule.node(FragmentId(0)), Some(NodeId(0)));
+    schedule.reassign(FragmentId(0), NodeId(2)).expect("reassign");
+    assert_eq!(schedule.node(FragmentId(0)), Some(NodeId(2)));
+    assert!(schedule.reassign(FragmentId(0), NodeId(9)).is_err());
 }
 
 #[test]

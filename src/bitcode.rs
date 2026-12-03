@@ -302,6 +302,19 @@ impl BitcodeProgram {
         Ok(())
     }
 
+    /// Check this program against a read window, e.g. before decoding a file
+    /// from an older node during a rolling upgrade.
+    pub fn check_version(&self, policy: VersionPolicy) -> Result<(), String> {
+        if policy.can_read(self.format_version) {
+            Ok(())
+        } else {
+            Err(format!(
+                "bitcode: format version {} outside read window {}..={}",
+                self.format_version, policy.min_read, policy.current
+            ))
+        }
+    }
+
     pub fn new() -> Self {
         Self {
             format_version: FORMAT_VERSION,

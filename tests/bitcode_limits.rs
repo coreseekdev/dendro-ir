@@ -27,6 +27,14 @@ fn version_policy_defines_the_readable_window() {
     assert!(!policy.can_read(4), "newer than this build");
     assert!(policy.needs_upgrade(1));
     assert!(!policy.needs_upgrade(3));
+
+    let mut program = BitcodeProgram::new();
+    program.format_version = 1;
+    program.check_version(policy).expect("readable");
+    let error = program
+        .check_version(VersionPolicy::new(0, 0))
+        .expect_err("too new");
+    assert!(error.contains("read window"), "{error}");
 }
 
 #[test]

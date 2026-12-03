@@ -100,6 +100,20 @@ impl Schedule {
         self.node_count
     }
 
+    /// Move a fragment after a node failure.  The caller re-validates against
+    /// the plan once the new placement is complete.
+    pub fn reassign(&mut self, fragment: FragmentId, node: NodeId) -> Result<(), String> {
+        if node.0 >= self.node_count {
+            return Err(format!(
+                "schedule: node {:?} out of range (node_count {})",
+                node,
+                self.node_count
+            ));
+        }
+        self.assignments.insert(fragment, node);
+        Ok(())
+    }
+
     pub fn fragments_on(&self, node: NodeId) -> Vec<FragmentId> {
         self.assignments
             .iter()
