@@ -189,6 +189,12 @@ H1–H6 的“契约层”已完成（见各阶段状态段）；下面把仍然
 验收：`tests/lower_dml.rs`（合法/非法 DML、returning、往返）；`tests/scalar_ops.rs`
 （每个标量算子的类型与执行）。
 
+状态（2026-12-03，大部分完成）：Insert/Update/Delete 已按 `std` 操作数降为
+`ExecOp::Dml`（Merge/Upsert 用 `table` 属性），DML token 直接作为 sink；bitcode
+新增 Dml opcode（56–61）保证种类往返。`between/in_list/like/case` 已展开为标量
+步骤（Like/Select 为新步骤），`tests/lower_dml.rs` 3 例、`tests/lower_scalar_ops.rs`
+4 例。剩余：`std.function` 需要函数注册表（放到 H8）。
+
 ### H8 约束执行与函数注册表接入
 
 范围：

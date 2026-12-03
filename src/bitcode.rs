@@ -75,6 +75,12 @@ pub enum Opcode {
     SetOpExcept = 53,
     SetOpIntersect = 54,
     Distinct = 55,
+    DmlInsert = 56,
+    DmlUpdate = 57,
+    DmlDelete = 58,
+    DmlMerge = 59,
+    DmlUpsert = 60,
+    DmlReturning = 61,
 }
 
 impl Opcode {
@@ -122,6 +128,12 @@ impl Opcode {
             53 => Ok(Self::SetOpExcept),
             54 => Ok(Self::SetOpIntersect),
             55 => Ok(Self::Distinct),
+            56 => Ok(Self::DmlInsert),
+            57 => Ok(Self::DmlUpdate),
+            58 => Ok(Self::DmlDelete),
+            59 => Ok(Self::DmlMerge),
+            60 => Ok(Self::DmlUpsert),
+            61 => Ok(Self::DmlReturning),
             other => Err(format!("unknown bitcode opcode {other}")),
         }
     }
@@ -1183,6 +1195,8 @@ const STEP_NOP: u32 = 13;
 const STEP_AND: u32 = 14;
 const STEP_OR: u32 = 15;
 const STEP_CAST: u32 = 16;
+const STEP_LIKE: u32 = 17;
+const STEP_SELECT: u32 = 18;
 
 fn encode_string(out: &mut Vec<u32>, value: &str) {
     out.push(value.len() as u32);
@@ -1272,6 +1286,12 @@ fn encode_scalar_program(program: &ScalarProgram) -> Vec<u32> {
                     crate::scalar::CastKind::TextToInt => 3,
                 });
             }
+            ScalarStep::Like { negated, escape } => {
+                out.push(STEP_LIKE);
+                out.push(u32::from(*negated));
+                out.push(escape.map_or(0, |ch| ch as u32));
+            }
+            ScalarStep::Select => out.push(STEP_SELECT),
             ScalarStep::Nop => out.push(STEP_NOP),
             ScalarStep::And => out.push(STEP_AND),
             ScalarStep::Or => out.push(STEP_OR),
@@ -1318,6 +1338,15 @@ fn decode_scalar_program(operands: &[u32]) -> Result<ScalarProgram, String> {
     for _ in 0..step_count {
         let opcode = cursor.next()?;
         let step = match opcode {
+            STEP_LIKE => {
+                let negated = cursor.next()? != 0;
+                let escape = match cursor.next()? {
+                    0 => None,
+                    value => char::from_u32(value),
+                };
+                ScalarStep::Like { negated, escape }
+            }
+            STEP_SELECT => ScalarStep::Select,
             STEP_COLUMN => ScalarStep::Column(cursor.next()?),
             STEP_CONST_NULL => ScalarStep::Const(Value::Null),
             STEP_CONST_BOOL => ScalarStep::Const(Value::Bool(cursor.next()? != 0)),

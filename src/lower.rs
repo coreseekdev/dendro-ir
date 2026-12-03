@@ -9,13 +9,14 @@ use std::collections::BTreeMap;
 
 use crate::exec_plan::{
     SetOpKind,
-    AggregateKind, AggregateMode, ExecOp, ExecutionPlan, Fragment, FragmentId, JoinKind,
-    Operator, OperatorId, PortRef, SinkKind, SourceKind,
+    AggregateKind, AggregateMode, DmlKind, ExecOp, ExecutionPlan, Fragment, FragmentId,
+    JoinKind, Operator, OperatorId, PortRef, SinkKind, SourceKind,
 };
 use crate::memo::{PhysicalProperties, SortKey};
 use crate::model::{
     Attr, ColId, ColumnType, Module, Operation, RelType, Type, ValueDef, ValueId,
 };
+use crate::exec_plan::DmlSpec;
 use crate::payload::ScanSpec;
 use crate::scalar::{ArithOp, CompareOp, ScalarProgram, ScalarStep, Value};
 
@@ -152,8 +153,13 @@ impl Lowerer<'_> {
                         .get(&value)
                         .copied()
                         .ok_or(LowerError::UnknownValue(value))?;
-                    let id = self.add(ExecOp::Sink(SinkKind::Result), vec![input], Vec::new());
-                    self.root = Some(id);
+                    if matches!(self.fragment.operator(input.operator).op, ExecOp::Dml(_)) {
+                        self.root = Some(input.operator);
+                    } else {
+                        let id =
+                            self.add(ExecOp::Sink(SinkKind::Result), vec![input], Vec::new());
+                        self.root = Some(id);
+                    }
                 }
                 continue;
             }
@@ -397,14 +403,24 @@ impl Lowerer<'_> {
                 self.inherit_output(id, input);
                 self.bind(op, id);
             }
+            "std.insert" | "std.update" | "std.delete" | "std.merge" | "std.upsert" => {
+                self.lower_dml(op)?;
+            }
             // Expression ops produce no operator; they are compiled when a
             // relational operator references them.
             "std.table" | "std.field" | "std.literal" | "std.compare" | "std.logic"
-            | "std.arith" | "std.not" => {}
+            | "std.arith" | "std.not" | "std.between" | "std.in_list" | "std.like"
+            | "std.case" => {}
             "std.return" | "std.yield" => {
                 let input = self.operand(op, 0)?;
-                let id = self.add(ExecOp::Sink(SinkKind::Result), vec![input], Vec::new());
-                self.root = Some(id);
+                // A DML token is already the plan's sink: do not wrap it in a
+                // second Result sink.
+                if matches!(self.fragment.operator(input.operator).op, ExecOp::Dml(_)) {
+                    self.root = Some(input.operator);
+                } else {
+                    let id = self.add(ExecOp::Sink(SinkKind::Result), vec![input], Vec::new());
+                    self.root = Some(id);
+                }
             }
             other => {
                 return Err(LowerError::Unsupported {
@@ -414,6 +430,66 @@ impl Lowerer<'_> {
                 });
             }
         }
+        Ok(())
+    }
+
+    /// Lower INSERT/UPDATE/DELETE/MERGE/UPSERT to `ExecOp::Dml`.
+    ///
+    /// Insert/Update/Delete take the table as operand 0; Merge/Upsert use a
+    /// `table` attribute because their first operand is the input relation.
+    fn lower_dml(&mut self, op: &Operation) -> Result<(), LowerError> {
+        let kind = match op.name.as_str() {
+            "std.insert" => DmlKind::Insert,
+            "std.update" => DmlKind::Update,
+            "std.delete" => DmlKind::Delete,
+            "std.merge" => DmlKind::Merge,
+            _ => DmlKind::Upsert,
+        };
+        let (table_value, input_index, predicate_index) = match kind {
+            DmlKind::Insert => (op.operands.first().copied(), Some(1), None),
+            DmlKind::Update => (op.operands.first().copied(), Some(1), Some(2)),
+            DmlKind::Delete => (op.operands.first().copied(), None, Some(1)),
+            DmlKind::Merge | DmlKind::Upsert => (
+                op.operands.first().copied(),
+                Some(0),
+                None,
+            ),
+            DmlKind::Returning => (None, None, None),
+        };
+        let table = match op.attrs.get("table") {
+            Some(Attr::Str(name)) => name.clone(),
+            _ => {
+                let value = table_value.ok_or_else(|| LowerError::BadAttr {
+                    op: op.name.clone(),
+                    attr: "table".to_string(),
+                })?;
+                let defining = self.defining_op(value)?;
+                self.string_attr(defining, "name")?.to_string()
+            }
+        };
+        let table_id = self
+            .options
+            .table_ids
+            .get(&table)
+            .copied()
+            .ok_or(LowerError::UnknownTable {
+                op: op.name.clone(),
+                table: table.clone(),
+            })?;
+        let mut inputs = Vec::new();
+        if let Some(index) = input_index {
+            if let Ok(port) = self.operand(op, index) {
+                inputs.push(port);
+            }
+        }
+        let mut scalars = Vec::new();
+        if let Some(index) = predicate_index {
+            let predicate = self.operand_value(op, index)?;
+            scalars.push(self.program_id(self.compile(predicate)?));
+        }
+        let id = self.add(ExecOp::Dml(kind), inputs, scalars);
+        self.fragment.operator_mut(id).payload = DmlSpec::new(table_id).encode();
+        self.bind(op, id);
         Ok(())
     }
 
@@ -657,6 +733,95 @@ impl Lowerer<'_> {
                 let mut steps = self.expr_steps(self.operand_value(op, 0)?)?;
                 steps.extend(self.expr_steps(self.operand_value(op, 1)?)?);
                 steps.push(ScalarStep::Arith(self.arith(op)?));
+                Ok(steps)
+            }
+            "std.between" => {
+                let input = self.operand_value(op, 0)?;
+                let low = self.operand_value(op, 1)?;
+                let high = self.operand_value(op, 2)?;
+                let negated = matches!(op.attrs.get("negated"), Some(Attr::Bool(true)));
+                let mut steps = self.expr_steps(input)?;
+                steps.extend(self.expr_steps(low)?);
+                steps.push(ScalarStep::Compare(CompareOp::Ge));
+                steps.extend(self.expr_steps(input)?);
+                steps.extend(self.expr_steps(high)?);
+                steps.push(ScalarStep::Compare(CompareOp::Le));
+                steps.push(ScalarStep::And);
+                if negated {
+                    steps.push(ScalarStep::Not);
+                }
+                Ok(steps)
+            }
+            "std.in_list" => {
+                let input = self.operand_value(op, 0)?;
+                let negated = matches!(op.attrs.get("negated"), Some(Attr::Bool(true)));
+                if op.operands.len() < 2 {
+                    return Err(LowerError::BadAttr {
+                        op: op.name.clone(),
+                        attr: "list".to_string(),
+                    });
+                }
+                let mut steps = Vec::new();
+                for (index, item) in op.operands.iter().skip(1).enumerate() {
+                    steps.extend(self.expr_steps(input)?);
+                    steps.extend(self.expr_steps(*item)?);
+                    steps.push(ScalarStep::Compare(CompareOp::Eq));
+                    if index > 0 {
+                        steps.push(ScalarStep::Or);
+                    }
+                }
+                if negated {
+                    steps.push(ScalarStep::Not);
+                }
+                Ok(steps)
+            }
+            "std.like" => {
+                let input = self.operand_value(op, 0)?;
+                let pattern = self.operand_value(op, 1)?;
+                let negated = matches!(op.attrs.get("negated"), Some(Attr::Bool(true)));
+                let escape = match op.attrs.get("escape") {
+                    Some(Attr::Str(text)) => text.trim_matches('\'').chars().next(),
+                    _ => None,
+                };
+                let mut steps = self.expr_steps(input)?;
+                steps.extend(self.expr_steps(pattern)?);
+                steps.push(ScalarStep::Like { negated, escape });
+                Ok(steps)
+            }
+            "std.case" => {
+                let has_else = matches!(op.attrs.get("has_else"), Some(Attr::Bool(true)));
+                let exprs: Vec<ValueId> = op.operands.clone();
+                if exprs.is_empty() {
+                    return Err(LowerError::BadAttr {
+                        op: op.name.clone(),
+                        attr: "operands".to_string(),
+                    });
+                }
+                let pairs = if has_else {
+                    (exprs.len() - 1) / 2
+                } else {
+                    exprs.len() / 2
+                };
+                if exprs.len() != pairs * 2 + usize::from(has_else) {
+                    return Err(LowerError::BadAttr {
+                        op: op.name.clone(),
+                        attr: "operands".to_string(),
+                    });
+                }
+                let mut steps = if has_else {
+                    self.expr_steps(*exprs.last().expect("else exists"))?
+                } else {
+                    vec![ScalarStep::Const(Value::Null)]
+                };
+                for index in (0..pairs).rev() {
+                    let condition = exprs[index * 2];
+                    let value = exprs[index * 2 + 1];
+                    let mut next = self.expr_steps(condition)?;
+                    next.extend(self.expr_steps(value)?);
+                    next.extend(steps);
+                    next.push(ScalarStep::Select);
+                    steps = next;
+                }
                 Ok(steps)
             }
             "std.not" => {

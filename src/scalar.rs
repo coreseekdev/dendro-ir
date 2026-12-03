@@ -74,6 +74,10 @@ pub enum ScalarStep {
     Or,
     /// Narrow type conversion (see [`CastKind`]).
     Cast(CastKind),
+    /// SQL LIKE with `%`/`_` and an optional escape character.
+    Like { negated: bool, escape: Option<char> },
+    /// Three-way select: `cond ? then : else` (NULL is false).
+    Select,
     /// No-op; used when linking programs so jump offsets stay valid.
     Nop,
     JumpIfNotTrue(u32),
@@ -241,6 +245,34 @@ impl ScalarProgram {
                         other => return Err(format!("scalar: NOT on {other:?}")),
                     };
                     stack.push(result);
+                    pc += 1;
+                }
+                ScalarStep::Like { negated, escape } => {
+                    let pattern = pop(&mut stack)?;
+                    let input = pop(&mut stack)?;
+                    let result = match (input, pattern) {
+                        (Value::Null, _) | (_, Value::Null) => Value::Null,
+                        (Value::Text(text), Value::Text(pattern)) => {
+                            let matched = like_match(&text, &pattern, *escape);
+                            Value::Bool(matched != *negated)
+                        }
+                        (input, pattern) => {
+                            return Err(format!(
+                                "scalar: LIKE on {input:?} and {pattern:?}"
+                            ));
+                        }
+                    };
+                    stack.push(result);
+                    pc += 1;
+                }
+                ScalarStep::Select => {
+                    let otherwise = pop(&mut stack)?;
+                    let then = pop(&mut stack)?;
+                    let condition = pop(&mut stack)?;
+                    stack.push(match condition {
+                        Value::Bool(true) => then,
+                        _ => otherwise,
+                    });
                     pc += 1;
                 }
                 ScalarStep::And => {
@@ -416,4 +448,52 @@ impl CompiledFilter {
         };
         matches!(compare(self.op, value, &self.constant), Value::Bool(true))
     }
+}
+
+/// SQL LIKE matcher with '%' (any run), '_' (one character) and an optional
+/// escape character.
+pub fn like_match(text: &str, pattern: &str, escape: Option<char>) -> bool {
+    let text: Vec<char> = text.chars().collect();
+    let pattern: Vec<char> = pattern.chars().collect();
+    let (mut ti, mut pi) = (0usize, 0usize);
+    let mut star: Option<(usize, usize)> = None;
+    while ti < text.len() {
+        if pi < pattern.len() {
+            let mut literal = pattern[pi];
+            let mut advanced = pi + 1;
+            if Some(literal) == escape {
+                if advanced >= pattern.len() {
+                    return false;
+                }
+                literal = pattern[advanced];
+                advanced += 1;
+            }
+            if literal == '%' {
+                star = Some((pi, ti));
+                pi += 1;
+                continue;
+            }
+            if literal == '_' || literal == text[ti] {
+                pi = advanced;
+                ti += 1;
+                continue;
+            }
+        }
+        match star {
+            Some((star_pi, star_ti)) => {
+                pi = star_pi + 1;
+                ti = star_ti + 1;
+                star = Some((star_pi, star_ti + 1));
+            }
+            None => return false,
+        }
+    }
+    while pi < pattern.len() {
+        if pattern[pi] == '%' {
+            pi += 1;
+        } else {
+            return false;
+        }
+    }
+    true
 }
