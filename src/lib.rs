@@ -22,6 +22,7 @@ pub mod flow;
 mod caps_gen;
 pub mod legalize;
 pub mod memo;
+pub mod lower;
 pub mod meta;
 pub mod model;
 pub mod ops;

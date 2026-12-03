@@ -1,0 +1,528 @@
+//! Lowering: `std` logical IR (SSA module) to an `ExecutionPlan`.
+//!
+//! This is the bridge between the dialect layer (`src/model.rs` +
+//! `tools/tblgen/std.td`) and the physical layer (`src/exec_plan.rs`).  It is
+//! strict on purpose: anything it does not understand returns `Unsupported`
+//! with a hint, never silently dropped.
+
+use std::collections::BTreeMap;
+
+use crate::exec_plan::{
+    AggregateKind, AggregateMode, ExecOp, ExecutionPlan, Fragment, FragmentId, JoinKind,
+    Operator, OperatorId, PortRef, SinkKind, SourceKind,
+};
+use crate::memo::{PhysicalProperties, SortKey};
+use crate::model::{Attr, Module, Operation, ValueDef, ValueId};
+use crate::payload::ScanSpec;
+use crate::scalar::{ArithOp, CompareOp, ScalarProgram, ScalarStep, Value};
+
+#[derive(Clone, Debug, Default)]
+pub struct LowerOptions {
+    /// Catalog ids for table names referenced by scans.
+    pub table_ids: BTreeMap<String, u32>,
+    /// ColId -> ordinal, supplied by the binder.
+    pub columns: BTreeMap<u32, u32>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum LowerError {
+    NoFunction,
+    MultiBlock { blocks: usize },
+    MissingOperand { op: String, index: usize },
+    UnknownValue(ValueId),
+    BadAttr { op: String, attr: String },
+    UnknownTable { op: String, table: String },
+    UnknownColumn { op: String, column: u32 },
+    Unsupported { op: String, hint: String },
+    Invalid(String),
+}
+
+impl std::fmt::Display for LowerError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            LowerError::NoFunction => write!(f, "lower: module has no function"),
+            LowerError::MultiBlock { blocks } => {
+                write!(f, "lower: function body has {blocks} blocks; only one is supported")
+            }
+            LowerError::MissingOperand { op, index } => {
+                write!(f, "lower: `{op}` is missing operand {index}")
+            }
+            LowerError::UnknownValue(id) => write!(f, "lower: value {id:?} has no producer"),
+            LowerError::BadAttr { op, attr } => write!(f, "lower: `{op}` has an invalid `{attr}`"),
+            LowerError::UnknownTable { op, table } => {
+                write!(f, "lower: `{op}` references unknown table `{table}`")
+            }
+            LowerError::UnknownColumn { op, column } => {
+                write!(f, "lower: `{op}` references unmapped column {column}")
+            }
+            LowerError::Unsupported { op, hint } => {
+                write!(f, "lower: `{op}` is not supported yet ({hint})")
+            }
+            LowerError::Invalid(message) => write!(f, "lower: {message}"),
+        }
+    }
+}
+
+impl std::error::Error for LowerError {}
+
+/// Lower the module's first function into a single-fragment plan.
+pub fn lower(module: &Module, options: &LowerOptions) -> Result<ExecutionPlan, LowerError> {
+    let mut lowerer = Lowerer {
+        module,
+        options,
+        fragment: Fragment::new(FragmentId(0)),
+        programs: Vec::new(),
+        ports: BTreeMap::new(),
+        root: None,
+    };
+    lowerer.run()?;
+
+    let root = lowerer
+        .root
+        .ok_or_else(|| LowerError::Invalid("function has no std.return/std.yield".to_string()))?;
+    lowerer.fragment.sinks.push(root);
+
+    let mut plan = ExecutionPlan::new(FragmentId(0));
+    plan.scalar_programs = lowerer.programs;
+    plan.add_fragment(lowerer.fragment);
+    plan.validate().map_err(LowerError::Invalid)?;
+    Ok(plan)
+}
+
+struct Lowerer<'a> {
+    module: &'a Module,
+    options: &'a LowerOptions,
+    fragment: Fragment,
+    programs: Vec<ScalarProgram>,
+    ports: BTreeMap<ValueId, PortRef>,
+    root: Option<OperatorId>,
+}
+
+impl Lowerer<'_> {
+    fn run(&mut self) -> Result<(), LowerError> {
+        let function = self.module.functions.first().ok_or(LowerError::NoFunction)?;
+        let region = self
+            .module
+            .regions
+            .get(function.body.0 as usize)
+            .ok_or_else(|| LowerError::Invalid("function body region is missing".to_string()))?;
+        if region.blocks.len() != 1 {
+            return Err(LowerError::MultiBlock {
+                blocks: region.blocks.len(),
+            });
+        }
+        let block = self
+            .module
+            .blocks
+            .get(region.blocks[0].0 as usize)
+            .ok_or_else(|| LowerError::Invalid("entry block is missing".to_string()))?;
+
+        let mut order = block.ops.clone();
+        if let Some(terminator) = block.terminator {
+            if !order.contains(&terminator) {
+                order.push(terminator);
+            }
+        }
+        for op_id in order {
+            let op = self
+                .module
+                .ops
+                .get(op_id.0 as usize)
+                .ok_or_else(|| LowerError::Invalid(format!("op {op_id:?} is missing")))?;
+            self.lower_op(op)?;
+        }
+        Ok(())
+    }
+
+    fn lower_op(&mut self, op: &Operation) -> Result<(), LowerError> {
+        match op.name.as_str() {
+            "std.values" => {
+                let id = self.add(ExecOp::Source(SourceKind::Values), Vec::new(), Vec::new());
+                self.bind(op, id);
+            }
+            "std.scan" => {
+                let spec = self.scan_spec(op)?;
+                let id = OperatorId(self.fragment.operators.len() as u32);
+                let mut operator = Operator::new(id, ExecOp::Source(SourceKind::CurrentPoint))
+                    .with_payload(spec.encode());
+                operator.outputs = vec![PortRef::new(id, 0)];
+                self.fragment.operators.push(operator);
+                self.bind(op, id);
+            }
+            "std.filter" => {
+                let input = self.operand(op, 0)?;
+                let predicate = self.operand_value(op, 1)?;
+                let program = self.program_id(self.compile(predicate)?);
+                let id = self.add(ExecOp::Filter, vec![input], vec![program]);
+                self.bind(op, id);
+            }
+            "std.project" => {
+                let input = self.operand(op, 0)?;
+                let mut scalars = Vec::new();
+                for index in 1..op.operands.len() {
+                    let program = self.compile(op.operands[index])?;
+                    scalars.push(self.program_id(program));
+                }
+                let id = self.add(ExecOp::Project, vec![input], scalars);
+                self.bind(op, id);
+            }
+            "std.join" => {
+                let left = self.operand(op, 0)?;
+                let right = self.operand(op, 1)?;
+                let on = self.operand_value(op, 2)?;
+                let pairs = self.join_pairs(on)?;
+                let mut payload = Vec::new();
+                for (left_column, right_column) in pairs {
+                    payload.push(left_column);
+                    payload.push(right_column);
+                }
+                let id = self.add(ExecOp::Join(JoinKind::Hash), vec![left, right], Vec::new());
+                self.fragment.operator_mut(id).payload = payload;
+                self.bind(op, id);
+            }
+            "std.sort" => {
+                let input = self.operand(op, 0)?;
+                let ascending = self.attr_bool_list(op, "asc");
+                let mut ordering = Vec::new();
+                for (index, key) in op.operands.iter().skip(1).enumerate() {
+                    let column = self.field_ordinal(*key, &op.name)?;
+                    ordering.push(SortKey {
+                        column,
+                        descending: !ascending.get(index).copied().unwrap_or(true),
+                        nulls_first: false,
+                    });
+                }
+                let id = self.add(ExecOp::Sort, vec![input], Vec::new());
+                self.fragment.operator_mut(id).properties =
+                    Some(PhysicalProperties::ordered(ordering));
+                self.bind(op, id);
+            }
+            "std.limit" => {
+                let input = self.operand(op, 0)?;
+                let id = self.add(ExecOp::Limit, vec![input], Vec::new());
+                if let Some(Attr::Int(limit)) = op.attrs.get("limit") {
+                    self.fragment.operator_mut(id).payload = vec![*limit as u32];
+                }
+                self.bind(op, id);
+            }
+            "std.aggregate" => self.lower_aggregate(op)?,
+            // Expression ops produce no operator; they are compiled when a
+            // relational operator references them.
+            "std.table" | "std.field" | "std.literal" | "std.compare" | "std.logic"
+            | "std.arith" | "std.not" => {}
+            "std.return" | "std.yield" => {
+                let input = self.operand(op, 0)?;
+                let id = self.add(ExecOp::Sink(SinkKind::Result), vec![input], Vec::new());
+                self.root = Some(id);
+            }
+            other => {
+                return Err(LowerError::Unsupported {
+                    op: other.to_string(),
+                    hint: "covered: scan/values/filter/project/join/aggregate/sort/limit/return"
+                        .to_string(),
+                });
+            }
+        }
+        Ok(())
+    }
+
+    fn lower_aggregate(&mut self, op: &Operation) -> Result<(), LowerError> {
+        let input = self.operand(op, 0)?;
+        let keys_len = match op.attrs.get("keys_len") {
+            Some(Attr::Int(value)) if *value >= 0 => *value as usize,
+            None => 0,
+            Some(_) => {
+                return Err(LowerError::BadAttr {
+                    op: op.name.clone(),
+                    attr: "keys_len".to_string(),
+                });
+            }
+        };
+        let expr_count = op.operands.len().saturating_sub(1);
+        if keys_len > expr_count {
+            return Err(LowerError::BadAttr {
+                op: op.name.clone(),
+                attr: "keys_len".to_string(),
+            });
+        }
+        let mut scalars = Vec::new();
+        for index in 0..expr_count {
+            let program = self.compile(op.operands[index + 1])?;
+            scalars.push(self.program_id(program));
+        }
+        let mut payload = vec![keys_len as u32];
+        payload.extend(scalars.iter().take(keys_len).copied());
+        payload.push(0);
+        let id = self.add(
+            ExecOp::Aggregate {
+                kind: AggregateKind::Hash,
+                mode: AggregateMode::Complete,
+            },
+            vec![input],
+            scalars,
+        );
+        self.fragment.operator_mut(id).payload = payload;
+        self.bind(op, id);
+        Ok(())
+    }
+
+    fn add(&mut self, op: ExecOp, inputs: Vec<PortRef>, scalars: Vec<u32>) -> OperatorId {
+        let id = OperatorId(self.fragment.operators.len() as u32);
+        let mut operator = Operator::new(id, op)
+            .with_inputs(inputs)
+            .with_scalars(scalars);
+        operator.outputs = vec![PortRef::new(id, 0)];
+        self.fragment.operators.push(operator);
+        id
+    }
+
+    fn bind(&mut self, op: &Operation, operator: OperatorId) {
+        for (index, value) in op.results.iter().enumerate() {
+            self.ports
+                .insert(*value, PortRef::new(operator, index as u16));
+        }
+    }
+
+    fn operand(&self, op: &Operation, index: usize) -> Result<PortRef, LowerError> {
+        let value = self.operand_value(op, index)?;
+        self.ports
+            .get(&value)
+            .copied()
+            .ok_or(LowerError::UnknownValue(value))
+    }
+
+    fn operand_value(&self, op: &Operation, index: usize) -> Result<ValueId, LowerError> {
+        op.operands.get(index).copied().ok_or_else(|| {
+            LowerError::MissingOperand {
+                op: op.name.clone(),
+                index,
+            }
+        })
+    }
+
+    fn program_id(&mut self, program: ScalarProgram) -> u32 {
+        let id = self.programs.len() as u32;
+        self.programs.push(program);
+        id
+    }
+
+    fn defining_op(&self, value: ValueId) -> Result<&Operation, LowerError> {
+        let value = self
+            .module
+            .values
+            .get(value.0 as usize)
+            .ok_or(LowerError::UnknownValue(value))?;
+        match value.def {
+            ValueDef::Op { op, .. } => self
+                .module
+                .ops
+                .get(op.0 as usize)
+                .ok_or_else(|| LowerError::Invalid(format!("op {op:?} is missing"))),
+            ValueDef::BlockArg { .. } => Err(LowerError::Unsupported {
+                op: "function argument".to_string(),
+                hint: "block-argument expressions are not lowered".to_string(),
+            }),
+        }
+    }
+
+    fn compile(&self, value: ValueId) -> Result<ScalarProgram, LowerError> {
+        let mut steps = self.expr_steps(value)?;
+        steps.push(ScalarStep::Return);
+        Ok(ScalarProgram::new(steps))
+    }
+
+    fn expr_steps(&self, value: ValueId) -> Result<Vec<ScalarStep>, LowerError> {
+        let op = self.defining_op(value)?;
+        match op.name.as_str() {
+            "std.field" => {
+                let column = self.field_ordinal(value, &op.name)?;
+                Ok(vec![ScalarStep::Column(column)])
+            }
+            "std.literal" => Ok(vec![ScalarStep::Const(self.literal(op)?)]),
+            "std.compare" => {
+                let mut steps = self.expr_steps(self.operand_value(op, 0)?)?;
+                steps.extend(self.expr_steps(self.operand_value(op, 1)?)?);
+                steps.push(ScalarStep::Compare(self.compare(op)?));
+                Ok(steps)
+            }
+            "std.logic" => {
+                let mut steps = self.expr_steps(self.operand_value(op, 0)?)?;
+                steps.extend(self.expr_steps(self.operand_value(op, 1)?)?);
+                let keyword = self.string_attr(op, "op")?.to_ascii_uppercase();
+                steps.push(match keyword.as_str() {
+                    "AND" => ScalarStep::And,
+                    "OR" => ScalarStep::Or,
+                    other => {
+                        return Err(LowerError::BadAttr {
+                            op: op.name.clone(),
+                            attr: format!("op={other}"),
+                        });
+                    }
+                });
+                Ok(steps)
+            }
+            "std.arith" => {
+                let mut steps = self.expr_steps(self.operand_value(op, 0)?)?;
+                steps.extend(self.expr_steps(self.operand_value(op, 1)?)?);
+                steps.push(ScalarStep::Arith(self.arith(op)?));
+                Ok(steps)
+            }
+            "std.not" => {
+                let mut steps = self.expr_steps(self.operand_value(op, 0)?)?;
+                steps.push(ScalarStep::Not);
+                Ok(steps)
+            }
+            other => Err(LowerError::Unsupported {
+                op: other.to_string(),
+                hint: "expression lowering covers field/literal/compare/logic/arith/not"
+                    .to_string(),
+            }),
+        }
+    }
+
+    fn field_ordinal(&self, value: ValueId, op: &str) -> Result<u32, LowerError> {
+        let field = self.defining_op(value)?;
+        let column = field.column_id().ok_or_else(|| LowerError::BadAttr {
+            op: op.to_string(),
+            attr: "col_id".to_string(),
+        })?;
+        self.options
+            .columns
+            .get(&column.0)
+            .copied()
+            .ok_or(LowerError::UnknownColumn {
+                op: op.to_string(),
+                column: column.0,
+            })
+    }
+
+    fn literal(&self, op: &Operation) -> Result<Value, LowerError> {
+        let kind = self.string_attr(op, "kind")?.to_ascii_lowercase();
+        let raw = self.string_attr(op, "value")?;
+        match kind.as_str() {
+            "int" | "integer" => raw
+                .parse::<i64>()
+                .map(Value::Int)
+                .map_err(|_| LowerError::BadAttr {
+                    op: op.name.clone(),
+                    attr: "value".to_string(),
+                }),
+            "float" => raw
+                .parse::<f64>()
+                .map(Value::Float)
+                .map_err(|_| LowerError::BadAttr {
+                    op: op.name.clone(),
+                    attr: "value".to_string(),
+                }),
+            "bool" | "boolean" => match raw.to_ascii_lowercase().as_str() {
+                "true" => Ok(Value::Bool(true)),
+                "false" => Ok(Value::Bool(false)),
+                _ => Err(LowerError::BadAttr {
+                    op: op.name.clone(),
+                    attr: "value".to_string(),
+                }),
+            },
+            "null" => Ok(Value::Null),
+            _ => Ok(Value::Text(raw.to_string())),
+        }
+    }
+
+    fn compare(&self, op: &Operation) -> Result<CompareOp, LowerError> {
+        let keyword = self.string_attr(op, "op")?.to_ascii_uppercase();
+        match keyword.as_str() {
+            "=" | "EQ" => Ok(CompareOp::Eq),
+            "<>" | "!=" | "NE" => Ok(CompareOp::Ne),
+            "<" | "LT" => Ok(CompareOp::Lt),
+            "<=" | "LE" => Ok(CompareOp::Le),
+            ">" | "GT" => Ok(CompareOp::Gt),
+            ">=" | "GE" => Ok(CompareOp::Ge),
+            _ => Err(LowerError::BadAttr {
+                op: op.name.clone(),
+                attr: format!("op={keyword}"),
+            }),
+        }
+    }
+
+    fn arith(&self, op: &Operation) -> Result<ArithOp, LowerError> {
+        let keyword = self.string_attr(op, "op")?.to_ascii_uppercase();
+        match keyword.as_str() {
+            "+" | "ADD" => Ok(ArithOp::Add),
+            "-" | "SUB" => Ok(ArithOp::Sub),
+            "*" | "MUL" => Ok(ArithOp::Mul),
+            "/" | "DIV" => Ok(ArithOp::Div),
+            "%" | "MOD" => Ok(ArithOp::Mod),
+            _ => Err(LowerError::BadAttr {
+                op: op.name.clone(),
+                attr: format!("op={keyword}"),
+            }),
+        }
+    }
+
+    fn join_pairs(&self, value: ValueId) -> Result<Vec<(u32, u32)>, LowerError> {
+        let op = self.defining_op(value)?;
+        if op.name != "std.compare" || self.compare(op)? != CompareOp::Eq {
+            return Err(LowerError::Unsupported {
+                op: op.name.clone(),
+                hint: "join conditions must be equality between two fields".to_string(),
+            });
+        }
+        let left = self.field_ordinal(self.operand_value(op, 0)?, &op.name)?;
+        let right = self.field_ordinal(self.operand_value(op, 1)?, &op.name)?;
+        Ok(vec![(left, right)])
+    }
+
+    fn scan_spec(&self, op: &Operation) -> Result<ScanSpec, LowerError> {
+        let table = match op.attrs.get("table") {
+            Some(Attr::Str(name)) => name.clone(),
+            _ => match op.operands.first() {
+                Some(value) => {
+                    let table_op = self.defining_op(*value)?;
+                    self.string_attr(table_op, "name")?.to_string()
+                }
+                None => {
+                    return Err(LowerError::BadAttr {
+                        op: op.name.clone(),
+                        attr: "table".to_string(),
+                    });
+                }
+            },
+        };
+        let table_id = self
+            .options
+            .table_ids
+            .get(&table)
+            .copied()
+            .ok_or_else(|| LowerError::UnknownTable {
+                op: op.name.clone(),
+                table: table.clone(),
+            })?;
+        let mut spec = ScanSpec::new(table_id);
+        if let Some(Attr::Str(value)) = op.attrs.get("as_of") {
+            if let Ok(snapshot) = value.parse::<i64>() {
+                spec = spec.with_snapshot(snapshot);
+            }
+        }
+        Ok(spec)
+    }
+
+    fn string_attr<'a>(&self, op: &'a Operation, name: &str) -> Result<&'a str, LowerError> {
+        match op.attrs.get(name) {
+            Some(Attr::Str(value)) => Ok(value.as_str()),
+            _ => Err(LowerError::BadAttr {
+                op: op.name.clone(),
+                attr: name.to_string(),
+            }),
+        }
+    }
+
+    fn attr_bool_list(&self, op: &Operation, name: &str) -> Vec<bool> {
+        match op.attrs.get(name) {
+            Some(Attr::Str(value)) => value
+                .split(',')
+                .filter(|part| !part.trim().is_empty())
+                .map(|part| part.trim() != "0" && !part.trim().eq_ignore_ascii_case("false"))
+                .collect(),
+            _ => Vec::new(),
+        }
+    }
+}

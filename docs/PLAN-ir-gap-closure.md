@@ -126,7 +126,13 @@ S7 最后
 | D2 schema 存放 | A. `Operator.output`；B. fragment 级表 | **A**（与算子同生命周期，便于校验） |
 | D3 SetOp 语义 | A. UNION/EXCEPT/INTERSECT × ALL；B. 仅 UNION | **A**（一次做全，VM 成本不高） |
 
-## 6. 风险
+## 6. 执行记录
+
+- S1（完成，commit 见下）：`src/lower.rs` 支持 scan/values/filter/project/join/aggregate/sort/limit/return；
+  表达式 lowering 覆盖 field/literal/compare/logic/arith/not；未支持算子返回 `Unsupported{op,hint}`。
+  `tests/lower.rs` 4 例（端到端、bitcode 往返、未支持报错、列未映射报错）。
+
+## 7. 风险
 
 - **lowering 的表达式映射**容易低估：`std.compare` 的操作数顺序、布尔常量、NULL 语义需要逐条测试；
 - **schema 编码**会改 bitcode 格式：必须保证旧文件仍可解码（缺 REC_COLUMNS 即视为无 schema），golden 文件需同步；
