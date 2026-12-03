@@ -171,3 +171,131 @@ catalog 合并复用。H4/H5 是“生产 HTAP”与参考实现差距最大的�
 - 完整 SQL 前端（由 `dendro-sql` 负责）；
 - 生产级跨节点容错/一致性协议（只定义契约 + 参考实现）；
 - 通用 UDF 运行时（只做签名/能力元数据）。
+
+## 5. 后续阶段（H7–H14，待开始）
+
+H1–H6 的“契约层”已完成（见各阶段状态段）；下面把仍然缺失的**执行能力与语义**
+拆成可独立验收的阶段。所有阶段沿用 `3 的 DoD。
+
+### H7 DML 降界与标量算子覆盖
+
+范围：
+
+- `lower.rs` 支持 `std.insert/update/delete/merge/upsert` → `ExecOp::Dml`，
+  填 `DmlSpec { token, returning }`，校验表/列/返回列；
+- 补 `std.function/case/in_list/between/like` 的降界与 verifier 类型规则；
+- DML 计划的 bitcode 往返与文本形式往返。
+
+验收：`tests/lower_dml.rs`（合法/非法 DML、returning、往返）；`tests/scalar_ops.rs`
+（每个标量算子的类型与执行）。
+
+### H8 约束执行与函数注册表接入
+
+范围：
+
+- `DmlSpec` 携带 `ConstraintCheckSpec`（unique/foreign key/check 引用）；
+- VM/Runtime 钩子 `validate_constraints`，DML 提交前执行并返回结构化违规；
+- verifier 使用 `FunctionRegistry` 校验函数名/参数数量/类型，`pushdown` 标志供规则使用；
+- RLS 的执行侧参考路径（PolicyFilter 已在计划内）。
+
+验收：`tests/constraints.rs`（UNIQUE/FK/CHECK 违规、级联合并）、`tests/functions.rs`
+（未知函数/错误签名被拒绝）。
+
+### H9 DDL 提交与索引生命周期
+
+范围：
+
+- `Commit` 增加 DDL 载荷（非 Copy，独立于 policy `catalog` 列表），DDL 可作为分支提交；
+- 同表 DDL 的三方合并：一侧变更取该侧、同值收敛、不同变更产生 catalog 冲突并可
+  `RESOLVE CATALOG`；
+- 在线索引生命周期：`Build → Backfill → Swap` 的可恢复状态机（记录阶段/进度）。
+
+验收：`tests/ddl_commit.rs`（DDL 提交、跨分支合并/冲突）、`tests/index_build.rs`
+（中断后恢复、swap 后旧索引退役）。
+
+### H10 流式/有状态执行
+
+范围：
+
+- 窗口 frame 的跨批状态（ROWS/GROUPS；RANGE 的 unbounded/current 子集）；
+- 聚合/去重的 retraction 语义（`+delta`/`-delta`，与 `RankingState` 对齐）；
+- watermark 接入 VM/FlowRunner，迟到数据按 `StreamingSpec` 丢弃或侧输出；
+- state TTL 与 `StateStore` checkpoint/restore 的执行路径。
+
+验收：`tests/streaming_exec.rs`（跨批 frame、retraction、watermark、恢复）。
+
+### H11 并行与 exchange 生产化
+
+范围：
+
+- `FlowRunner` 使用 `Schedule::degree` 并行执行 fragment；fragment 内 morsel 切分；
+- exchange epoch/checkpoint、resume、背压（`ExchangeClient` 上限已有）与失败重试契约；
+- 广播/哈希/gather 的端到端执行用例。
+
+验收：`tests/parallel_exec.rs`（并行结果等价、失败恢复、背压触发）。
+
+### H12 观测、trace 与行为级一致性
+
+范围：
+
+- VM 每算子计时/行数写入 `ExecutionProfile`，`EXPLAIN ANALYZE` 输出来自真实执行；
+- `PlanKey.hash`/flow id/trace id 贯通；
+- bitcode 不可信输入的签名/认证接口（host 提供实现）与限额配置；
+- 行为级 conformance：每个 `ExecOp` 至少有 VM 执行 + bitcode 往返用例；
+  spec 的规则尽量落成可断言测试。
+
+验收：`tests/observe_vm.rs`、`tests/conformance.rs`。
+
+### H13 冲突/catalog 边界收口
+
+范围：
+
+- `RESOLVE ALL WITH DELETE`（批量删除）；
+- 行镜像的 schema 校验（使用 catalog 列定义，列数/类型不匹配拒绝）；
+- `merge_write` 对 catalog 冲突改为记录/可解决，不再静默保留 ours；
+- 批量 `RESOLVE CATALOG` 支持逐条不同选择；
+- `SHOW CATALOG HISTORY` 支持提交区间/`AS OF` 过滤；
+- 跨分支冲突解决（不必先 `USE BRANCH`）。
+
+验收：`tests/conflict_boundaries.rs`（逐项覆盖）。
+
+### H14 优化器补齐
+
+范围：
+
+- 索引选择规则（selectivity 驱动）接入 cost/model；
+- join 枚举（关联/交换 + 物理算法选择）与属性 enforcement；
+- 统计驱动 cost 校准（直方图/NDV），plan cache 与 stats_version 联动验证。
+
+验收：`tests/optimizer.rs`（计划形状、成本选择、属性满足）。
+
+### 阶段依赖
+
+```text
+H7 ── H8 ── H9
+H10（依赖 H4/H7）   H11（依赖 H5）   H12（依赖 H6）
+H13（独立）          H14（依赖 H1/H2）
+```
+
+## 6. GOAL 就绪描述
+
+完整目标（可直接作为 `/goal`）：
+
+> 按 docs/PLAN-htap-production-alignment.md 依次完成 H7–H14：每个阶段实现代码 +
+> 测试，`cargo test --workspace` 全绿、`cargo clippy --all-targets` 零告警、
+> 两份 Allium spec `check/analyse` 干净、`tests/spec_alignment.rs` 通过，更新文档
+> 并提交推送；遇到需要产品/协议决策的事项先停下问我，其余自主推进。
+
+建议分两段设置，降低单次目标跨度：
+
+1. **核心语义**：H7 → H8 → H9（DML、约束、DDL 提交/索引）；
+2. **生产执行**：H10 → H11 → H12 → H13 → H14（流式、并行、观测、边界、优化器）。
+
+每阶段的验收命令相同：
+
+```sh
+cargo test --workspace
+cargo clippy --all-targets
+allium check spec/logical.allium && allium analyse spec/logical.allium
+allium check spec/execution.allium && allium analyse spec/execution.allium
+```
