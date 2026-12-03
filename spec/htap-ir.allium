@@ -145,10 +145,12 @@ entity Resolution {
 entity TableMergePolicy {
     table_id: Integer
     policy: abort | record | last_writer_wins
+    explicit: Boolean
 }
 
 entity GlobalMergePolicy {
     policy: abort | record | last_writer_wins
+    explicit: Boolean
 }
 
 entity CatalogConflict {

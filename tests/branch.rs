@@ -674,7 +674,15 @@ fn catalog_snapshot_roundtrips_through_serde() {
 
     let snapshot = graph.catalog_at("feature");
     assert_eq!(snapshot.get(7), MergePolicy::Record);
+    assert_eq!(snapshot.raw(7), Some(MergePolicy::Record));
+    assert_eq!(
+        snapshot.raw(8),
+        Some(MergePolicy::Abort),
+        "an explicit Abort is a stored value"
+    );
+    assert_eq!(snapshot.raw(9), None, "unset tables stay unset");
     assert_eq!(snapshot.conflict_policy(), MergePolicy::Record);
+    assert_eq!(snapshot.conflict_policy_raw(), Some(MergePolicy::Record));
     let json = serde_json::to_string(&snapshot).expect("serialize catalog");
     let restored: dendro_ir::meta::MergePolicyCatalog =
         serde_json::from_str(&json).expect("deserialize catalog");
@@ -688,6 +696,8 @@ fn catalog_snapshot_roundtrips_through_serde() {
         MergePolicy::Record,
         "the catalog conflict policy round-trips too"
     );
+    assert_eq!(fresh.catalog_at("feature").raw(8), Some(MergePolicy::Abort));
+    assert_eq!(fresh.catalog_at("feature").raw(9), None);
     assert_eq!(fresh.merge_policy("feature", 9), MergePolicy::Abort, "default");
 }
 
@@ -1930,5 +1940,81 @@ fn batch_resolve_catalog_can_include_the_global_policy() {
         graph.catalog_conflict_policy("main"),
         MergePolicy::LastWriterWins
     );
+}
+
+
+#[test]
+fn explicit_abort_is_a_catalog_change_and_can_conflict() {
+    let mut graph = CommitGraph::new();
+    let mut session = session("main");
+    execute(&mut graph, &mut session, &parse_ok("CREATE BRANCH feature")).unwrap();
+    // Unset is the default Abort; setting Abort explicitly is still a change.
+    execute(&mut graph, &mut session, &parse_ok("SET MERGE POLICY 1 ABORT")).unwrap();
+    graph.set_merge_policy("feature", 1, MergePolicy::Record).unwrap();
+
+    let before = graph.head("main").unwrap();
+    let error = execute(&mut graph, &mut session, &parse_ok("MERGE BRANCH feature INTO main"))
+        .expect_err("explicit Abort vs Record is a catalog conflict");
+    match error {
+        TxnError::CatalogConflicts(conflicts) => {
+            assert_eq!(conflicts.len(), 1);
+            assert_eq!(conflicts[0].table, Some(1));
+            assert_eq!(conflicts[0].base, MergePolicy::Abort);
+            assert_eq!(conflicts[0].ours, MergePolicy::Abort);
+            assert_eq!(conflicts[0].theirs, MergePolicy::Record);
+        }
+        other => panic!("unexpected error: {other:?}"),
+    }
+    assert_eq!(graph.head("main"), Some(before));
+}
+
+#[test]
+fn explicit_abort_global_policy_aborts_the_merge() {
+    let mut graph = CommitGraph::new();
+    let mut session = session("main");
+    execute(&mut graph, &mut session, &parse_ok("CREATE BRANCH feature")).unwrap();
+    execute(
+        &mut graph,
+        &mut session,
+        &parse_ok("SET CATALOG CONFLICT POLICY ABORT"),
+    )
+    .unwrap();
+    graph
+        .set_catalog_conflict_policy("feature", MergePolicy::Record)
+        .unwrap();
+
+    let error = execute(&mut graph, &mut session, &parse_ok("MERGE BRANCH feature INTO main"))
+        .expect_err("explicit Abort arbitrates the global conflict");
+    match error {
+        TxnError::CatalogConflicts(conflicts) => {
+            assert_eq!(conflicts[0].table, None);
+            assert_eq!(conflicts[0].ours, MergePolicy::Abort);
+            assert_eq!(conflicts[0].theirs, MergePolicy::Record);
+        }
+        other => panic!("unexpected error: {other:?}"),
+    }
+    assert!(graph.catalog_conflicts("main").is_empty());
+}
+
+#[test]
+fn unset_and_explicit_abort_are_distinct_states() {
+    let mut graph = CommitGraph::new();
+    let mut session = session("main");
+    execute(&mut graph, &mut session, &parse_ok("CREATE BRANCH feature")).unwrap();
+    let root = graph.head("main").unwrap();
+    execute(&mut graph, &mut session, &parse_ok("SET MERGE POLICY 2 ABORT")).unwrap();
+    let _ = root;
+    let catalog = graph.catalog_at("main");
+    assert_eq!(catalog.raw(2), Some(MergePolicy::Abort), "explicit entry");
+    assert_eq!(catalog.raw(3), None, "never set");
+    assert_eq!(catalog.get(2), MergePolicy::Abort);
+    assert_eq!(catalog.get(3), MergePolicy::Abort);
+
+    // Only theirs changes: an unset entry on the target takes theirs.
+    graph
+        .set_merge_policy("feature", 3, MergePolicy::Record)
+        .unwrap();
+    execute(&mut graph, &mut session, &parse_ok("MERGE BRANCH feature INTO main")).unwrap();
+    assert_eq!(graph.merge_policy("main", 3), MergePolicy::Record);
 }
 

@@ -518,54 +518,54 @@ impl CommitGraph {
         let mut changes = Vec::new();
         let mut conflicts = Vec::new();
         for table in tables {
-            let base_policy = base_catalog.get(table);
-            let ours_policy = ours_catalog.get(table);
-            let theirs_policy = theirs_catalog.get(table);
-            let ours_changed = ours_policy != base_policy;
-            let theirs_changed = theirs_policy != base_policy;
-            match (ours_changed, theirs_changed) {
+            // Raw values: unset and an explicit `Abort` are different states.
+            let base_raw = base_catalog.raw(table);
+            let ours_raw = ours_catalog.raw(table);
+            let theirs_raw = theirs_catalog.raw(table);
+            match (ours_raw != base_raw, theirs_raw != base_raw) {
                 (false, false) => {}
-                (true, false) => changes.push(CatalogChange::SetMergePolicy {
-                    table,
-                    policy: ours_policy,
-                }),
-                (false, true) => changes.push(CatalogChange::SetMergePolicy {
-                    table,
-                    policy: theirs_policy,
-                }),
-                (true, true) if ours_policy == theirs_policy => {
-                    changes.push(CatalogChange::SetMergePolicy {
-                        table,
-                        policy: ours_policy,
-                    });
+                (true, false) => {
+                    if let Some(policy) = ours_raw {
+                        changes.push(CatalogChange::SetMergePolicy { table, policy });
+                    }
+                }
+                (false, true) => {
+                    if let Some(policy) = theirs_raw {
+                        changes.push(CatalogChange::SetMergePolicy { table, policy });
+                    }
+                }
+                (true, true) if ours_raw == theirs_raw => {
+                    if let Some(policy) = ours_raw {
+                        changes.push(CatalogChange::SetMergePolicy { table, policy });
+                    }
                 }
                 (true, true) => conflicts.push(CatalogConflict {
                     table: Some(table),
-                    base: base_policy,
-                    ours: ours_policy,
-                    theirs: theirs_policy,
+                    base: base_raw.unwrap_or_default(),
+                    ours: ours_raw.unwrap_or_default(),
+                    theirs: theirs_raw.unwrap_or_default(),
                 }),
             }
         }
 
         // The global catalog-conflict policy is merged the same way.
-        let base_policy = base_catalog.conflict_policy();
-        let ours_policy = ours_catalog.conflict_policy();
-        let theirs_policy = theirs_catalog.conflict_policy();
-        let ours_changed = ours_policy != base_policy;
-        let theirs_changed = theirs_policy != base_policy;
-        match (ours_changed, theirs_changed) {
+        let base_raw = base_catalog.conflict_policy_raw();
+        let ours_raw = ours_catalog.conflict_policy_raw();
+        let theirs_raw = theirs_catalog.conflict_policy_raw();
+        match (ours_raw != base_raw, theirs_raw != base_raw) {
             (false, false) => {}
             (true, false) => {}
-            (false, true) => changes.push(CatalogChange::SetCatalogConflictPolicy {
-                policy: theirs_policy,
-            }),
-            (true, true) if ours_policy == theirs_policy => {}
+            (false, true) => {
+                if let Some(policy) = theirs_raw {
+                    changes.push(CatalogChange::SetCatalogConflictPolicy { policy });
+                }
+            }
+            (true, true) if ours_raw == theirs_raw => {}
             (true, true) => conflicts.push(CatalogConflict {
                 table: None,
-                base: base_policy,
-                ours: ours_policy,
-                theirs: theirs_policy,
+                base: base_raw.unwrap_or_default(),
+                ours: ours_raw.unwrap_or_default(),
+                theirs: theirs_raw.unwrap_or_default(),
             }),
         }
         (changes, conflicts)

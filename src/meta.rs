@@ -554,8 +554,12 @@ pub struct MergePolicyCatalog {
     /// Policy for *catalog* conflicts (two branches changing the same policy).
     /// Kept separate from row-conflict policies: the table's own policy is the
     /// value being merged, so it cannot arbitrate the merge.
-    #[serde(default)]
-    conflict_policy: MergePolicy,
+    ///
+    /// `None` means "never set" and is distinct from an explicit `Abort`:
+    /// three-way merges compare raw values, so explicitly choosing `Abort` is a
+    /// real change and can itself conflict.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    conflict_policy: Option<MergePolicy>,
 }
 
 impl MergePolicyCatalog {
@@ -568,7 +572,13 @@ impl MergePolicyCatalog {
     }
 
     pub fn get(&self, table: u32) -> MergePolicy {
-        self.entries.get(&table).copied().unwrap_or_default()
+        self.raw(table).unwrap_or_default()
+    }
+
+    /// Raw value: `None` when the table policy was never set, which is distinct
+    /// from an explicit `Abort` in a three-way merge.
+    pub fn raw(&self, table: u32) -> Option<MergePolicy> {
+        self.entries.get(&table).copied()
     }
 
     pub fn entries(&self) -> &BTreeMap<u32, MergePolicy> {
@@ -576,10 +586,16 @@ impl MergePolicyCatalog {
     }
 
     pub fn set_conflict_policy(&mut self, policy: MergePolicy) {
-        self.conflict_policy = policy;
+        self.conflict_policy = Some(policy);
     }
 
+    /// Effective policy (`Abort` when unset).
     pub fn conflict_policy(&self) -> MergePolicy {
+        self.conflict_policy.unwrap_or_default()
+    }
+
+    /// Raw value: `None` when the policy was never set.
+    pub fn conflict_policy_raw(&self) -> Option<MergePolicy> {
         self.conflict_policy
     }
 

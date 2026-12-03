@@ -306,9 +306,12 @@ REOPEN BRANCH <name>
   进入目标分支，并在后续 `catalog_at` 中生效。
 - **全局冲突策略同样三方合并**：`catalog_conflict_policy`（`SET CATALOG CONFLICT POLICY`）
   也按 base/ours/theirs 比较：一侧改变取该侧、同值收敛、分歧时按**目标分支合并前的**冲突策略
-  裁定（Record 记录、LWW 取更新的策略变更）。由于冲突意味着 ours 已改过该值，
-  裁定值不可能是 Abort，因此全局策略冲突不会走 Abort 分支——这是“显式 Abort 与未设置
-  不可区分”的限制，而不是遗漏。
+  裁定（Record 记录、LWW 取更新的策略变更、Abort 中止）。
+- **三态存储**：catalog 条目区分“未设置”和“显式 Abort”。`MergePolicyCatalog`
+  保留原始值（`raw(table)` / `conflict_policy_raw()`），`get` 仍返回有效值（缺省 Abort）；
+  三方合并比较的是原始值，因此 `SET ... ABORT` 本身是一次真实变更，可以与
+  Record/LWW 构成冲突，Abort 分支现在可达。全局冲突策略字段用
+  `Option<MergePolicy>` + `skip_serializing_if`，旧快照没有该字段时仍是“未设置”。
 - **catalog 冲突解决**：`SHOW CATALOG CONFLICTS` 列出未决项；
   `RESOLVE CATALOG <table>[,<table>...] WITH OURS|THEIRS|ABORT|RECORD|LWW`
   生成**一个**解决提交（`CatalogResolution`），支持批量；`OURS` 不写变更，
@@ -354,18 +357,20 @@ REOPEN BRANCH <name>
 | RESOLVE | OURS、THEIRS（更新）、THEIRS（删除）、DELETE、行字面量、未知冲突、部分解决 | `resolve_*`、`resolving_one_conflict_leaves_the_others_active` |
 | 按表策略 | 混合 Abort/Record 全量失败、策略切换、分支隔离 | `per_table_policy_mixes_abort_and_record`、`set_merge_policy_parses_and_applies` |
 | LWW | 时间缺失、时间并列、时间优先（id 顺序双向相反）、update vs delete（两向） | `lww_*` 4 例 + `lww_resolves_delete_versus_update` |
-| catalog 合并 | 源侧变更传递、同值收敛、冲突记录 + SHOW + RESOLVE、LWW 自动择新、显式设置策略、ours 保留、不相交并集、安装 base+delta、合并后影响后续 merge、**全局冲突策略三方合并**（传递/收敛/记录/批量含 POLICY/LWW 择新） | `catalog_*` 17 例 |
+| catalog 合并 | 源侧变更传递、同值收敛、冲突记录 + SHOW + RESOLVE、LWW 自动择新、显式设置策略、ours 保留、不相交并集、安装 base+delta、合并后影响后续 merge、全局冲突策略三方合并（传递/收敛/记录/批量含 POLICY/LWW 择新）、**显式 Abort 三态与可达的 Abort 冲突** | `catalog_*` 20 例 |
 | 持久化 | 策略变更是 catalog 提交、serde 往返、install 幂等 | `merge_policy_is_a_versioned_catalog_commit`、`catalog_snapshot_roundtrips_through_serde`、`installed_base_catalog_composes_with_branch_deltas` |
 
 本轮已补齐（2026-12-03）：LWW 的 insert-vs-insert / insert-vs-delete、
 catalog 级 RESOLVE、解决后再次冲突的序列、多冲突 SHOW 的排序、合并与 AS OF 快照读的组合、
 catalog 冲突在 `Abort` 下的显式中止、批量 `RESOLVE CATALOG`、`SHOW CATALOG HISTORY`。
 
+本轮已补齐（2026-12-03）：显式 Abort 三态存储（unset / explicit abort / record / lww），
+Abort 分支在 catalog 与全局策略冲突下均可达。
+
 已知未覆盖（非本轮范围）：
 
-- **显式 Abort 与“未设置”不可区分**：catalog 的 `SET ... ABORT` 与默认值同值，
-  因此不会被记为一次变更；这是“冲突在 Abort 策略下不可达”的根因，若需要真正的中止语义，
-  要把 catalog 条目改成三态（unset / explicit abort / record / lww）；
+- **没有“取消设置”语法**：把显式值恢复成 unset 需要新的 `CLEAR MERGE POLICY`/catalog 变更，
+  目前只能覆盖成另一个显式值；
 - `SHOW CATALOG HISTORY` 只走第一父链，没有按提交区间/时间的过滤参数；
 - 行冲突与 catalog 冲突的混合批量解决（`RESOLVE` 与 `RESOLVE CATALOG` 仍是两条语句）。
 
