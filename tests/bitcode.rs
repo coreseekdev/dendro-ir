@@ -13,6 +13,7 @@ fn sample_program() -> BitcodeProgram {
         metadata: None,
         policies: vec![],
         record_schema: dendro_ir::bitcode::default_record_schema(),
+        columns: Vec::new(),
         fragments: vec![
             BitcodeFragment {
                 id: 0,

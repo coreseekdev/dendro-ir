@@ -128,6 +128,9 @@ S7 最后
 
 ## 6. 执行记录
 
+- S3（完成）：`REC_COLUMNS` + `Type` codec（I64/I32/Bool/Text/Decimal/Other/Tuple/Rel），
+  `Operator.output: Option<RelType>`；桥接层编解码列 schema，旧文件（无 REC_COLUMNS）解码为 None。
+  测试 `tests/bitcode_types.rs`（3 例）。
 - S2（完成）：`ExecOp::{SemiJoin,SetOp,Distinct}`，bitcode opcode 51–55；VM 实现 semi/anti、
   UNION/EXCEPT/INTERSECT（含 ALL 的多重集语义）、DISTINCT；lowering 映射 `std.semi_join/setop/distinct`。
   测试 `tests/vm_setops.rs`（6 例）+ `tests/lower.rs` setop 用例。

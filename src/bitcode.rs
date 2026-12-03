@@ -27,6 +27,7 @@ const REC_ANNOTATION: u32 = 6;
 const REC_METADATA: u32 = 7;
 const REC_POLICY: u32 = 8;
 const REC_SCHEMA: u32 = 9;
+const REC_COLUMNS: u32 = 10;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PortRefRecord {
@@ -193,6 +194,8 @@ pub struct BitcodeProgram {
     /// Record code -> operand names.  Travels with the file so a reader knows
     /// what each field means without compiling against this version.
     pub record_schema: BTreeMap<u32, Vec<String>>,
+    /// Operator output schemas: (fragment, operator, columns).
+    pub columns: Vec<(u32, u32, crate::model::RelType)>,
 }
 
 impl BitcodeProgram {
@@ -207,6 +210,7 @@ impl BitcodeProgram {
             metadata: None,
             policies: Vec::new(),
             record_schema: default_record_schema(),
+            columns: Vec::new(),
         }
     }
 
@@ -706,6 +710,11 @@ fn encode_with(program: &BitcodeProgram, use_abbrevs: bool) -> Result<Vec<u8>, S
             writer.write_record(REC_OPERATOR, &operands);
         }
     }
+    for (fragment, operator, columns) in &program.columns {
+        let mut operands = vec![*fragment, *operator];
+        encode_rel_type(&mut operands, columns);
+        writer.write_record(REC_COLUMNS, &operands);
+    }
     writer.end_block();
     Ok(writer.bytes)
 }
@@ -765,6 +774,17 @@ pub fn decode(bytes: &[u8]) -> Result<BitcodeProgram, String> {
                         program.isa_version
                     ));
                 }
+            }
+            REC_COLUMNS => {
+                let mut cursor = ScalarCursor {
+                    operands: &operands,
+                    index: 0,
+                };
+                let fragment = cursor.next()?;
+                let operator = cursor.next()?;
+                let columns = decode_rel_type(&mut cursor)?;
+                cursor.finish()?;
+                program.columns.push((fragment, operator, columns));
             }
             REC_FRAGMENT => {
                 if operands.len() != 1 {
@@ -988,6 +1008,104 @@ pub fn default_record_schema() -> BTreeMap<u32, Vec<String>> {
     );
     schema.insert(REC_POLICY, vec!["policy".to_string()]);
     schema
+}
+
+const TYPE_I64: u32 = 1;
+const TYPE_I32: u32 = 2;
+const TYPE_BOOL: u32 = 3;
+const TYPE_TEXT: u32 = 4;
+const TYPE_DECIMAL: u32 = 5;
+const TYPE_OTHER: u32 = 6;
+const TYPE_TUPLE: u32 = 7;
+const TYPE_REL: u32 = 8;
+
+fn encode_rel_type(out: &mut Vec<u32>, rel: &crate::model::RelType) {
+    out.push(rel.columns.len() as u32);
+    for column in &rel.columns {
+        encode_string(out, &column.name);
+        out.push(u32::from(column.nullable));
+        encode_type(out, &column.ty);
+    }
+}
+
+fn decode_rel_type(cursor: &mut ScalarCursor) -> Result<crate::model::RelType, String> {
+    let count = cursor.next()? as usize;
+    let mut columns = Vec::with_capacity(count);
+    for _ in 0..count {
+        let name = decode_string(cursor)?;
+        let nullable = cursor.next()? != 0;
+        let ty = decode_type(cursor)?;
+        columns.push(crate::model::ColumnType {
+            id: None,
+            name,
+            ty,
+            nullable,
+        });
+    }
+    Ok(crate::model::RelType::new(columns))
+}
+
+fn encode_type(out: &mut Vec<u32>, ty: &crate::model::Type) {
+    use crate::model::Type;
+    match ty {
+        Type::I64 => out.push(TYPE_I64),
+        Type::I32 => out.push(TYPE_I32),
+        Type::Bool => out.push(TYPE_BOOL),
+        Type::Text => out.push(TYPE_TEXT),
+        Type::Decimal { precision, scale } => {
+            out.push(TYPE_DECIMAL);
+            out.push(precision.map_or(u32::MAX, u32::from));
+            out.push(scale.map_or(u32::MAX, |value| value as i32 as u32));
+        }
+        Type::Other(name) => {
+            out.push(TYPE_OTHER);
+            encode_string(out, name);
+        }
+        Type::Tuple(items) => {
+            out.push(TYPE_TUPLE);
+            out.push(items.len() as u32);
+            for item in items {
+                encode_type(out, item);
+            }
+        }
+        Type::Rel(rel) => {
+            out.push(TYPE_REL);
+            encode_rel_type(out, rel);
+        }
+        other => {
+            out.push(TYPE_OTHER);
+            encode_string(out, &format!("{other:?}"));
+        }
+    }
+}
+
+fn decode_type(cursor: &mut ScalarCursor) -> Result<crate::model::Type, String> {
+    use crate::model::Type;
+    match cursor.next()? {
+        TYPE_I64 => Ok(Type::I64),
+        TYPE_I32 => Ok(Type::I32),
+        TYPE_BOOL => Ok(Type::Bool),
+        TYPE_TEXT => Ok(Type::Text),
+        TYPE_DECIMAL => {
+            let precision = cursor.next()?;
+            let scale = cursor.next()?;
+            Ok(Type::Decimal {
+                precision: (precision != u32::MAX).then_some(precision as u8),
+                scale: (scale != u32::MAX).then_some(scale as i32 as i8),
+            })
+        }
+        TYPE_OTHER => Ok(Type::Other(decode_string(cursor)?)),
+        TYPE_TUPLE => {
+            let count = cursor.next()? as usize;
+            let mut items = Vec::with_capacity(count);
+            for _ in 0..count {
+                items.push(decode_type(cursor)?);
+            }
+            Ok(Type::Tuple(items))
+        }
+        TYPE_REL => Ok(Type::Rel(decode_rel_type(cursor)?)),
+        other => Err(format!("bitcode: unknown type tag {other}")),
+    }
 }
 
 const STEP_COLUMN: u32 = 1;

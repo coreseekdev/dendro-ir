@@ -148,6 +148,8 @@ pub struct Operator {
     pub scalars: Vec<u32>,
     pub payload: Vec<u32>,
     pub properties: Option<PhysicalProperties>,
+    /// Output columns when the plan carries a schema; `None` for legacy plans.
+    pub output: Option<crate::model::RelType>,
 }
 
 impl Operator {
@@ -160,7 +162,14 @@ impl Operator {
             scalars: Vec::new(),
             payload: Vec::new(),
             properties: None,
+            output: None,
         }
+    }
+
+    /// Attach the operator's output schema (column names and types).
+    pub fn with_output(mut self, output: crate::model::RelType) -> Self {
+        self.output = Some(output);
+        self
     }
 
     pub fn with_inputs(mut self, inputs: Vec<PortRef>) -> Self {
@@ -508,6 +517,15 @@ impl ExecutionPlan {
             }
             program.fragments.push(bitcode_fragment);
         }
+        for fragment in &self.fragments {
+            for operator in &fragment.operators {
+                if let Some(output) = &operator.output {
+                    program
+                        .columns
+                        .push((fragment.id.0, operator.id.0, output.clone()));
+                }
+            }
+        }
         program.validate()?;
         Ok(program)
     }
@@ -586,6 +604,13 @@ impl ExecutionPlan {
                 });
             }
             plan.fragments.push(fragment);
+        }
+        for (fragment_id, operator_id, columns) in &program.columns {
+            if let Some(fragment) = plan.fragments.get_mut(*fragment_id as usize) {
+                if let Some(operator) = fragment.operators.get_mut(*operator_id as usize) {
+                    operator.output = Some(columns.clone());
+                }
+            }
         }
         plan.validate()?;
         Ok(plan)
