@@ -170,6 +170,9 @@ G1 至此完成：单一 std 源 + 单一解析路径。后续若要彻底删除
 
 ## 9. Flow 运行体 / Arrow 排序 / 去关联（2026-12-03）
 
+- **Exchange 语义**：VM 的 `Exchange(Hash)` 不再只是拼接，而是按 payload `[桶数, 键列..]`
+  做真实分区（同一键必进同一桶）；`Gather/Passthrough` 拼接，`Broadcast` 的复制留给 FlowRunner；
+  Arrow DAG 对 Hash exchange 显式报错（尚未向量化），不静默拼接。测试 `tests/vm_exchange.rs`（3 例）。
 - **Flow 运行体**：`flow::FlowRunner` 按 exchange 依赖做拓扑排序，逐 fragment 执行；
   输出按 router 分发——`Hash` 按键哈希拆到多个目标、`Mirror` 复制、`Single/PassThrough` 取第一个；
   环路检测返回错误。测试 `tests/flow.rs`（5 例）。

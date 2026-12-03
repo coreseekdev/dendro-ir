@@ -590,15 +590,18 @@ fn eval_operator(
             builtin_window(operator, input)?
         }
         ExecOp::Exchange(_) => {
-            // Locally, an exchange materialises every input stream; the network
-            // transport is what actually moves rows between fragments.
-            let mut out = Vec::new();
-            for input in &operator.inputs {
-                let chunks =
-                    eval_operator(plan, fragment, input.operator, runtime, cache, max_batches)?;
-                out.extend(chunks);
+            let mut input = Vec::new();
+            for port in &operator.inputs {
+                input.extend(eval_operator(
+                    plan,
+                    fragment,
+                    port.operator,
+                    runtime,
+                    cache,
+                    max_batches,
+                )?);
             }
-            out
+            builtin_exchange(operator, input)?
         }
         other => {
             return Err(format!(
@@ -1628,6 +1631,63 @@ fn apply_limit(input: Vec<Chunk>, payload: &[u32]) -> Result<Vec<Chunk>, VmError
     Ok(out)
 }
 
+/// Exchange semantics inside one process.
+///
+/// `Hash` partitions rows into buckets by the payload keys: payload is
+/// `[bucket_count, key_columns...]`.  `Gather`/`Passthrough` concatenate;
+/// `Broadcast` also concatenates here because duplication is the runner's job.
+fn builtin_exchange(operator: &Operator, inputs: Vec<Chunk>) -> Result<Vec<Chunk>, VmError> {
+    let kind = match operator.op {
+        ExecOp::Exchange(kind) => kind,
+        _ => return Err("vm: not an exchange".to_string()),
+    };
+    if kind != crate::exec_plan::ExchangeKind::Hash {
+        return Ok(inputs);
+    }
+    let buckets = operator.payload.first().copied().unwrap_or(0) as usize;
+    let keys: Vec<usize> = operator
+        .payload
+        .iter()
+        .skip(1)
+        .map(|key| *key as usize)
+        .collect();
+    if buckets == 0 || keys.is_empty() {
+        return Ok(inputs);
+    }
+
+    let mut parts: Vec<Vec<Vec<Value>>> = vec![Vec::new(); buckets];
+    let mut width = 0usize;
+    for chunk in &inputs {
+        width = width.max(chunk.column_count());
+        for index in 0..chunk.len() {
+            let row = chunk
+                .row(index)
+                .ok_or_else(|| "vm: row out of range".to_string())?;
+            let mut seed = String::new();
+            for key in &keys {
+                seed.push_str(&format!("{:?}|", row.get(*key).unwrap_or(&Value::Null)));
+            }
+            let bucket = (crate::plan_key::fnv1a64(seed.as_bytes()) as usize) % buckets;
+            parts[bucket].push(row);
+        }
+    }
+
+    let mut out = Vec::new();
+    for bucket in parts {
+        if bucket.is_empty() {
+            continue;
+        }
+        let mut columns: Vec<Vec<Value>> = vec![Vec::with_capacity(bucket.len()); width];
+        for row in bucket {
+            for (index, column) in columns.iter_mut().enumerate() {
+                column.push(row.get(index).cloned().unwrap_or(Value::Null));
+            }
+        }
+        out.push(Chunk::new(columns)?);
+    }
+    Ok(out)
+}
+
 /// Stable sort of every input row by the required ordering keys.
 fn sort_chunks(input: Vec<Chunk>, keys: &[crate::memo::SortKey]) -> Result<Vec<Chunk>, VmError> {
     let mut rows: Vec<Vec<Value>> = Vec::new();
@@ -2175,6 +2235,9 @@ fn eval_operator_arrow(
         ExecOp::Window => {
             let input = single_input_arrow(plan, fragment, operator, runtime, cache, max_batches)?;
             runtime.window(operator, input)?
+        }
+        ExecOp::Exchange(crate::exec_plan::ExchangeKind::Hash) => {
+            return Err("arrow vm: hash exchange is not vectorized yet".to_string());
         }
         ExecOp::Exchange(_) => {
             let mut out = Vec::new();
