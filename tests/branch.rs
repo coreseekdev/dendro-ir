@@ -4,7 +4,7 @@ use dendro_ir::branch::{
 };
 use dendro_ir::session::Session;
 use dendro_ir::scalar::Value;
-use dendro_ir::txn::{Change, CommitGraph, TxnError};
+use dendro_ir::txn::{Change, CommitGraph, MergePolicy, TxnError};
 
 fn session(branch: &str) -> Session {
     Session::new("catalog-1", branch, 4)
@@ -266,6 +266,7 @@ fn merge_reports_row_conflicts() {
     let mut graph = CommitGraph::new();
     let mut session = session("main");
     execute(&mut graph, &mut session, &parse_ok("CREATE BRANCH feature")).unwrap();
+    graph.set_merge_policy(1, MergePolicy::Record);
     let base = graph.head("main").unwrap();
     graph
         .commit_changes_on(
@@ -319,6 +320,7 @@ fn resolve_theirs_applies_the_other_side() {
     let mut graph = CommitGraph::new();
     let mut session = session("main");
     execute(&mut graph, &mut session, &parse_ok("CREATE BRANCH feature")).unwrap();
+    graph.set_merge_policy(4, MergePolicy::Record);
     let base = graph.head("main").unwrap();
     graph
         .commit_changes_on(
@@ -356,6 +358,7 @@ fn resolve_ours_keeps_the_target_row() {
     let mut graph = CommitGraph::new();
     let mut session = session("main");
     execute(&mut graph, &mut session, &parse_ok("CREATE BRANCH feature")).unwrap();
+    graph.set_merge_policy(4, MergePolicy::Record);
     let base = graph.head("main").unwrap();
     graph
         .commit_changes_on(
@@ -388,6 +391,7 @@ fn resolve_delete_row_literal_and_unknown_conflict() {
     let mut graph = CommitGraph::new();
     let mut session = session("main");
     execute(&mut graph, &mut session, &parse_ok("CREATE BRANCH feature")).unwrap();
+    graph.set_merge_policy(5, MergePolicy::Record);
     let base = graph.head("main").unwrap();
     graph
         .commit_changes_on(
@@ -497,3 +501,105 @@ fn time_travel_clause_is_removed_from_the_query() {
         BranchError::Syntax(_)
     ));
 }
+
+#[test]
+fn merge_policy_defaults_to_abort() {
+    let mut graph = CommitGraph::new();
+    let mut session = session("main");
+    execute(&mut graph, &mut session, &parse_ok("CREATE BRANCH feature")).unwrap();
+    let base = graph.head("main").unwrap();
+    graph
+        .commit_changes_on(
+            "main",
+            vec![base],
+            "ours",
+            vec![Change::update(9, 1, vec![Value::Int(0)], vec![Value::Int(1)])],
+        )
+        .unwrap();
+    graph
+        .commit_changes_on(
+            "feature",
+            vec![base],
+            "theirs",
+            vec![Change::update(9, 1, vec![Value::Int(0)], vec![Value::Int(2)])],
+        )
+        .unwrap();
+    let before = graph.head("feature").unwrap();
+    let error = execute(&mut graph, &mut session, &parse_ok("MERGE BRANCH main INTO feature"))
+        .expect_err("default policy is abort");
+    assert!(matches!(error, TxnError::Conflicts(_)), "{error:?}");
+    assert_eq!(graph.head("feature"), Some(before), "nothing was committed");
+    assert!(graph.conflicts("feature").is_empty());
+}
+
+#[test]
+fn per_table_policy_mixes_abort_and_record() {
+    let mut graph = CommitGraph::new();
+    let mut session = session("main");
+    execute(&mut graph, &mut session, &parse_ok("CREATE BRANCH feature")).unwrap();
+    graph.set_merge_policy(1, MergePolicy::Record);
+    graph.set_merge_policy(2, MergePolicy::Abort);
+    let base = graph.head("main").unwrap();
+
+    let ours = vec![
+        Change::update(1, 1, vec![Value::Int(0)], vec![Value::Int(1)]),
+        Change::update(2, 1, vec![Value::Int(0)], vec![Value::Int(1)]),
+    ];
+    let theirs = vec![
+        Change::update(1, 1, vec![Value::Int(0)], vec![Value::Int(2)]),
+        Change::update(2, 1, vec![Value::Int(0)], vec![Value::Int(2)]),
+    ];
+    graph.commit_changes_on("main", vec![base], "ours", ours).unwrap();
+    graph
+        .commit_changes_on("feature", vec![base], "theirs", theirs)
+        .unwrap();
+
+    let before = graph.head("feature").unwrap();
+    let error = execute(&mut graph, &mut session, &parse_ok("MERGE BRANCH main INTO feature"))
+        .expect_err("the abort table fails the whole merge");
+    assert!(matches!(error, TxnError::Conflicts(_)), "{error:?}");
+    assert_eq!(graph.head("feature"), Some(before));
+    assert!(graph.conflicts("feature").is_empty(), "no partial recording");
+
+    // Flip the strict table: the same merge now records both conflicts.
+    execute(&mut graph, &mut session, &parse_ok("SET MERGE POLICY 2 RECORD")).unwrap();
+    let outcome = execute(&mut graph, &mut session, &parse_ok("MERGE BRANCH main INTO feature"))
+        .expect("both tables record now");
+    assert_eq!(
+        outcome,
+        BranchOutcome::Command {
+            tag: "MERGE BRANCH (2 conflicts)".to_string(),
+            affected: 2
+        }
+    );
+    assert_eq!(graph.conflicts("feature").len(), 2);
+}
+
+#[test]
+fn set_merge_policy_parses_and_applies() {
+    assert_eq!(
+        parse_ok("SET MERGE POLICY 3 RECORD"),
+        BranchStatement::SetMergePolicy {
+            table: 3,
+            policy: MergePolicy::Record,
+        }
+    );
+    assert_eq!(
+        parse_ok("set merge policy 4 abort"),
+        BranchStatement::SetMergePolicy {
+            table: 4,
+            policy: MergePolicy::Abort,
+        }
+    );
+    assert!(matches!(
+        parse("SET MERGE POLICY 3 MAYBE").unwrap_err(),
+        BranchError::Syntax(_)
+    ));
+
+    let mut graph = CommitGraph::new();
+    let mut session = session("main");
+    execute(&mut graph, &mut session, &parse_ok("SET MERGE POLICY 3 RECORD")).unwrap();
+    assert_eq!(graph.merge_policy(3), MergePolicy::Record);
+    assert_eq!(graph.merge_policy(4), MergePolicy::Abort, "unset tables stay strict");
+}
+

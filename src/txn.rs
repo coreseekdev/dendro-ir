@@ -203,6 +203,16 @@ impl std::fmt::Display for TxnError {
 
 impl std::error::Error for TxnError {}
 
+/// How a merge treats conflicting rows of one table.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum MergePolicy {
+    /// Default: any conflict on this table aborts the whole merge.
+    #[default]
+    Abort,
+    /// Keep the target branch's row and record the conflict for `RESOLVE`.
+    Record,
+}
+
 /// A conflict resolution recorded on a commit.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Resolution {
@@ -304,6 +314,8 @@ fn same_effect(left: &Change, right: &Change) -> bool {
 pub struct CommitGraph {
     commits: BTreeMap<CommitId, Commit>,
     branches: BTreeMap<String, CommitId>,
+    /// Per-table merge policy; tables without an entry default to `Abort`.
+    policies: BTreeMap<u32, MergePolicy>,
 }
 
 impl CommitGraph {
@@ -321,6 +333,19 @@ impl CommitGraph {
 
     pub fn branch_names(&self) -> Vec<&str> {
         self.branches.keys().map(String::as_str).collect()
+    }
+
+    /// Set how merges treat conflicts on `table`.
+    pub fn set_merge_policy(&mut self, table: u32, policy: MergePolicy) {
+        self.policies.insert(table, policy);
+    }
+
+    pub fn merge_policy(&self, table: u32) -> MergePolicy {
+        self.policies.get(&table).copied().unwrap_or_default()
+    }
+
+    pub fn merge_policies(&self) -> &BTreeMap<u32, MergePolicy> {
+        &self.policies
     }
 
     /// Create a branch pointing at `from` (or at nothing for a new root).
@@ -655,6 +680,39 @@ impl CommitGraph {
         message: impl Into<String>,
         check: &dyn MergeCheck,
     ) -> Result<MergeOutcome, TxnError> {
+        self.merge_commit_with(txn, other, message, check, false)
+    }
+
+    /// Merge consulting the per-table policy: conflicts on `Abort` tables fail
+    /// the whole merge, conflicts on `Record` tables are written to the merge
+    /// commit for `RESOLVE`.
+    pub fn merge_write_policy(
+        &mut self,
+        txn: &WriteTxn,
+        other: CommitId,
+        message: impl Into<String>,
+    ) -> Result<MergeOutcome, TxnError> {
+        self.merge_write_policy_with(txn, other, message, &AcceptAll)
+    }
+
+    pub fn merge_write_policy_with(
+        &mut self,
+        txn: &WriteTxn,
+        other: CommitId,
+        message: impl Into<String>,
+        check: &dyn MergeCheck,
+    ) -> Result<MergeOutcome, TxnError> {
+        self.merge_commit_with(txn, other, message, check, true)
+    }
+
+    fn merge_commit_with(
+        &mut self,
+        txn: &WriteTxn,
+        other: CommitId,
+        message: impl Into<String>,
+        check: &dyn MergeCheck,
+        enforce_policy: bool,
+    ) -> Result<MergeOutcome, TxnError> {
         let head = self
             .branches
             .get(&txn.branch)
@@ -667,6 +725,14 @@ impl CommitGraph {
             });
         }
         let merged = self.merge_changes(head, other);
+        if enforce_policy
+            && merged
+                .conflicts
+                .iter()
+                .any(|conflict| self.merge_policy(conflict.table) == MergePolicy::Abort)
+        {
+            return Err(TxnError::Conflicts(merged.conflicts));
+        }
         check.check(self, &merged.changes)?;
         let conflicts = merged.conflicts;
         let commit = self.new_commit_full(

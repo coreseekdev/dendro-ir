@@ -13,6 +13,7 @@
 //! REOPEN BRANCH <name>
 //! SHOW CONFLICTS
 //! RESOLVE <table> <key> WITH OURS|THEIRS|DELETE|(<row values>)
+//! SET MERGE POLICY <table> ABORT|RECORD
 //! ```
 //!
 //! `MERGE` records conflicting rows instead of aborting: the merge commit keeps
@@ -28,7 +29,7 @@
 
 use crate::scalar::Value;
 use crate::session::Session;
-use crate::txn::{Change, CommitGraph, CommitId, TxnError};
+use crate::txn::{Change, CommitGraph, CommitId, MergePolicy, TxnError};
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum BranchStatement {
@@ -60,6 +61,10 @@ pub enum BranchStatement {
         table: u32,
         key: i64,
         choice: ResolveChoice,
+    },
+    SetMergePolicy {
+        table: u32,
+        policy: MergePolicy,
     },
 }
 
@@ -183,6 +188,24 @@ pub fn parse(sql: &str) -> Result<Option<BranchStatement>, BranchError> {
         let (name, rest) = ident(rest, "branch name")?;
         require_end(rest)?;
         return Ok(Some(BranchStatement::Reopen { name }));
+    }
+    if let Some(rest) = keyword(text, "SET MERGE POLICY") {
+        let (table, rest) = ident(rest, "table id")?;
+        let table = table.parse::<u32>().map_err(|_| {
+            BranchError::Syntax("SET MERGE POLICY needs a numeric table id".to_string())
+        })?;
+        let (policy, rest) = ident(rest, "policy")?;
+        let policy = match policy.to_ascii_uppercase().as_str() {
+            "ABORT" => MergePolicy::Abort,
+            "RECORD" => MergePolicy::Record,
+            _ => {
+                return Err(BranchError::Syntax(
+                    "merge policy must be ABORT or RECORD".to_string(),
+                ));
+            }
+        };
+        require_end(rest)?;
+        return Ok(Some(BranchStatement::SetMergePolicy { table, policy }));
     }
     if let Some(rest) = keyword(text, "SHOW CONFLICTS") {
         require_end(rest)?;
@@ -384,7 +407,7 @@ pub fn execute(
             }
             let txn = graph.begin_write(into)?;
             let outcome =
-                graph.merge_write_recorded(&txn, source, format!("merge {from} into {into}"))?;
+                graph.merge_write_policy(&txn, source, format!("merge {from} into {into}"))?;
             if outcome.conflicts.is_empty() {
                 Ok(command("MERGE BRANCH", 0))
             } else {
@@ -393,6 +416,10 @@ pub fn execute(
                     affected: outcome.conflicts.len() as u64,
                 })
             }
+        }
+        BranchStatement::SetMergePolicy { table, policy } => {
+            graph.set_merge_policy(*table, *policy);
+            Ok(command(format!("SET MERGE POLICY {table} {policy:?}"), 1))
         }
         BranchStatement::ShowConflicts => {
             let rows = graph
