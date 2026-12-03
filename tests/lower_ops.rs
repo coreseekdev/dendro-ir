@@ -470,3 +470,40 @@ fn window_lowering_range_offsets_need_one_order_key() {
     assert!(matches!(error, LowerError::Unsupported { .. }), "{error:?}");
 }
 
+
+#[test]
+fn as_of_scan_uses_the_history_source() {
+    use dendro_ir::exec_plan::{ExecOp, SourceKind};
+
+    let mut module = Module::new();
+    let (_func, entry) = module.add_function("q", vec![], plan_type());
+    let (_scan_op, scan) = module.add_op(
+        entry,
+        "std.scan",
+        vec![],
+        vec![plan_type()],
+        attrs(&[
+            ("table", Attr::Str("t".to_string())),
+            ("as_of", Attr::Str("7".to_string())),
+        ]),
+        vec![],
+    );
+    module.add_op(entry, "std.return", vec![scan[0]], vec![], BTreeMap::new(), vec![]);
+    let options = LowerOptions {
+        table_ids: BTreeMap::from([("t".to_string(), 3u32)]),
+        columns: BTreeMap::new(),
+    };
+    let plan = lower(&module, &options).expect("lower scan");
+    let source = plan
+        .fragment(FragmentId(0))
+        .operators
+        .iter()
+        .find(|operator| matches!(operator.op, ExecOp::Source(_)))
+        .expect("source operator");
+    assert!(
+        matches!(source.op, ExecOp::Source(SourceKind::HistoryScan)),
+        "as_of must select the history source, got {:?}",
+        source.op
+    );
+}
+

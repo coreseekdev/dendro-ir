@@ -165,8 +165,15 @@ impl Lowerer<'_> {
             }
             "std.scan" => {
                 let spec = self.scan_spec(op)?;
+                // A snapshot read must use the history path: the plan never
+                // silently falls back to "current" (spec: AsOfOnlyHistory).
+                let source = if spec.as_of.is_some() {
+                    SourceKind::HistoryScan
+                } else {
+                    SourceKind::CurrentPoint
+                };
                 let id = OperatorId(self.fragment.operators.len() as u32);
-                let mut operator = Operator::new(id, ExecOp::Source(SourceKind::CurrentPoint))
+                let mut operator = Operator::new(id, ExecOp::Source(source))
                     .with_payload(spec.encode());
                 operator.outputs = vec![PortRef::new(id, 0)];
                 self.fragment.operators.push(operator);

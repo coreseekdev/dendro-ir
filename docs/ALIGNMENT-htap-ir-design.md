@@ -9,7 +9,8 @@
 > 重复列成了差距。** 先纠正前提，再逐项回答你的 1-8。
 >
 > 依据：`~/src.db/dendro-db/dendro/docs/design/ir-spec/`（ADR-1..6、02、04、06、09、11、12）。
-> Allium spec 已按该设计重写：`spec/htap-ir.allium`。
+> Allium spec 已按该设计重写，并拆为 `spec/logical.allium`（逻辑）与
+> `spec/execution.allium`（执行契约）。
 > 当前检查：0 error / 0 warning / 15 info；`analyse` 0 findings；`plan` 37 个测试义务。
 
 ## 0. 先纠正三个前提
@@ -306,35 +307,32 @@ Plan cache key = 查表用的“计划缓存索引”。初始 `06` 已定：
 6. **cache key**：是否需要加 `placement_policy_version`。
 7. **VM 安全**：bitcode 签名/认证、资源上限、不可信节点。
 
-## 5. Allium 当前状态
+## 5. Allium 当前状态（2026-12-03 重构）
 
-`spec/htap-ir.allium` 当前按初始设计 + RLS/分布式更新：
+规范按代码的两层拆分，不再用单棵 `PlanNode` 树描述物理计划：
 
-- 实体：`PlanNode`（kind/children/schema/placement/snapshot/txn_head/branch/as_of）、
-  `ScalarProgram`、`Chunk`、`Bitcode`、`CacheKey`、
-  `PolicyFilter`；
-- 值类型：`ColBinding`、`Coverage`、`ScanAlt`；
-- 规则/不变量：Scan 必须有 placement、AS OF 只能 History、Chunk selection
-  合法、Bitcode 确定且 round-trip、CacheKey 含 catalog_version+branch、
-  PolicyFilter 不可移除。
+- `spec/logical.allium`：`Module`/`Function`/`Block`/`Operation`/`Attr`/`Type`
+  与 `WindowSpec`/`FrameSpec`；
+- `spec/execution.allium`：`ExecutionPlan`（`fragments/root/scalar_programs/
+  policies/txn`）、`Fragment`/`Operator`、`ExecOp` 16 个变体、`ScanSpec`/`DmlSpec`、
+  物理属性、`ExchangeSpec`/`FlowSpec`、bitcode、RLS policy、git 式
+  `Commit`/`Change`/冲突/策略、`TableStats`、`PlanKey`、`Session`/`PlanCache`。
 
-检查：
+检查与守卫：
 
 ```text
-allium check   → 0 error / 0 warning / 15 info
+allium check   → 0 error / 0 warning（两份文件）
 allium analyse → 0 findings
-allium plan    → 37 obligations
+tests/spec.rs  → 上述断言
+tests/spec_alignment.rs → spec 实体都有同名 Rust 类型；ExecOp 变体齐全
 ```
 
-15 个 info 是尚未行为化的字段（如 `Coverage.start/end`、
-`ScalarProgram.steps`、`Bitcode.magic/version/plan_hash`），
-对应 bitcode/覆盖区间的未决细节。**Cascades/Memo、operator VM ISA、
-Invocation/Exchange 尚未进 spec；下一步补。**
+已修正的旧差异：`as_of` 降界现在强制 `SourceKind::HistoryScan`；
+`Chunk` 按代码建模为 `width/len`（selection 只在 `ArrowChunk`）；
+`PlanKey` 增加 `stats_version`；catalog 冲突允许全局条目（`table_id` 可选）。
 
-> 2026-12-02 更正：Cascades/Memo（src/memo.rs、src/cascades.rs）、operator VM
-> ISA（src/vm.rs、src/bitcode.rs）、Exchange（src/exchange.rs、ExecutionPlan.exchanges）
-> 均已实现并有测试；spec 仍按“执行计划结果”而非“搜索过程”建模，因此本条不再
-> 代表未完成工作。
+生产 HTAP 的剩余差距不在 spec 本身，而在实现（类型/约束、存储快照、DDL、
+流式状态、并行/容错），见 `docs/PLAN-htap-production-alignment.md`。
 
 ## 6. 结论
 

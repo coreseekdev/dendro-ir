@@ -1,0 +1,125 @@
+# PLAN: 从 IR 参考实现到生产 HTAP（契约对齐后的下一轮）
+
+> 状态：2026-12-03 立项。前置工作已完成：`spec/logical.allium` +
+> `spec/execution.allium` 拆分、字段与代码对齐、`tests/spec_alignment.rs`
+> 一致性检查、`as_of` 强制 HistoryScan。
+>
+> 本计划只覆盖 **IR / 执行契约层**。存储引擎、WAL、对象存储、真实网络数据面
+> 由宿主实现；本 crate 提供接口、参考实现与行为测试，不内置生产存储。
+
+## 0. 判断标准
+
+一个“生产 HTAP IR”需要同时满足：
+
+1. **类型完整**：schema/标量/聚合/窗口的结果类型可判定，非法计划在 bind/verify
+   阶段被拒绝，而不是运行期 panic；
+2. **约束可表达**：UNIQUE/FK/CHECK/RLS 在计划里可定位、可下推、可验证；
+3. **快照与删除可表达**：as-of、删除向量/tombstone、覆盖率与 GC 边界进入计划契约；
+4. **流式/有状态可表达**：watermark、retraction、state TTL、跨批窗口有明确语义；
+5. **并行/分布式可表达**：分区度、并行度、exchange 的容错与背压是计划属性；
+6. **可观测/可回放**：计划哈希、算子统计、执行 epoch、故障恢复点可追踪。
+
+## 1. 阶段
+
+### H1 类型与约束契约（先做）
+
+范围：
+
+- `ScalarProgram` 增加结果类型与 NULL 性；`lower` 为每个 scalar/算子写入
+  `RelType`（目前 `Operator.output` 可为 `None`）；
+- `verify.rs` 从“列数检查”升级为类型检查：filter 谓词为 bool、join 键可比、
+  project 表达式类型匹配、聚合/窗口参数类型合法；
+- 约束元数据进入 IR：`TableConstraints { unique, foreign_keys, checks }`，
+  计划携带 `ConstraintCheck` 标记或 DML 后置校验节点；
+- 共享 `meta::SqlType` 与 `scalar::Value` 的转换/比较规则（decimal、date/time）。
+
+验收：`tests/typecheck.rs` 覆盖合法/非法计划；所有 lowering 结果都有 schema；
+bitcode 往返保留类型；禁止 `Operator.output == None` 的新计划（legacy 标记除外）。
+
+非目标：完整 SQL 类型推导器（仅覆盖 IR 已建模类型）。
+
+### H2 存储/快照契约
+
+范围：
+
+- `ScanSpec` 增加 `deletion_vector`/`tombstone_at`/retention 边界；
+- as-of 与 coverage 的边界语义（含“快照早于保留期”显式错误）；
+- 定义 IO-free 的 `StorageProvider` trait（scan、commit、checkpoint、GC 查询），
+  提供内存参考实现；
+- 提交/检查点/GC 的 epoch 与 `PlanKey` 的关系（避免快照读复用错误缓存）。
+
+验收：`tests/storage_contract.rs` 覆盖 as-of 边界、删除向量可见性、GC 拒绝；
+`spec/execution.allium` 增加 `DeletionVector`、`Retention` 实体。
+
+### H3 DDL / catalog IR
+
+范围：
+
+- catalog 语句 IR（CreateTable/Alter/Index/Drop），进入与分支语句同级的
+  `catalog` 提交；DDL 与 DML 的合并冲突走现有三方合并；
+- schema evolution 的向后兼容规则（加列/删列/改类型）；
+- 在线索引构建的计划形态（build + backfill + swap），可被中断/恢复。
+
+验收：`tests/ddl_ir.rs`、跨分支 DDL 合并用例；catalog 冲突可 `RESOLVE CATALOG`。
+
+### H4 流式/有状态执行
+
+范围：
+
+- 计划属性：`streaming`、`watermark`、`state_ttl`、`retraction`；
+- 窗口算子的跨批状态接口（目前窗口是整批物化）；
+- `StateStore` trait + 内存实现：keyed state、checkpoint/restore；
+- 去重/聚合的 retraction 语义与测试。
+
+验收：`tests/streaming_state.rs` 覆盖 watermark 推进、迟到数据、状态恢复；
+`spec/execution.allium` 增加 state/watermark 实体；生产非目标：流式 SQL 前端。
+
+### H5 并行/分布式生产化
+
+范围：
+
+- `PlanProperties.parallelism` 与 `Partitioning`（hash/range/replicated）进入计划；
+- morsel/分片调度接口（`Schedule` 扩展），fragment 并行度与 exchange 分区度一致；
+- exchange：epoch、checkpoint、背压、失败重试的契约（参考实现可仍是 TCP）；
+- 分布式快照读与分支提交的 epoch 绑定。
+
+验收：`tests/parallel_contract.rs`、fragment 并行度校验、exchange 失败恢复用例；
+spec 增加 `Partitioning`/`Epoch`；生产非目标：真实跨节点容错实现。
+
+### H6 函数/UDF 与可观测性
+
+范围：
+
+- 函数注册表（签名/挥发性/下推能力）进入 `meta`；标量函数类型检查；
+- 执行统计（每算子 rows/time/bytes）与 `EXPLAIN ANALYZE` 数据面；
+- 计划/执行 trace id 与 `PlanKey`、flow id 关联；
+- 安全：bitcode 资源上限、不可信节点校验（此前 open question）。
+
+验收：`tests/functions.rs`、`tests/observability.rs`；spec 增加 `FunctionSignature`。
+
+## 2. 顺序与依赖
+
+```text
+H1 ── H2 ── H3
+       └──── H4 ── H5
+H6 可与 H3/H4 并行（函数签名依赖 H1）
+```
+
+H1 是所有后续阶段的前提（类型/约束）。H2 决定 as-of/GC 语义。H3 与现有
+catalog 合并复用。H4/H5 是“生产 HTAP”与参考实现差距最大的两块。
+
+## 3. 每阶段的完成定义（DoD）
+
+1. 代码 + 测试（新增行为必须有失败用例先行的对照）；
+2. `cargo test --workspace` 全绿、`cargo clippy --all-targets` 零告警；
+3. 对应 Allium spec 更新，`allium check/analyse` 干净；
+4. `tests/spec_alignment.rs` 通过（实体有 Rust 类型、ExecOp 有 spec 名）；
+5. 文档同步：`docs/ALIGNMENT-gap-closure.md` 或本计划的状态段；
+6. 提交信息说明“契约变化 + 兼容性影响”。
+
+## 4. 当前非目标（明确不做）
+
+- 在本 crate 内实现生产存储/WAL/对象存储；
+- 完整 SQL 前端（由 `dendro-sql` 负责）；
+- 生产级跨节点容错/一致性协议（只定义契约 + 参考实现）；
+- 通用 UDF 运行时（只做签名/能力元数据）。

@@ -264,7 +264,8 @@ REOPEN BRANCH <name>
 - 测试：`tests/branch.rs` 8 例（解析全语句、创建/切换/删除、SHOW 行、fast-forward/up-to-date/双父合并、
   冲突、CHECKPOINT、AS OF 提交与时间戳、时间旅行子句剥离）。
 - spec：`WindowFrame`、`PlanNode.frame`、`BranchStatement` 实体与
-  `BranchStatementsNameABranch` 规则已加入 `spec/htap-ir.allium`；窗口 frame 的 open question 关闭。
+  `BranchStatementsNameABranch` 规则已加入 spec（现拆为 `spec/logical.allium` 与
+  `spec/execution.allium`）；窗口 frame 的 open question 关闭。
 
 ### 12.3 值感知的三方合并（2026-12-03）
 
@@ -371,7 +372,7 @@ REOPEN BRANCH <name>
 | 审计与清除 | `CLEAR` 恢复 unset + 合并传播、`SHOW CATALOG HISTORY`（含 SINCE/UNTIL） | `clear_*`、`catalog_history_filters_by_time` |
 | 持久化 | 策略变更是 catalog 提交、serde 往返、install 幂等 | `merge_policy_is_a_versioned_catalog_commit`、`catalog_snapshot_roundtrips_through_serde`、`installed_base_catalog_composes_with_branch_deltas` |
 
-截至本次核查（2026-12-03）：`cargo test --workspace` 74 个测试二进制 / 430 例全绿，
+截至本次核查（2026-12-03）：`cargo test --workspace` 75 个测试二进制 / 433 例全绿，
 clippy 零告警，`allium check`/`analyse` 零 error/warning/findings。
 
 已补齐（按时间顺序）：

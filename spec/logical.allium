@@ -1,0 +1,98 @@
+-- allium: 3
+-- logical.allium
+--
+-- Scope: the logical std-dialect IR that frontends emit and lowering consumes
+-- (Module / Function / Block / Operation / Attr / Type).  The physical plan and
+-- its execution contract live in spec/execution.allium.
+
+value Type {
+    kind: scalar | rel | table | plan | other
+    text: String?
+}
+
+value Attr {
+    name: String
+    kind: string | int | bool
+    text: String?
+    number: Integer?
+    flag: Boolean?
+}
+
+value Value {
+    kind: result | block_arg
+    index: Integer
+}
+
+value FrameSpec {
+    mode: rows | range | groups
+    start: unbounded_preceding | preceding | current_row | following | unbounded_following
+    end: unbounded_preceding | preceding | current_row | following | unbounded_following
+    exclude: no_others | current_row | group | ties
+}
+
+value WindowSpec {
+    function: String
+    partition: List<Integer>
+    order: List<Integer>
+    arg: Integer?
+    offset: Integer
+    frame: FrameSpec?
+}
+
+entity Operation {
+    name: String
+    operands: List<Value>
+    results: List<Value>
+    attrs: List<Attr>
+}
+
+entity Block {
+    args: List<Value>
+    operations: List<Operation>
+}
+
+entity Function {
+    name: String
+    results: List<Type>
+    blocks: List<Block>
+}
+
+entity Module {
+    functions: List<Function>
+}
+
+------------------------------------------------------------
+-- Contract: keeps every entity referenced for analysers.
+------------------------------------------------------------
+
+entity Contract {
+    modules: List<Module>
+    operations: List<Operation>
+    windows: List<WindowSpec>
+}
+
+rule ContractIsConsistent {
+    when: contract: Contract.created
+    ensures: contract.modules.count >= 0
+}
+
+rule OperationHasName {
+    when: op: Operation.created
+    ensures: op.name != ""
+}
+
+rule BlockOperationsAreOrdered {
+    when: block: Block.created
+    ensures: block.operations.count >= 0
+}
+
+rule FunctionHasName {
+    when: function: Function.created
+    ensures: function.name != ""
+}
+
+rule WindowSpecHasFunction {
+    when: window: WindowSpec.created
+    ensures: window.function != ""
+}
+

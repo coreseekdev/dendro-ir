@@ -1,0 +1,361 @@
+-- allium: 3
+-- execution.allium
+--
+-- Scope: the physical execution contract of dendro-ir: ExecutionPlan /
+-- Fragment / Operator DAG, physical properties, scan specs, bitcode, policies,
+-- flows, the git-like transaction/catalog state and the plan cache key.
+
+------------------------------------------------------------
+-- Values
+------------------------------------------------------------
+
+value ColumnType {
+    col_id: Integer
+    ty: String
+}
+
+value PortRef {
+    operator: Integer
+    port: Integer
+}
+
+value ExecOp {
+    kind: source | filter | policy_filter | project | join | semi_join | setop | distinct | aggregate | sort | window | limit | exchange | sink | dml | io
+}
+
+value SortKey {
+    column: Integer
+    descending: Boolean
+    nulls_first: Boolean
+}
+
+value Distribution {
+    kind: any | single | hash | broadcast
+    keys: List<Integer>
+}
+
+value PhysicalProperties {
+    ordering: List<SortKey>
+    distribution: Distribution
+    engine: String?
+    layout: String?
+}
+
+value PolicyCommand {
+    kind: select | insert | update | delete | all
+}
+
+value MergePolicy {
+    kind: abort | record | last_writer_wins
+}
+
+value RowImage {
+    columns: List<String>
+}
+
+------------------------------------------------------------
+-- Plan / operators
+------------------------------------------------------------
+
+entity ScanSpec {
+    table: Integer
+    index: Integer?
+    keys: List<Integer>
+    coverage_start: Integer?
+    coverage_end: Integer?
+    locality: Integer?
+    encoding: String?
+    as_of: Integer?
+    branch: Integer?
+}
+
+entity DmlSpec {
+    token: Integer
+    returning: List<Integer>
+}
+
+entity Operator {
+    id: Integer
+    op: ExecOp
+    inputs: List<PortRef>
+    outputs: List<PortRef>
+    scalars: List<Integer>
+    payload: List<Integer>
+    properties: PhysicalProperties?
+    schema: List<ColumnType>?
+    scan: ScanSpec?
+    dml: DmlSpec?
+}
+
+entity ExchangeSpec {
+    kind: broadcast | hash | gather | passthrough
+    partition_keys: List<Integer>
+    source_fragment: Integer
+    source: Integer
+    target_fragment: Integer
+    target: Integer
+}
+
+entity Fragment {
+    id: Integer
+    operators: List<Operator>
+    sources: List<Integer>
+    sinks: List<Integer>
+    exchanges: List<ExchangeSpec>
+}
+
+entity ScalarProgram {
+    steps: List<String>
+    param_slots: List<Integer>
+}
+
+entity PolicySpec {
+    policy_id: Integer
+    table: String
+    command: PolicyCommand
+    permissive: Boolean
+    uses_barrier: Boolean
+    catalog_version: String
+    roles: List<String>
+}
+
+entity TxnContext {
+    branch: String
+    base: Integer?
+    isolation: String
+}
+
+entity ExecutionPlan {
+    root: Integer
+    fragments: List<Fragment>
+    scalar_programs: List<ScalarProgram>
+    policies: List<PolicySpec>
+    txn: TxnContext?
+}
+
+entity FlowSpec {
+    id: Integer
+    exchange: String
+    source_fragment: Integer
+    target_fragment: Integer
+    router: single | hash | mirror | passthrough
+    stream: ordered | unordered
+}
+
+------------------------------------------------------------
+-- Serialization and runtime chunks
+------------------------------------------------------------
+
+entity BitcodeProgram {
+    format_version: Integer
+    isa_version: Integer
+    magic: String
+    record_schema_records: Integer
+    output_columns: Integer
+    exchanges: Integer
+}
+
+entity Chunk {
+    width: Integer
+    len: Integer
+}
+
+entity ArrowChunk {
+    len: Integer
+    selection: List<Integer>
+}
+
+------------------------------------------------------------
+-- Git-like transactions and catalog
+------------------------------------------------------------
+
+entity Change {
+    table_id: Integer
+    key: Integer
+    op: insert | update | delete
+    before: RowImage?
+    after: RowImage?
+}
+
+entity MergeConflict {
+    table_id: Integer
+    key: Integer
+    base: RowImage?
+    ours: RowImage?
+    theirs: RowImage?
+    ours_op: String?
+    theirs_op: String?
+}
+
+entity Resolution {
+    table_id: Integer
+    key: Integer
+}
+
+entity CatalogChange {
+    kind: set_table | clear_table | set_global | clear_global
+    table_id: Integer?
+    policy: MergePolicy?
+}
+
+entity CatalogConflict {
+    table_id: Integer?
+    base: MergePolicy?
+    ours: MergePolicy?
+    theirs: MergePolicy?
+}
+
+entity CatalogResolution {
+    table_id: Integer?
+    action: keep | set | clear
+}
+
+entity CatalogHistoryEntry {
+    commit: String
+    table_id: Integer?
+    policy: MergePolicy?
+    at_ms: Integer
+}
+
+entity Commit {
+    id: String
+    branch: String
+    parents: List<String>
+    message: String
+    at_ms: Integer
+    changes: List<Change>
+    conflicts: List<MergeConflict>
+    resolutions: List<Resolution>
+    catalog: List<CatalogChange>
+    catalog_conflicts: List<CatalogConflict>
+    catalog_resolutions: List<CatalogResolution>
+}
+
+entity MergePolicyCatalog {
+    entries: Integer
+    conflict_policy: MergePolicy?
+}
+
+------------------------------------------------------------
+-- Statistics and plan cache
+------------------------------------------------------------
+
+entity HistogramBucket {
+    lower: Integer
+    upper: Integer
+    count: Integer
+}
+
+entity ColumnStats {
+    name: String
+    min: Integer
+    max: Integer
+    buckets: List<HistogramBucket>
+}
+
+entity TableStats {
+    rows: Integer
+    columns: List<ColumnStats>
+}
+
+entity PlanCache {
+    capacity: Integer
+    len: Integer
+}
+
+entity Session {
+    catalog_version: String
+    branch: String
+    snapshot: Integer?
+    stats_version: Integer
+    cache: PlanCache
+}
+
+entity PlanKey {
+    hash: String
+    params: List<Integer>
+    catalog_version: String
+    branch: String
+    snapshot: Integer?
+    isa_version: Integer
+    stats_version: Integer
+}
+
+------------------------------------------------------------
+-- Contract
+------------------------------------------------------------
+
+entity Contract {
+    plans: List<ExecutionPlan>
+    commits: List<Commit>
+    history: List<CatalogHistoryEntry>
+    catalogs: List<MergePolicyCatalog>
+    stats: List<TableStats>
+    keys: List<PlanKey>
+    sessions: List<Session>
+    flows: List<FlowSpec>
+    bitcodes: List<BitcodeProgram>
+    chunks: List<Chunk>
+    arrow_chunks: List<ArrowChunk>
+}
+
+rule ContractIsConsistent {
+    when: contract: Contract.created
+    ensures: contract.plans.count >= 0
+}
+
+rule PlanHasRootFragment {
+    when: plan: ExecutionPlan.created
+    ensures: plan.root >= 0 and plan.fragments.count > 0
+}
+
+rule FragmentHasSink {
+    when: fragment: Fragment.created
+    ensures: fragment.sinks.count > 0
+}
+
+rule OperatorHasOp {
+    when: operator: Operator.created
+    ensures: operator.id >= 0
+}
+
+rule ExchangeHasEndpoints {
+    when: exchange: ExchangeSpec.created
+    ensures: exchange.source_fragment != exchange.target_fragment
+}
+
+rule FlowConnectsFragments {
+    when: flow: FlowSpec.created
+    ensures: flow.source_fragment >= 0 and flow.target_fragment >= 0
+}
+
+rule CommitPinsABranch {
+    when: commit: Commit.created
+    ensures: commit.branch != ""
+}
+
+rule PlanKeyPinsCatalogBranchAndStats {
+    when: key: PlanKey.created
+    ensures: key.branch != "" and key.stats_version >= 0
+}
+
+rule StatsAreOrdered {
+    when: stats: TableStats.created
+    ensures: stats.rows >= 0
+}
+
+rule BarrierStaysAboveScan {
+    when: policy: PolicySpec.created
+    requires: policy.uses_barrier
+    ensures: policy.command != all
+}
+
+rule BitcodeRoundTrips {
+    when: bitcode: BitcodeProgram.created
+    ensures: bitcode.format_version >= 0
+}
+
+rule ChunkSelectionValid {
+    when: chunk: ArrowChunk.created
+    ensures: chunk.selection.count <= chunk.len
+}

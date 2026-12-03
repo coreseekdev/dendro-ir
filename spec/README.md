@@ -1,31 +1,39 @@
-# HTAP IR 设计对齐 spec
+# HTAP IR 契约 spec
 
-`htap-ir.allium` 是从以下文档提炼的**设计期行为契约**：
+规范拆成两份，分别对应代码的两层：
 
-- `docs/DESIGN-ir-expression.md`
-- `docs/DESIGN-ir-std.md`
-- `docs/ANALYSIS-htap-ir-references.md`
-- `docs/ANALYSIS-rls-support.md`
+- `logical.allium`：std dialect 逻辑 IR（`Module`/`Function`/`Block`/`Operation`/
+  `Attr`/`Type`，以及 `WindowSpec`/`FrameSpec` 的 payload 约定）；
+- `execution.allium`：物理执行契约（`ExecutionPlan`/`Fragment`/`Operator` DAG、
+  `ScanSpec`/`DmlSpec`、物理属性、bitcode、RLS policy、flow、git 式事务/catalog、
+  `TableStats`、`PlanKey`、`Session`/`PlanCache`）。
+
+来源文档：
+
+- `docs/DESIGN-ir-expression.md`、`docs/DESIGN-ir-std.md`
+- `docs/ANALYSIS-htap-ir-references.md`、`docs/ANALYSIS-rls-support.md`
 - mono-repo 初始设计：`~/src.db/dendro-db/dendro/docs/design/ir-spec/`（ADR-1..6、02/04/06/09/11/12）
 
-它不描述实现，而是描述 HTAP IR 必须保证的行为：PlanNode/placement、列身份、
-Chunk、bitcode、cache key、RLS policy。
+不建模优化器搜索内部（Cascades/Memo 在 `src/memo.rs`、`src/cascades.rs`），
+只描述搜索结果的执行计划契约。
 
 ## 命令
 
 ```sh
 cd dendro-ir
-allium check spec/htap-ir.allium
-allium analyse spec/htap-ir.allium
-allium plan spec/htap-ir.allium
+allium check spec/logical.allium
+allium check spec/execution.allium
+allium analyse spec/logical.allium
+allium analyse spec/execution.allium
 ```
 
-当前状态（2026-12-02，allium 3.6.1）：
+`tests/spec.rs` 断言两份文件零 error/warning、零 analyse findings；
+`tests/spec_alignment.rs` 断言 spec 实体都有同名 Rust 类型、每个 `ExecOp`
+变体都出现在 execution spec 中。
 
-- `check`：0 error / 0 warning / 15 info（未行为化字段）
-- `analyse`：0 findings
-- `plan`：37 个测试义务
+## 对齐结论（2026-12-03）
 
-对齐结论与逐项差距见 `docs/ALIGNMENT-htap-ir-design.md`。
-> 2026-12-02：Cascades/Memo 与 operator-level bitcode VM 已定为 A 路线；
-> 当前 spec 尚未建模 Memo/Group/VM ISA/Invocation，下一步补。
+- 计划表示以代码为准：`ExecutionPlan` 是 `fragments/root/scalar_programs/policies/txn`，
+  不是单棵 `PlanNode` 树；逻辑层由 `logical.allium` 描述；
+- 生产 HTAP 的剩余差距不在 spec，而在实现：类型/约束、存储快照、DDL、流式状态、
+  并行/容错，见 `docs/PLAN-htap-production-alignment.md`。

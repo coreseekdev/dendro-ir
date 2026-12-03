@@ -1,41 +1,45 @@
-//! Keeps `spec/htap-ir.allium` honest: it must parse with no errors or warnings.
+//! Keeps the split Allium specs honest: every file must parse with no errors or
+//! warnings and produce no analyse findings.
 //!
 //! Skipped when the `allium` CLI is not installed, mirroring the bcanalyzer test.
 
 use std::process::Command;
 
-#[test]
-fn spec_checks_clean() {
-    let output = Command::new("allium")
-        .args(["check", "spec/htap-ir.allium"])
-        .output();
-    let Ok(output) = output else {
-        eprintln!("skipping: allium not found");
-        return;
-    };
-    let text = String::from_utf8_lossy(&output.stdout).into_owned();
-    assert!(
-        !text.contains("\"severity\": \"error\""),
-        "allium reported errors: {text}"
-    );
-    assert!(
-        !text.contains("\"severity\": \"warning\""),
-        "allium reported warnings: {text}"
-    );
+const SPECS: [&str; 2] = ["spec/logical.allium", "spec/execution.allium"];
+
+fn allium(command: &str, spec: &str) -> Option<String> {
+    let output = Command::new("allium").args([command, spec]).output().ok()?;
+    Some(String::from_utf8_lossy(&output.stdout).into_owned())
 }
 
 #[test]
-fn spec_has_no_analyse_findings() {
-    let output = Command::new("allium")
-        .args(["analyse", "spec/htap-ir.allium"])
-        .output();
-    let Ok(output) = output else {
-        eprintln!("skipping: allium not found");
-        return;
-    };
-    let text = String::from_utf8_lossy(&output.stdout).into_owned();
-    assert!(
-        text.contains("\"findings\": []"),
-        "allium analyse findings: {text}"
-    );
+fn specs_check_clean() {
+    for spec in SPECS {
+        let Some(text) = allium("check", spec) else {
+            eprintln!("skipping: allium not found");
+            return;
+        };
+        assert!(
+            !text.contains("\"severity\": \"error\""),
+            "{spec}: allium reported errors: {text}"
+        );
+        assert!(
+            !text.contains("\"severity\": \"warning\""),
+            "{spec}: allium reported warnings: {text}"
+        );
+    }
+}
+
+#[test]
+fn specs_have_no_analyse_findings() {
+    for spec in SPECS {
+        let Some(text) = allium("analyse", spec) else {
+            eprintln!("skipping: allium not found");
+            return;
+        };
+        assert!(
+            text.contains("\"findings\": []"),
+            "{spec}: allium analyse findings: {text}"
+        );
+    }
 }
