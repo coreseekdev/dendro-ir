@@ -178,3 +178,132 @@ fn type_changes_must_widen() {
     .expect_err("narrowing text");
     assert!(error.message.contains("narrow"), "{error}");
 }
+
+#[test]
+fn ddl_statements_apply_to_the_catalog() {
+    use dendro_ir::catalog_ir::{apply_ddl, DdlStatement};
+    use dendro_ir::meta::{IndexDef, IndexMethod, InMemoryCatalog, MetaProvider, TableName};
+
+    let mut catalog = InMemoryCatalog::new(false);
+    let name = TableName::simple("orders");
+    apply_ddl(
+        &mut catalog,
+        &DdlStatement::CreateTable {
+            def: table(),
+            if_not_exists: false,
+        },
+    )
+    .expect("create table");
+    assert!(catalog.table(&name).unwrap().is_some());
+
+    let error = apply_ddl(
+        &mut catalog,
+        &DdlStatement::CreateTable {
+            def: table(),
+            if_not_exists: false,
+        },
+    )
+    .expect_err("duplicate table");
+    assert_eq!(error.state, "42P07");
+    apply_ddl(
+        &mut catalog,
+        &DdlStatement::CreateTable {
+            def: table(),
+            if_not_exists: true,
+        },
+    )
+    .expect("IF NOT EXISTS");
+
+    let index = IndexDef {
+        name: "idx_name".to_string(),
+        columns: vec!["name".to_string()],
+        unique: false,
+        method: IndexMethod::BTree,
+    };
+    apply_ddl(
+        &mut catalog,
+        &DdlStatement::CreateIndex {
+            table: name.clone(),
+            index: index.clone(),
+            if_not_exists: false,
+        },
+    )
+    .expect("create index");
+    assert_eq!(catalog.table(&name).unwrap().unwrap().indexes.len(), 1);
+    let error = apply_ddl(
+        &mut catalog,
+        &DdlStatement::CreateIndex {
+            table: name.clone(),
+            index,
+            if_not_exists: false,
+        },
+    )
+    .expect_err("duplicate index");
+    assert_eq!(error.state, "42P07");
+
+    apply_ddl(
+        &mut catalog,
+        &DdlStatement::AlterTable {
+            table: name.clone(),
+            change: SchemaChange::AddColumn {
+                def: column("note", SqlType::Text { max: None, padded: false }, Nullable::Yes),
+                after: None,
+            },
+        },
+    )
+    .expect("alter table");
+    assert_eq!(catalog.table(&name).unwrap().unwrap().columns.len(), 3);
+
+    apply_ddl(
+        &mut catalog,
+        &DdlStatement::DropIndex {
+            table: name.clone(),
+            name: "idx_name".to_string(),
+            if_exists: false,
+        },
+    )
+    .expect("drop index");
+    apply_ddl(
+        &mut catalog,
+        &DdlStatement::DropTable {
+            name: name.clone(),
+            if_exists: false,
+        },
+    )
+    .expect("drop table");
+    assert!(catalog.table(&name).unwrap().is_none());
+
+    let error = apply_ddl(
+        &mut catalog,
+        &DdlStatement::DropTable {
+            name,
+            if_exists: false,
+        },
+    )
+    .expect_err("unknown table");
+    assert_eq!(error.state, "42P01");
+}
+
+#[test]
+fn index_build_plan_pins_table_and_index() {
+    use dendro_ir::catalog_ir::index_build_plan;
+    use dendro_ir::exec_plan::{ExecOp, SinkKind, SourceKind};
+    use dendro_ir::payload::ScanSpec;
+
+    let plan = index_build_plan(7, 3);
+    plan.validate().expect("valid build plan");
+    let fragment = plan.fragment(dendro_ir::exec_plan::FragmentId(0));
+    let source = fragment
+        .operators
+        .iter()
+        .find(|operator| matches!(operator.op, ExecOp::Source(SourceKind::CurrentRange)))
+        .expect("base scan");
+    assert_eq!(ScanSpec::decode(&source.payload).unwrap().table, 7);
+    let sink = fragment
+        .operators
+        .iter()
+        .find(|operator| matches!(operator.op, ExecOp::Sink(SinkKind::Insert)))
+        .expect("index sink");
+    assert_eq!(sink.payload, vec![3]);
+}
+

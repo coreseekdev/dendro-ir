@@ -305,6 +305,11 @@ entity SchemaChange {
     column: String?
 }
 
+entity DdlStatement {
+    kind: create_table | drop_table | create_index | drop_index | alter_table
+    table: String?
+}
+
 entity StreamingSpec {
     watermark_lag_ms: Integer
     state_ttl_ms: Integer?
@@ -402,6 +407,7 @@ entity Contract {
     requests: List<SnapshotRequest>
     storage_errors: List<StorageError>
     schema_changes: List<SchemaChange>
+    ddl: List<DdlStatement>
     streaming: List<StreamingSpec>
     watermarks: List<Watermark>
     state_keys: List<StateKey>

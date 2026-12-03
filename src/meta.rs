@@ -847,6 +847,14 @@ impl InMemoryCatalog {
         self.epoch += 1;
     }
 
+    pub fn remove_table(&mut self, name: &TableName) -> Option<Arc<TableDef>> {
+        let removed = self.tables.remove(&name.fold_key(self.fold));
+        if removed.is_some() {
+            self.epoch += 1;
+        }
+        removed
+    }
+
     pub fn put_value_type(&mut self, vt: ValueType) {
         self.value_types.insert(vt.name.clone(), Arc::new(vt));
         self.epoch += 1;

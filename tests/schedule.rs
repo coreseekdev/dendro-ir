@@ -2,6 +2,7 @@ use dendro_ir::exec_plan::{
     ExchangeKind, ExchangeSpec, ExecOp, ExecutionPlan, Fragment, FragmentId, PortRef, SinkKind,
     SourceKind,
 };
+use dendro_ir::parallel::FragmentDegree;
 use dendro_ir::schedule::{NodeId, Schedule};
 
 fn plan_with_exchange() -> ExecutionPlan {
@@ -43,6 +44,24 @@ fn round_robin_assigns_every_fragment() {
     assert_eq!(schedule.node(FragmentId(1)), Some(NodeId(1)));
     assert_eq!(schedule.fragments_on(NodeId(0)), vec![FragmentId(0)]);
     schedule.validate(&plan).unwrap();
+}
+
+#[test]
+fn round_robin_with_degrees_records_and_validates_parallelism() {
+    let plan = plan_with_exchange();
+    let degrees = [
+        FragmentDegree { fragment: FragmentId(0), degree: 2 },
+        FragmentDegree { fragment: FragmentId(1), degree: 2 },
+    ];
+    let schedule = Schedule::round_robin_with_degrees(&plan, 2, &degrees).unwrap();
+    assert_eq!(schedule.degree(FragmentId(0)), Some(2));
+    assert_eq!(schedule.degree(FragmentId(1)), Some(2));
+
+    let bad = [
+        FragmentDegree { fragment: FragmentId(0), degree: 2 },
+        FragmentDegree { fragment: FragmentId(1), degree: 0 },
+    ];
+    assert!(Schedule::round_robin_with_degrees(&plan, 2, &bad).is_err());
 }
 
 #[test]

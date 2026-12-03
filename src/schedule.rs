@@ -15,6 +15,7 @@ pub struct NodeId(pub u32);
 pub struct Schedule {
     node_count: u32,
     assignments: BTreeMap<FragmentId, NodeId>,
+    degrees: BTreeMap<FragmentId, u32>,
 }
 
 impl Schedule {
@@ -25,6 +26,7 @@ impl Schedule {
         Ok(Self {
             node_count,
             assignments: BTreeMap::new(),
+            degrees: BTreeMap::new(),
         })
     }
 
@@ -37,6 +39,30 @@ impl Schedule {
         }
         schedule.validate(plan)?;
         Ok(schedule)
+    }
+
+    /// Round-robin assignment that also records per-fragment parallelism and
+    /// validates it against exchanges (hash keys, gather/broadcast targets).
+    pub fn round_robin_with_degrees(
+        plan: &ExecutionPlan,
+        node_count: u32,
+        degrees: &[crate::parallel::FragmentDegree],
+    ) -> Result<Self, String> {
+        plan.validate()?;
+        crate::parallel::validate_parallelism(plan, degrees)?;
+        let mut schedule = Self::new(node_count)?;
+        for (index, fragment) in plan.fragments.iter().enumerate() {
+            schedule.assign(fragment.id, NodeId((index as u32) % node_count))?;
+        }
+        for degree in degrees {
+            schedule.degrees.insert(degree.fragment, degree.degree);
+        }
+        schedule.validate(plan)?;
+        Ok(schedule)
+    }
+
+    pub fn degree(&self, fragment: FragmentId) -> Option<u32> {
+        self.degrees.get(&fragment).copied()
     }
 
     pub fn assign(&mut self, fragment: FragmentId, node: NodeId) -> Result<(), String> {

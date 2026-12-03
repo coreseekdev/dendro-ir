@@ -85,7 +85,10 @@ bitcode 往返保留类型；禁止 `Operator.output == None` 的新计划（leg
 
 状态（2026-12-03，契约层完成）：`catalog_ir::SchemaChange` + `apply_schema_change`
 实现 schema evolution 规则（加列需默认/NULL 性、主键与索引列不可删、重命名冲突、
-类型只能放宽），`tests/catalog_ir.rs` 6 例。DDL 语句提交与在线索引构建仍未实现。
+类型只能放宽）；`DdlStatement`（Create/Drop Table、Create/Drop Index、Alter）
+可在 `InMemoryCatalog` 上应用，`index_build_plan` 给出 build/backfill 的参考计划形态。
+`tests/catalog_ir.rs` 8 例。剩余：DDL 作为分支提交参与三方合并、在线索引的
+build/backfill/swap 阶段状态机。
 
 ### H4 流式/有状态执行
 
@@ -117,7 +120,9 @@ spec 增加 `Partitioning`/`Epoch`；生产非目标：真实跨节点容错实�
 
 状态（2026-12-03，契约层完成）：`parallel::Partitioning`/`FragmentDegree` 与
 `validate_parallelism`（hash 需键、gather/broadcast 目标度为 1、度为正），
-`tests/parallel_contract.rs` 2 例。调度器与 exchange epoch/容错仍未实现。
+`Schedule::round_robin_with_degrees` 记录并校验每个 fragment 的并行度；
+`tests/parallel_contract.rs` 2 例 + `tests/schedule.rs` 新增 1 例。
+剩余：exchange epoch/checkpoint/背压与失败恢复。
 
 ### H6 函数/UDF 与可观测性
 

@@ -3,7 +3,14 @@
 //! DDL is committed like any other catalog change; these helpers define what a
 //! branch may do to a table schema without breaking existing readers.
 
-use crate::meta::{CatalogError, ColumnDef, Nullable, SqlType, TableDef};
+use crate::exec_plan::{
+    ExecOp, ExecutionPlan, Fragment, FragmentId, PortRef, SinkKind, SourceKind,
+};
+use crate::meta::{
+    CatalogError, ColumnDef, IndexDef, InMemoryCatalog, MetaProvider, Nullable, SqlType, TableDef,
+    TableName,
+};
+use crate::payload::ScanSpec;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum SchemaChange {
@@ -27,6 +34,125 @@ pub enum SchemaChange {
 
 fn error(message: impl Into<String>) -> CatalogError {
     CatalogError::new("0A000", message)
+}
+
+fn duplicate(message: impl Into<String>) -> CatalogError {
+    CatalogError::new("42P07", message)
+}
+
+fn undefined(message: impl Into<String>) -> CatalogError {
+    CatalogError::new("42P01", message)
+}
+
+/// Catalog statements the DDL frontend can emit.  Applying them is a catalog
+/// change (the host commits the resulting catalog entry on the branch).
+#[derive(Clone, Debug, PartialEq)]
+pub enum DdlStatement {
+    CreateTable { def: TableDef, if_not_exists: bool },
+    DropTable { name: TableName, if_exists: bool },
+    CreateIndex {
+        table: TableName,
+        index: IndexDef,
+        if_not_exists: bool,
+    },
+    DropIndex {
+        table: TableName,
+        name: String,
+        if_exists: bool,
+    },
+    AlterTable { table: TableName, change: SchemaChange },
+}
+
+pub fn apply_ddl(
+    catalog: &mut InMemoryCatalog,
+    statement: &DdlStatement,
+) -> Result<(), CatalogError> {
+    match statement {
+        DdlStatement::CreateTable { def, if_not_exists } => {
+            if catalog
+                .table(&def.name)
+                .map_err(|error| CatalogError::new("XX000", error.message))?
+                .is_some()
+            {
+                if *if_not_exists {
+                    return Ok(());
+                }
+                return Err(duplicate(format!("table \"{}\" already exists", def.name.name)));
+            }
+            catalog.put_table(def.clone());
+            Ok(())
+        }
+        DdlStatement::DropTable { name, if_exists } => {
+            if catalog.remove_table(name).is_none() && !*if_exists {
+                return Err(undefined(format!("table \"{}\" does not exist", name.name)));
+            }
+            Ok(())
+        }
+        DdlStatement::CreateIndex {
+            table,
+            index,
+            if_not_exists,
+        } => {
+            let existing = catalog
+                .table(table)
+                .map_err(|error| CatalogError::new("XX000", error.message))?
+                .ok_or_else(|| undefined(format!("table \"{}\" does not exist", table.name)))?;
+            if existing.indexes.iter().any(|entry| entry.name == index.name) {
+                if *if_not_exists {
+                    return Ok(());
+                }
+                return Err(duplicate(format!("index \"{}\" already exists", index.name)));
+            }
+            let mut next = (*existing).clone();
+            next.indexes.push(index.clone());
+            catalog.put_table(next);
+            Ok(())
+        }
+        DdlStatement::DropIndex {
+            table,
+            name,
+            if_exists,
+        } => {
+            let existing = catalog
+                .table(table)
+                .map_err(|error| CatalogError::new("XX000", error.message))?
+                .ok_or_else(|| undefined(format!("table \"{}\" does not exist", table.name)))?;
+            let mut next = (*existing).clone();
+            let before = next.indexes.len();
+            next.indexes.retain(|index| &index.name != name);
+            if next.indexes.len() == before && !*if_exists {
+                return Err(undefined(format!("index \"{name}\" does not exist")));
+            }
+            catalog.put_table(next);
+            Ok(())
+        }
+        DdlStatement::AlterTable { table, change } => {
+            let existing = catalog
+                .table(table)
+                .map_err(|error| CatalogError::new("XX000", error.message))?
+                .ok_or_else(|| undefined(format!("table \"{}\" does not exist", table.name)))?;
+            let next = apply_schema_change(&existing, change)?;
+            catalog.put_table(next);
+            Ok(())
+        }
+    }
+}
+
+/// Reference plan shape for an online index build: scan the base table and write
+/// the index entries.  Build/backfill/swap staging is the host's responsibility;
+/// the plan pins the table and index id so it can be resumed.
+pub fn index_build_plan(table: u32, index: u32) -> ExecutionPlan {
+    let mut fragment = Fragment::new(FragmentId(0));
+    let source = fragment.add_operator(ExecOp::Source(SourceKind::CurrentRange));
+    fragment.operator_mut(source).payload = ScanSpec::new(table).encode();
+    let sink = fragment.add_operator(ExecOp::Sink(SinkKind::Insert));
+    fragment.operator_mut(sink).inputs = vec![PortRef::new(source, 0)];
+    fragment.operator_mut(sink).payload = vec![index];
+    fragment.sources.push(source);
+    fragment.sinks.push(sink);
+    let mut plan = ExecutionPlan::new(FragmentId(0));
+    plan.add_fragment(fragment);
+    plan
 }
 
 pub fn apply_schema_change(
