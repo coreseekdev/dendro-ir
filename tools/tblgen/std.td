@@ -46,14 +46,17 @@ def Values : Std_RelOp<"values"> {
 }
 
 def Scan : Std_RelOp<"scan"> {
-  let arguments = (ins Table:$table, StrAttr:$as_of);
+  // as_of/branch are part of the scan contract: a plan never reads "latest"
+  // implicitly, so a cached or replicated plan stays reproducible.
+  let arguments = (ins Table:$table, StrAttr:$as_of, StrAttr:$branch);
   let assemblyFormat = "$table attr-dict `:` type($result)";
 }
 
 def Field : Std_Op<"field", [Pure]> {
-  let arguments = (ins Rel:$input, I64Attr:$index, StrAttr:$name);
+  // D2: a field is addressed by stable ColId, never by name or ordinal.
+  let arguments = (ins Rel:$input, ColIdAttr:$col, StrAttr:$name);
   let results = (outs Scalar:$result);
-  let assemblyFormat = "$input `,` $index attr-dict `:` type($result)";
+  let assemblyFormat = "$input `,` $col attr-dict `:` type($result)";
 }
 
 def Filter : Std_RelOp<"filter"> {
@@ -239,4 +242,65 @@ def Return : Std_Op<"return", [Terminator]> {
 def Yield : Std_Op<"yield", [Terminator]> {
   let arguments = (ins Variadic<Any>:$values);
   let assemblyFormat = "$values attr-dict";
+}
+
+// ---------------------------------------------------------------------------
+// G1 merge: ops that used to exist only in the execution dialect
+// ---------------------------------------------------------------------------
+
+def SemiJoin : Std_RelOp<"semi_join"> {
+  let arguments = (ins Rel:$input, Rel:$sub, AnyOf<[Scalar, Bool]>:$key);
+  let assemblyFormat = "$input `,` $sub `,` $key attr-dict `:` type($result)";
+}
+
+def SubqueryScan : Std_RelOp<"subquery_scan"> {
+  let arguments = (ins Rel:$plan);
+  let assemblyFormat = "$plan attr-dict `:` type($result)";
+}
+
+def IterativeScan : Std_RelOp<"iterative_scan"> {
+  let arguments = (ins Rel:$base, Rel:$recursive);
+  let assemblyFormat = "$base `,` $recursive attr-dict `:` type($result)";
+}
+
+def Upsert : Std_RelOp<"upsert"> {
+  // INSERT ... ON CONFLICT shape; the variadic expressions carry the target
+  // columns and assignments.
+  let arguments = (ins Rel:$input, Variadic<AnyOf<[Scalar, Bool]>>:$exprs);
+  let assemblyFormat = "$input `,` $exprs attr-dict `:` type($result)";
+}
+
+// Legacy opaque expression, kept so modules produced before expression SSA
+// stay readable.  New lowering never emits it.
+def ExprLegacy : Std_Op<"expr", [Pure]> {
+  let arguments = (ins);
+  let results = (outs AnyOf<[Bool, Scalar]>:$result);
+  let assemblyFormat = "attr-dict `:` type($result)";
+}
+
+def Nested : Std_Op<"nested", [Pure]> {
+  let arguments = (ins AnyOf<[Scalar, Bool]>:$expr);
+  let results = (outs AnyOf<[Scalar, Bool]>:$result);
+  let assemblyFormat = "$expr attr-dict `:` type($result)";
+}
+
+// ---------------------------------------------------------------------------
+// Control flow
+// ---------------------------------------------------------------------------
+
+def Br : Std_Op<"br", [Terminator]> {
+  let arguments = (ins Variadic<Any>:$operands);
+  let successors = (successor AnySuccessor:$dest);
+  let assemblyFormat = "$dest `(` $operands `)` attr-dict";
+}
+
+def CondBr : Std_Op<"cond_br", [Terminator]> {
+  let arguments = (ins Bool:$cond, Variadic<Any>:$operands);
+  let successors = (successor AnySuccessor:$then, AnySuccessor:$else);
+  let assemblyFormat = "$cond `,` $then `,` $else `(` $operands `)` attr-dict";
+}
+
+def Unreachable : Std_Op<"unreachable", [Terminator]> {
+  let arguments = (ins);
+  let assemblyFormat = "attr-dict";
 }

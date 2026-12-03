@@ -195,6 +195,16 @@ pub struct Operation {
     pub span: Option<Span>,
 }
 
+impl Operation {
+    /// Stable column id carried by `std.field` (D2), if any.
+    pub fn column_id(&self) -> Option<ColId> {
+        match self.attrs.get("col_id") {
+            Some(Attr::Int(value)) if *value >= 0 => Some(ColId(*value as u32)),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Block {
     pub func: FuncId,

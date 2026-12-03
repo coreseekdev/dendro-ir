@@ -57,3 +57,19 @@
 6. G6 规则集扩充；G8 列裁剪随之。
 7. G7/G11 编码演进与 golden。
 8. G9/G10/G12 按产品需要排期；G13–G17 为 v1 之后。
+
+## 5. 进展（2026-12-02）
+
+- G1 第一批：`br/cond_br/unreachable/semi_join/subquery_scan/iterative_scan/upsert/nested/expr`
+  已迁入 `tools/tblgen/std.td`，std 表从 35 增至 44 个 op；`tests/std_parity.rs` 的
+  EXECUTION_ONLY 从 13 项收缩到 4 项（`binary/column/const/unary`，均已被 tblgen 表达式模型取代），
+  形状差异只剩 `std.cte`（operand 2 vs region 0）。
+- G2：`std.field` 的 `index` 改成 `ColIdAttr:$col`；`model::Operation::column_id()` 读取 `col_id`；
+  `RelType::bind_ids`/`column_by_id` 提供绑定与寻址。
+- G3：`ExecutionPlan::plan_key(catalog, branch)` 与 `to_bitcode_with_key`；编码后 `metadata.plan_hash`
+  即 key 的十六进制，解码后保持一致。
+- G5：tblgen `scan` 增加 `branch`（`as_of` 已有）；`payload::ScanSpec` 增加 `as_of`/`branch`，
+  旧 payload 无尾部字段时解码为 None，新 payload 经 bitcode 往返保留。
+
+G1 收尾仍需：把 `std.cte` 统一成 region 形态、迁移 `binary/column/const/unary` 的最后一个使用方、
+然后让 `lookup_op` 读 `schema_std_gen` 并删除 `ops/std.td`。

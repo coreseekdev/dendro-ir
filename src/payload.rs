@@ -26,6 +26,10 @@ pub struct ScanSpec {
     pub index: Option<u32>,
     pub keys: Vec<u32>,
     pub ranges: Vec<KeyRange>,
+    /// Logical snapshot the scan reads.  A plan never implies "latest".
+    pub as_of: Option<i64>,
+    /// Branch the scan reads, when the table is branch-scoped.
+    pub branch: Option<u32>,
 }
 
 const NO_INDEX: u32 = u32::MAX;
@@ -53,6 +57,16 @@ impl ScanSpec {
         self
     }
 
+    pub fn with_snapshot(mut self, as_of: i64) -> Self {
+        self.as_of = Some(as_of);
+        self
+    }
+
+    pub fn with_branch(mut self, branch: u32) -> Self {
+        self.branch = Some(branch);
+        self
+    }
+
     pub fn encode(&self) -> Vec<u32> {
         let mut out = vec![self.table, self.index.unwrap_or(NO_INDEX)];
         out.push(self.keys.len() as u32);
@@ -67,6 +81,12 @@ impl ScanSpec {
             out.push(bound_low(range.upper));
             out.push(bound_high(range.upper));
         }
+        // Optional tail: older payloads end here and decode as "no snapshot".
+        out.push(self.as_of.map_or(0, |_| 1));
+        out.push(self.as_of.unwrap_or(0) as u64 as u32);
+        out.push((self.as_of.unwrap_or(0) as u64 >> 32) as u32);
+        out.push(self.branch.map_or(0, |_| 1));
+        out.push(self.branch.unwrap_or(0));
         out
     }
 
@@ -112,6 +132,20 @@ impl ScanSpec {
             });
             cursor += 7;
         }
+        let mut as_of = None;
+        let mut branch = None;
+        if cursor < payload.len() {
+            if cursor + 5 > payload.len() {
+                return Err("payload: scan snapshot truncated".to_string());
+            }
+            if payload[cursor] != 0 {
+                as_of = Some(((payload[cursor + 2] as u64) << 32 | payload[cursor + 1] as u64) as i64);
+            }
+            if payload[cursor + 3] != 0 {
+                branch = Some(payload[cursor + 4]);
+            }
+            cursor += 5;
+        }
         if cursor != payload.len() {
             return Err("payload: scan spec has trailing words".to_string());
         }
@@ -120,6 +154,8 @@ impl ScanSpec {
             index,
             keys,
             ranges,
+            as_of,
+            branch,
         })
     }
 }

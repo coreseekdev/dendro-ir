@@ -82,9 +82,11 @@ def Any : Type<"any">;
 def StrAttr : Attr<"str">;
 def I64Attr : Attr<"i64">;
 def BoolAttr : Attr<"bool">;
+def ColIdAttr : Attr<"col_id">;
 
 // A region/successor operand marker for the simple (one-region) case.
 def AnyRegion;
+def AnySuccessor;
 
 class Op<Dialect d, string mnemonic, list<Trait> traits = []> {
   Dialect dialect = d;

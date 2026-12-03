@@ -60,3 +60,40 @@ fn parameter_slots_are_collected_and_sorted() {
     let key = PlanKey::for_plan(&program, "catalog-1", "main").unwrap();
     assert_eq!(key.params, vec![0, 2]);
 }
+
+fn tiny_plan() -> dendro_ir::exec_plan::ExecutionPlan {
+    use dendro_ir::exec_plan::{ExecOp, ExecutionPlan, Fragment, FragmentId, PortRef, SinkKind, SourceKind};
+    let mut fragment = Fragment::new(FragmentId(0));
+    let source = fragment.add_operator(ExecOp::Source(SourceKind::CurrentPoint));
+    let sink = fragment.add_operator(ExecOp::Sink(SinkKind::Result));
+    fragment.operator_mut(sink).inputs = vec![PortRef::new(source, 0)];
+    fragment.sources.push(source);
+    fragment.sinks.push(sink);
+    let mut plan = ExecutionPlan::new(FragmentId(0));
+    plan.add_fragment(fragment);
+    plan
+}
+
+#[test]
+fn execution_plan_exposes_a_stable_key() {
+    let plan = tiny_plan();
+    let left = plan.plan_key("catalog-1", "main").unwrap();
+    let right = plan.plan_key("catalog-1", "main").unwrap();
+    assert_eq!(left, right);
+    assert_eq!(left.catalog_version, "catalog-1");
+    assert_eq!(left.branch, "main");
+}
+
+#[test]
+fn encoded_plan_carries_its_hash_in_metadata() {
+    let plan = tiny_plan();
+    let key = plan.plan_key("catalog-9", "dev").unwrap();
+    let program = plan.to_bitcode_with_key("catalog-9", "dev").unwrap();
+    let metadata = program.metadata.as_ref().expect("metadata");
+    assert_eq!(metadata.plan_hash, key.hash_hex());
+    assert_eq!(metadata.catalog_version, "catalog-9");
+
+    let bytes = dendro_ir::bitcode::encode(&program).unwrap();
+    let decoded = dendro_ir::bitcode::decode(&bytes).unwrap();
+    assert_eq!(decoded.metadata.unwrap().plan_hash, key.hash_hex());
+}

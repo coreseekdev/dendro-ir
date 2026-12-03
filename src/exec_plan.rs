@@ -525,6 +525,41 @@ impl ExecutionPlan {
     }
 }
 
+
+impl ExecutionPlan {
+    /// Cache key for this plan: stable hash over the canonical encoding plus
+    /// the catalog version and branch it was bound against.
+    pub fn plan_key(
+        &self,
+        catalog_version: impl Into<String>,
+        branch: impl Into<String>,
+    ) -> Result<crate::plan_key::PlanKey, String> {
+        let program = self.to_bitcode()?;
+        crate::plan_key::PlanKey::for_plan(&program, catalog_version, branch)
+    }
+
+    /// Encode with metadata carrying the plan hash, so a decoded plan reports
+    /// the same key it was cached under.
+    pub fn to_bitcode_with_key(
+        &self,
+        catalog_version: impl Into<String>,
+        branch: impl Into<String>,
+    ) -> Result<crate::bitcode::BitcodeProgram, String> {
+        let mut program = self.to_bitcode()?;
+        let key = crate::plan_key::PlanKey::for_plan(&program, catalog_version, branch)?;
+        program.metadata = Some(crate::bitcode::BitcodeMetadata {
+            catalog_version: key.catalog_version.clone(),
+            stats_version: program
+                .metadata
+                .as_ref()
+                .map(|metadata| metadata.stats_version.clone())
+                .unwrap_or_default(),
+            plan_hash: key.hash_hex(),
+        });
+        Ok(program)
+    }
+}
+
 fn policy_to_bitcode(policy: &PolicySpec) -> crate::bitcode::BitcodePolicy {
     crate::bitcode::BitcodePolicy {
         policy_id: policy.policy_id,

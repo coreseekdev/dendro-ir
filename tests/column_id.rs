@@ -41,3 +41,37 @@ fn unbound_columns_keep_name_based_equality() {
     let right = RelType::new([ColumnType::required("id", Type::I64)]);
     assert_eq!(left, right, "legacy modules must still compare equal");
 }
+
+#[test]
+fn field_operation_reports_its_column_id() {
+    use dendro_ir::model::{Attr, Operation};
+    use std::collections::BTreeMap;
+
+    let mut attrs = BTreeMap::new();
+    attrs.insert("col_id".to_string(), Attr::Int(7));
+    let op = Operation {
+        name: "std.field".to_string(),
+        operands: Vec::new(),
+        results: Vec::new(),
+        attrs,
+        regions: Vec::new(),
+        span: None,
+    };
+    assert_eq!(op.column_id(), Some(ColId(7)));
+}
+
+#[test]
+fn operations_without_a_column_id_report_none() {
+    use dendro_ir::model::Operation;
+    use std::collections::BTreeMap;
+
+    let op = Operation {
+        name: "std.filter".to_string(),
+        operands: Vec::new(),
+        results: Vec::new(),
+        attrs: BTreeMap::new(),
+        regions: Vec::new(),
+        span: None,
+    };
+    assert_eq!(op.column_id(), None);
+}

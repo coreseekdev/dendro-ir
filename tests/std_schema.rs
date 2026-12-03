@@ -37,9 +37,11 @@ fn field_binds_its_relation_and_yields_a_scalar() {
     assert_eq!(field.operands[0].name, "input");
     assert_eq!(field.operands[0].constraint, Constraint::Rel);
     assert_eq!(field.results[0].constraint, Constraint::Scalar);
-    assert_eq!(field.attrs[0].name, "index");
+    assert_eq!(field.attrs[0].name, "col");
     assert_eq!(field.attrs[1].name, "name");
     assert_eq!(field.portability, Portability::Standard);
+    // D2: the field is addressed by a stable column id, not an ordinal.
+    assert_eq!(field.attrs[0].kind, AttrKind::Atom("col_id"));
 }
 
 #[test]

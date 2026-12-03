@@ -39,7 +39,11 @@ fn truncated_scan_payload_is_rejected() {
 
 #[test]
 fn scan_spec_survives_bitcode_round_trip() {
-    let spec = ScanSpec::new(11).with_index(2).with_keys([3]);
+    let spec = ScanSpec::new(11)
+        .with_index(2)
+        .with_keys([3])
+        .with_snapshot(1024)
+        .with_branch(9);
     let mut fragment = dendro_ir::exec_plan::Fragment::new(dendro_ir::exec_plan::FragmentId(0));
     let source = fragment.add_operator(ExecOp::Source(SourceKind::CurrentRange));
     fragment.operator_mut(source).payload = spec.encode();
@@ -61,4 +65,29 @@ fn scan_spec_survives_bitcode_round_trip() {
         .unwrap()
         .expect("scan spec");
     assert_eq!(restored_spec, spec);
+}
+
+#[test]
+fn scan_spec_carries_snapshot_and_branch() {
+    let spec = ScanSpec::new(5)
+        .with_index(1)
+        .with_keys([0])
+        .with_snapshot(42)
+        .with_branch(3);
+    let decoded = ScanSpec::decode(&spec.encode()).unwrap();
+    assert_eq!(decoded.as_of, Some(42));
+    assert_eq!(decoded.branch, Some(3));
+    assert_eq!(decoded, spec);
+}
+
+#[test]
+fn legacy_scan_payload_decodes_without_snapshot() {
+    let spec = ScanSpec::new(5).with_keys([0]);
+    let mut payload = spec.encode();
+    let tail = payload.len() - 5;
+    payload.truncate(tail);
+    let decoded = ScanSpec::decode(&payload).unwrap();
+    assert_eq!(decoded.as_of, None);
+    assert_eq!(decoded.branch, None);
+    assert_eq!(decoded.keys, vec![0]);
 }

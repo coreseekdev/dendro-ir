@@ -10,19 +10,14 @@ use std::collections::BTreeSet;
 
 /// Ops that exist only in the execution table (`ops/*.td` -> `ops_gen`).
 const EXECUTION_ONLY: &[&str] = &[
+    // Superseded by the tblgen expression model (D3):
+    //   std.column -> std.field (ColId)
+    //   std.binary/std.unary -> std.arith/std.compare/std.logic/std.not/std.concat
+    //   std.const -> std.literal/std.bool_literal
     "std.binary",
-    "std.br",
     "std.column",
-    "std.cond_br",
     "std.const",
-    "std.expr",
-    "std.iterative_scan",
-    "std.nested",
-    "std.semi_join",
-    "std.subquery_scan",
     "std.unary",
-    "std.unreachable",
-    "std.upsert",
 ];
 
 /// Ops that exist only in the tblgen table (`tools/tblgen/std.td`).
