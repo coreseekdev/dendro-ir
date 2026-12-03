@@ -52,6 +52,14 @@ pub enum ArithOp {
     Mod,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CastKind {
+    IntToFloat,
+    FloatToInt,
+    IntToText,
+    TextToInt,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum ScalarStep {
     Column(u32),
@@ -64,6 +72,8 @@ pub enum ScalarStep {
     And,
     /// SQL three-valued OR of the two top-of-stack booleans.
     Or,
+    /// Narrow type conversion (see [`CastKind`]).
+    Cast(CastKind),
     /// No-op; used when linking programs so jump offsets stay valid.
     Nop,
     JumpIfNotTrue(u32),
@@ -205,6 +215,11 @@ impl ScalarProgram {
                     stack.push(arith(*op, &lhs, &rhs)?);
                     pc += 1;
                 }
+                ScalarStep::Cast(kind) => {
+                    let value = pop(&mut stack)?;
+                    stack.push(cast(*kind, value)?);
+                    pc += 1;
+                }
                 ScalarStep::Not => {
                     let value = pop(&mut stack)?;
                     let result = match value {
@@ -265,6 +280,24 @@ fn bool_or(lhs: &Value, rhs: &Value) -> Result<Value, String> {
         (Value::Bool(false), Value::Bool(false)) => Ok(Value::Bool(false)),
         (Value::Null, _) | (_, Value::Null) => Ok(Value::Null),
         (left, right) => Err(format!("scalar: OR on {left:?} and {right:?}")),
+    }
+}
+
+fn cast(kind: CastKind, value: Value) -> Result<Value, String> {
+    if value.is_null() {
+        return Ok(Value::Null);
+    }
+    match (kind, value) {
+        (CastKind::IntToFloat, Value::Int(value)) => Ok(Value::Float(value as f64)),
+        (CastKind::FloatToInt, Value::Float(value)) => Ok(Value::Int(value as i64)),
+        (CastKind::FloatToInt, value @ Value::Int(_)) => Ok(value),
+        (CastKind::IntToText, Value::Int(value)) => Ok(Value::Text(value.to_string())),
+        (CastKind::TextToInt, Value::Text(value)) => value
+            .trim()
+            .parse::<i64>()
+            .map(Value::Int)
+            .map_err(|_| format!("scalar: cannot cast `{value}` to integer")),
+        (kind, value) => Err(format!("scalar: cannot apply {kind:?} to {value:?}")),
     }
 }
 

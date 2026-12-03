@@ -120,6 +120,28 @@ impl CostModel {
         self.range_selectivity(table, column, lower, upper) == 0.0
     }
 
+    /// Estimated rows of `left JOIN right` on one key column.
+    ///
+    /// Uses `rows_left * rows_right / max(ndv)` when NDV is known for both
+    /// sides; otherwise falls back to 10% of the cross product.
+    pub fn estimate_join_rows(&self, left_rows: f64, right_rows: f64, left_ndv: u64, right_ndv: u64) -> f64 {
+        if left_ndv > 0 && right_ndv > 0 {
+            let distinct = left_ndv.max(right_ndv) as f64;
+            (left_rows * right_rows / distinct).max(0.0)
+        } else {
+            (left_rows * right_rows * self.default_selectivity).max(0.0)
+        }
+    }
+
+    /// Join selectivity in [0, 1] (output rows / cross product).
+    pub fn join_selectivity(&self, left_ndv: u64, right_ndv: u64) -> f64 {
+        if left_ndv > 0 && right_ndv > 0 {
+            (1.0 / left_ndv.max(right_ndv) as f64).clamp(0.0, 1.0)
+        } else {
+            self.default_selectivity
+        }
+    }
+
     pub fn scan_cost(&self, rows: f64) -> Cost {
         Cost::new(rows, rows * self.scan_cpu_per_row, rows * self.scan_io_per_row, 0.0)
     }

@@ -1123,6 +1123,7 @@ const STEP_RETURN: u32 = 12;
 const STEP_NOP: u32 = 13;
 const STEP_AND: u32 = 14;
 const STEP_OR: u32 = 15;
+const STEP_CAST: u32 = 16;
 
 fn encode_string(out: &mut Vec<u32>, value: &str) {
     out.push(value.len() as u32);
@@ -1202,6 +1203,15 @@ fn encode_scalar_program(program: &ScalarProgram) -> Vec<u32> {
             ScalarStep::JumpIfNotTrue(target) => {
                 out.push(STEP_JUMP);
                 out.push(*target);
+            }
+            ScalarStep::Cast(kind) => {
+                out.push(STEP_CAST);
+                out.push(match kind {
+                    crate::scalar::CastKind::IntToFloat => 0,
+                    crate::scalar::CastKind::FloatToInt => 1,
+                    crate::scalar::CastKind::IntToText => 2,
+                    crate::scalar::CastKind::TextToInt => 3,
+                });
             }
             ScalarStep::Nop => out.push(STEP_NOP),
             ScalarStep::And => out.push(STEP_AND),
@@ -1293,6 +1303,13 @@ fn decode_scalar_program(operands: &[u32]) -> Result<ScalarProgram, String> {
             }),
             STEP_NOT => ScalarStep::Not,
             STEP_JUMP => ScalarStep::JumpIfNotTrue(cursor.next()?),
+            STEP_CAST => ScalarStep::Cast(match cursor.next()? {
+                0 => crate::scalar::CastKind::IntToFloat,
+                1 => crate::scalar::CastKind::FloatToInt,
+                2 => crate::scalar::CastKind::IntToText,
+                3 => crate::scalar::CastKind::TextToInt,
+                other => return Err(format!("bitcode: unknown cast {other}")),
+            }),
             STEP_NOP => ScalarStep::Nop,
             STEP_AND => ScalarStep::And,
             STEP_OR => ScalarStep::Or,

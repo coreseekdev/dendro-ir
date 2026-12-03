@@ -426,12 +426,57 @@ impl Lowerer<'_> {
                 steps.push(ScalarStep::Not);
                 Ok(steps)
             }
+            "std.cast" => {
+                let input = self.operand_value(op, 0)?;
+                let mut steps = self.expr_steps(input)?;
+                let source = self.value_type(input);
+                let target = match op.attrs.get("data_type") {
+                    Some(Attr::Str(value)) => value.to_ascii_lowercase(),
+                    _ => {
+                        return Err(LowerError::BadAttr {
+                            op: op.name.clone(),
+                            attr: "data_type".to_string(),
+                        });
+                    }
+                };
+                let kind = match (source, target.as_str()) {
+                    (Some(crate::model::Type::I64), "double" | "float" | "real") => {
+                        crate::scalar::CastKind::IntToFloat
+                    }
+                    (Some(crate::model::Type::Other(name)), "bigint" | "int" | "integer")
+                        if name.eq_ignore_ascii_case("float") =>
+                    {
+                        crate::scalar::CastKind::FloatToInt
+                    }
+                    (Some(crate::model::Type::I64), "varchar" | "text" | "string") => {
+                        crate::scalar::CastKind::IntToText
+                    }
+                    (Some(crate::model::Type::Text), "bigint" | "int" | "integer") => {
+                        crate::scalar::CastKind::TextToInt
+                    }
+                    _ => {
+                        return Err(LowerError::Unsupported {
+                            op: op.name.clone(),
+                            hint: "cast supports int<->float, int->text, text->int".to_string(),
+                        });
+                    }
+                };
+                steps.push(ScalarStep::Cast(kind));
+                Ok(steps)
+            }
             other => Err(LowerError::Unsupported {
                 op: other.to_string(),
                 hint: "expression lowering covers field/literal/compare/logic/arith/not"
                     .to_string(),
             }),
         }
+    }
+
+    fn value_type(&self, value: ValueId) -> Option<&crate::model::Type> {
+        self.module
+            .values
+            .get(value.0 as usize)
+            .map(|value| &value.ty)
     }
 
     fn field_ordinal(&self, value: ValueId, op: &str) -> Result<u32, LowerError> {

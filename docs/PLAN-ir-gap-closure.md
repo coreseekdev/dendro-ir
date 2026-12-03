@@ -128,6 +128,11 @@ S7 最后
 
 ## 6. 执行记录
 
+状态：**S1–S5 全部完成**（S6/S7 不在本次 goal 范围）。
+
+- S5（完成）：`CostModel::estimate_join_rows/join_selectivity`（NDV 已知用 1/max(ndv)，否则 10% 笛卡尔积），
+  `Implement` 的 join 输出改用该估计；`ScalarStep::Cast` + `CastKind`（int↔float、int→text、text→int），
+  VM 求值、bitcode STEP_CAST、lowering 的 `std.cast` 映射。测试 `tests/join_cost_cast.rs`（6 例）。
 - S4（完成）：`verify::check_schema` 按算子校验 schema（filter/semi/distinct 保持列数、project 列数=表达式数、
   join=左+右、setop 左右相等、window=输入+1、aggregate≥group keys）；`!plan` 迁移期跳过。
   测试 `tests/verify_schema.rs`（5 例）。

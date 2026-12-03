@@ -153,6 +153,14 @@ impl Rule for Implement {
                 }
                 _ => 1.0,
             };
+            // Join output is estimated from both inputs when statistics exist.
+            if self.op == OpKind::Join {
+                if let (Some(model), 2) = (&self.model, children.len()) {
+                    let left = memo.group(children[0]).logical.cardinality.unwrap_or(rows);
+                    let right = memo.group(children[1]).logical.cardinality.unwrap_or(rows);
+                    rows = model.estimate_join_rows(left, right, 0, 0);
+                }
+            }
             let cost = match &self.model {
                 Some(model) => {
                     let mut cost = self.model_cost(model, rows);
