@@ -6,6 +6,7 @@
 //! them once the typed logical expression family lands.
 
 use crate::cascades::{Cascades, Rule, RuleKind};
+use crate::cost::CostModel;
 use crate::memo::{Cost, GroupId, LogicalProperties, Memo, MemoExpr, OpKind, PhysicalProperties};
 
 /// Implement one logical operator kind as a physical alternative.
@@ -14,6 +15,9 @@ pub struct Implement {
     op: OpKind,
     cpu_per_row: f64,
     io_per_row: f64,
+    /// When set, row counts come from catalog statistics and the model's
+    /// coefficients replace the per-rule constants.
+    model: Option<CostModel>,
 }
 
 impl Implement {
@@ -23,7 +27,14 @@ impl Implement {
             op,
             cpu_per_row,
             io_per_row,
+            model: None,
         }
+    }
+
+    /// Cost this rule from catalog statistics instead of the per-rule constants.
+    pub fn with_model(mut self, model: CostModel) -> Self {
+        self.model = Some(model);
+        self
     }
 
     pub fn scan() -> Self {
@@ -59,6 +70,22 @@ impl Implement {
     }
 }
 
+impl Implement {
+    fn model_cost(&self, model: &CostModel, rows: f64) -> Cost {
+        match self.op {
+            OpKind::Scan => model.scan_cost(rows),
+            OpKind::Join => model.operator_cost(model.join_cpu_per_row, model.join_io_per_row, rows),
+            OpKind::Aggregate => model.operator_cost(model.aggregate_cpu_per_row, 0.0, rows),
+            OpKind::Sort => model.sort_cost(rows),
+            OpKind::Limit => model.operator_cost(model.limit_cpu_per_row, 0.0, rows),
+            OpKind::Filter | OpKind::PolicyFilter => {
+                model.operator_cost(model.filter_cpu_per_row, 0.0, rows)
+            }
+            _ => model.operator_cost(self.cpu_per_row, self.io_per_row, rows),
+        }
+    }
+}
+
 impl Rule for Implement {
     fn name(&self) -> &str {
         self.name
@@ -77,8 +104,22 @@ impl Rule for Implement {
             return Ok(Vec::new());
         };
         let children = memo.expr(logical).children.clone();
-        let rows = memo.group(group).logical.cardinality.unwrap_or(1000.0);
-        let cost = Cost::new(rows, rows * self.cpu_per_row, rows * self.io_per_row, 0.0);
+        let cardinality = memo.group(group).logical.cardinality;
+        let rows = self
+            .model
+            .as_ref()
+            .and_then(|model| {
+                memo.expr(logical)
+                    .payload
+                    .get("table")
+                    .and_then(|table| model.table_rows(table))
+            })
+            .or(cardinality)
+            .unwrap_or(1000.0);
+        let cost = match &self.model {
+            Some(model) => self.model_cost(model, rows),
+            None => Cost::new(rows, rows * self.cpu_per_row, rows * self.io_per_row, 0.0),
+        };
         memo.add_expr(
             group,
             MemoExpr::physical(self.op, children.clone(), PhysicalProperties::any(), cost),
@@ -107,7 +148,26 @@ pub fn default_implementation_rules() -> Cascades {
 
 /// Property-driven enforcer: if a group contains a requirement that no physical
 /// alternative satisfies, create a new group with a Sort/Exchange enforcer.
-pub struct EnforceProperties;
+pub struct EnforceProperties {
+    model: Option<CostModel>,
+}
+
+impl EnforceProperties {
+    pub fn new() -> Self {
+        Self { model: None }
+    }
+
+    pub fn with_model(mut self, model: CostModel) -> Self {
+        self.model = Some(model);
+        self
+    }
+}
+
+impl Default for EnforceProperties {
+    fn default() -> Self {
+        Self::new()
+    }
+}
 
 impl Rule for EnforceProperties {
     fn name(&self) -> &str {
@@ -147,10 +207,11 @@ impl Rule for EnforceProperties {
             let rows = memo.group(group).logical.cardinality.unwrap_or(1000.0);
             // Exchange pays for moving rows over the network; Sort pays CPU and
             // a spill-sized IO component instead.
-            let cost = if op == OpKind::Exchange {
-                Cost::new(rows, rows * 0.05, 0.0, rows)
-            } else {
-                Cost::new(rows, rows * 0.2, rows * 0.1, 0.0)
+            let cost = match &self.model {
+                Some(model) if op == OpKind::Exchange => model.exchange_cost(rows),
+                Some(model) => model.sort_cost(rows),
+                None if op == OpKind::Exchange => Cost::new(rows, rows * 0.05, 0.0, rows),
+                None => Cost::new(rows, rows * 0.2, rows * 0.1, 0.0),
             };
             memo.add_expr(
                 enforcer_group,
@@ -164,7 +225,26 @@ impl Rule for EnforceProperties {
 
 /// Add an index-scan alternative for logical scans that carry an index hint.
 /// Payload keys: `index` (presence marks the hint), `selectivity` (default 0.1).
-pub struct IndexScan;
+pub struct IndexScan {
+    model: Option<CostModel>,
+}
+
+impl IndexScan {
+    pub fn new() -> Self {
+        Self { model: None }
+    }
+
+    pub fn with_model(mut self, model: CostModel) -> Self {
+        self.model = Some(model);
+        self
+    }
+}
+
+impl Default for IndexScan {
+    fn default() -> Self {
+        Self::new()
+    }
+}
 
 impl Rule for IndexScan {
     fn name(&self) -> &str {
@@ -183,16 +263,42 @@ impl Rule for IndexScan {
         let Some(logical) = logical else {
             return Ok(Vec::new());
         };
-        let selectivity = memo
-            .expr(logical)
-            .payload
-            .get("selectivity")
-            .and_then(|value| value.parse::<f64>().ok())
-            .unwrap_or(0.1)
+        let payload = memo.expr(logical).payload.clone();
+        let table = payload.get("table").cloned();
+        let column = payload.get("index").cloned();
+        // NDV from statistics wins; an explicit payload selectivity is the
+        // next best hint; otherwise the model default applies.
+        let selectivity = self
+            .model
+            .as_ref()
+            .and_then(|model| {
+                let table = table.as_deref()?;
+                let column = column.as_deref()?;
+                model.table_stats(table)?;
+                Some(model.equality_selectivity(table, column))
+            })
+            .or_else(|| {
+                payload
+                    .get("selectivity")
+                    .and_then(|value| value.parse::<f64>().ok())
+            })
+            .unwrap_or(
+                0.1,
+            )
             .clamp(0.0, 1.0);
-        let rows = memo.group(group).logical.cardinality.unwrap_or(1000.0);
-        let scanned = rows * selectivity;
-        let cost = Cost::new(rows, scanned, scanned * 0.2, 0.0);
+        let rows = self
+            .model
+            .as_ref()
+            .and_then(|model| table.as_deref().and_then(|t| model.table_rows(t)))
+            .or_else(|| memo.group(group).logical.cardinality)
+            .unwrap_or(1000.0);
+        let cost = match &self.model {
+            Some(model) => model.index_scan_cost(rows, selectivity),
+            None => {
+                let scanned = rows * selectivity;
+                Cost::new(rows, scanned, scanned * 0.2, 0.0)
+            }
+        };
         memo.add_expr(
             group,
             MemoExpr::physical(OpKind::Scan, vec![], PhysicalProperties::any(), cost)
@@ -205,13 +311,33 @@ impl Rule for IndexScan {
 /// Default rules plus the index-scan alternative.
 pub fn with_index_scans() -> Cascades {
     let mut cascades = default_implementation_rules();
-    cascades.add_rule(IndexScan);
+    cascades.add_rule(IndexScan::new());
+    cascades
+}
+
+/// Rule set whose costs come from catalog statistics (G4).
+pub fn with_cost_model(model: CostModel) -> Cascades {
+    let mut cascades = Cascades::new();
+    for rule in [
+        Implement::scan().with_model(model.clone()),
+        Implement::filter().with_model(model.clone()),
+        Implement::policy_filter().with_model(model.clone()),
+        Implement::project().with_model(model.clone()),
+        Implement::join().with_model(model.clone()),
+        Implement::aggregate().with_model(model.clone()),
+        Implement::sort().with_model(model.clone()),
+        Implement::limit().with_model(model.clone()),
+    ] {
+        cascades.add_rule(rule);
+    }
+    cascades.add_rule(IndexScan::new().with_model(model.clone()));
+    cascades.add_rule(EnforceProperties::new().with_model(model));
     cascades
 }
 
 pub fn with_enforcement() -> Cascades {
     let mut cascades = default_implementation_rules();
-    cascades.add_rule(EnforceProperties);
+    cascades.add_rule(EnforceProperties::new());
     cascades
 }
 

@@ -82,5 +82,11 @@
   `ops/*.td` 只剩 mysql/pg/sqlite 6 个方言 op；`lookup_op` 对 `std.*` 一律读 `schema_std_gen`。
   迁移期让关系端口接受 `!plan`/`!rel`、表达式端口接受 `Expr`/`Scalar`，旧模块继续可校验。
 
+- G4（完成）：新增 `src/cost.rs` 的 `CostModel` 与 `with_cost_model(model)` 规则集：
+  扫描行数取自 `meta::TableStats.rows`（缺失时回退到 `LogicalProperties.cardinality`），
+  索引选择性取自 `TableStats.ndv`（1/NDV，缺失时用 payload 提示或默认 0.1），
+  Exchange 的网络成本取 `network_per_row`；统计变化会改变计划。`TableStats` 增加
+  `ndv` 字段（`#[serde(default)]`，JSON 向后兼容）。测试：`tests/cost_model.rs`（4 例）。
+
 G1 至此完成：单一 std 源 + 单一解析路径。后续若要彻底删除 legacy 表达式 op，只需等
 `dendro-sql` 的 bridge 停止发射它们。

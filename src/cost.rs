@@ -1,0 +1,112 @@
+//! Cost model fed by catalog statistics.
+//!
+//! Before G4 every operator cost was `cardinality * constant`, which made the
+//! optimizer blind to table size and column distribution.  The model keeps the
+//! same units but takes row counts from `meta::TableStats` and derives
+//! selectivity from per-column NDV, so `ANALYZE` results actually change plans.
+
+use std::collections::BTreeMap;
+
+use crate::memo::Cost;
+use crate::meta::TableStats;
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct CostModel {
+    pub scan_cpu_per_row: f64,
+    pub scan_io_per_row: f64,
+    pub index_cpu_per_row: f64,
+    pub index_io_per_row: f64,
+    pub filter_cpu_per_row: f64,
+    pub join_cpu_per_row: f64,
+    pub join_io_per_row: f64,
+    pub aggregate_cpu_per_row: f64,
+    pub sort_cpu_per_row: f64,
+    pub sort_io_per_row: f64,
+    pub limit_cpu_per_row: f64,
+    pub network_per_row: f64,
+    /// Default selectivity when no NDV is known.
+    pub default_selectivity: f64,
+    stats: BTreeMap<String, TableStats>,
+}
+
+impl Default for CostModel {
+    fn default() -> Self {
+        Self {
+            scan_cpu_per_row: 1.0,
+            scan_io_per_row: 1.0,
+            index_cpu_per_row: 1.0,
+            index_io_per_row: 0.2,
+            filter_cpu_per_row: 0.1,
+            join_cpu_per_row: 2.0,
+            join_io_per_row: 0.5,
+            aggregate_cpu_per_row: 0.5,
+            sort_cpu_per_row: 0.2,
+            sort_io_per_row: 0.1,
+            limit_cpu_per_row: 0.01,
+            network_per_row: 1.0,
+            default_selectivity: 0.1,
+            stats: BTreeMap::new(),
+        }
+    }
+}
+
+impl CostModel {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Attach (or replace) the statistics for one table.
+    pub fn with_table(mut self, table: impl Into<String>, stats: TableStats) -> Self {
+        self.stats.insert(table.into(), stats);
+        self
+    }
+
+    pub fn table_stats(&self, table: &str) -> Option<&TableStats> {
+        self.stats.get(table)
+    }
+
+    /// Row count for a table, when statistics are available.
+    pub fn table_rows(&self, table: &str) -> Option<f64> {
+        self.stats.get(table).map(|stats| stats.rows as f64)
+    }
+
+    /// Equality selectivity for `column`: 1/NDV when known, else the default.
+    pub fn equality_selectivity(&self, table: &str, column: &str) -> f64 {
+        match self.stats.get(table).and_then(|stats| stats.ndv.get(column)) {
+            Some(distinct) if *distinct > 0 => (1.0f64 / *distinct as f64).clamp(0.0, 1.0),
+            _ => self.default_selectivity,
+        }
+    }
+
+    pub fn scan_cost(&self, rows: f64) -> Cost {
+        Cost::new(rows, rows * self.scan_cpu_per_row, rows * self.scan_io_per_row, 0.0)
+    }
+
+    pub fn index_scan_cost(&self, rows: f64, selectivity: f64) -> Cost {
+        let scanned = rows * selectivity.clamp(0.0, 1.0);
+        Cost::new(
+            rows,
+            scanned * self.index_cpu_per_row,
+            scanned * self.index_io_per_row,
+            0.0,
+        )
+    }
+
+    pub fn exchange_cost(&self, rows: f64) -> Cost {
+        Cost::new(rows, rows * 0.05, 0.0, rows * self.network_per_row)
+    }
+
+    pub fn sort_cost(&self, rows: f64) -> Cost {
+        Cost::new(
+            rows,
+            rows * self.sort_cpu_per_row,
+            rows * self.sort_io_per_row,
+            0.0,
+        )
+    }
+
+    /// Cost for a plain (non-scan) operator, using `rows` as its output size.
+    pub fn operator_cost(&self, cpu_per_row: f64, io_per_row: f64, rows: f64) -> Cost {
+        Cost::new(rows, rows * cpu_per_row, rows * io_per_row, 0.0)
+    }
+}

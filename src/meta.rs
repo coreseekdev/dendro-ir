@@ -9,7 +9,7 @@
 //! tuple 变体运行期报错）；`#[non_exhaustive]` 强制下游 match 带通配臂——
 //! 本 crate 内不写通配臂，新增变体时编译失败即检测点。
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
@@ -468,9 +468,27 @@ impl TableDef {
 // 统计 / 函数（可选面；默认 None = 保守）
 // ---------------------------------------------------------------------------
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct TableStats {
     pub rows: u64,
+    /// Distinct values per column, used for selectivity estimates.  Missing
+    /// entries fall back to the cost model's default selectivity.
+    #[serde(default)]
+    pub ndv: BTreeMap<String, u64>,
+}
+
+impl TableStats {
+    pub fn new(rows: u64) -> Self {
+        Self {
+            rows,
+            ndv: BTreeMap::new(),
+        }
+    }
+
+    pub fn with_ndv(mut self, column: impl Into<String>, distinct: u64) -> Self {
+        self.ndv.insert(column.into(), distinct.max(1));
+        self
+    }
 }
 
 /// 函数挥发性：重写链判断表达式可否复制/下推的依据。
