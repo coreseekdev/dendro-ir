@@ -261,3 +261,117 @@ fn lowering_propagates_schemas_from_the_catalog() {
     assert_eq!(projected.columns[1].ty, Type::Text);
 }
 
+
+fn text_field_module() -> (Module, dendro_ir::model::BlockId, dendro_ir::model::ValueId, dendro_ir::model::ValueId) {
+    let mut module = Module::new();
+    let (_func, entry) = module.add_function("q", vec![], plan_type());
+    let (_values, values) =
+        module.add_op(entry, "std.values", vec![], vec![plan_type()], BTreeMap::new(), vec![]);
+    let (_field, field) = module.add_op(
+        entry,
+        "std.field",
+        vec![values[0]],
+        vec![Type::Text],
+        attrs(&[("col_id", Attr::Int(0))]),
+        vec![],
+    );
+    (module, entry, values[0], field[0])
+}
+
+#[test]
+fn aggregate_type_rules_reject_text_sums_but_allow_counts() {
+    let (mut module, entry, values, field) = text_field_module();
+    let (_agg, aggregated) = module.add_op(
+        entry,
+        "std.aggregate",
+        vec![values, field],
+        vec![plan_type()],
+        attrs(&[
+            ("keys_len", Attr::Int(0)),
+            ("aggs", Attr::Str("sum:0".to_string())),
+        ]),
+        vec![],
+    );
+    module.add_op(entry, "std.return", vec![aggregated[0]], vec![], BTreeMap::new(), vec![]);
+    let errors = verify(&module).expect_err("sum(text) must be rejected");
+    assert!(
+        errors.iter().any(|error| error.message.contains("numeric")),
+        "{errors:?}"
+    );
+
+    let (mut module, entry, values, field) = text_field_module();
+    let (_agg, aggregated) = module.add_op(
+        entry,
+        "std.aggregate",
+        vec![values, field],
+        vec![plan_type()],
+        attrs(&[
+            ("keys_len", Attr::Int(0)),
+            ("aggs", Attr::Str("count:0".to_string())),
+        ]),
+        vec![],
+    );
+    module.add_op(entry, "std.return", vec![aggregated[0]], vec![], BTreeMap::new(), vec![]);
+    verify(&module).expect("count(text) is allowed");
+}
+
+#[test]
+fn window_type_rules_cover_indices_and_arguments() {
+    let (mut module, entry, values, field) = text_field_module();
+    let (_window, window) = module.add_op(
+        entry,
+        "std.window",
+        vec![values, field],
+        vec![plan_type()],
+        attrs(&[
+            ("partition", Attr::Str("0".to_string())),
+            ("order", Attr::Str("5".to_string())),
+            ("func", Attr::Str("row_number".to_string())),
+        ]),
+        vec![],
+    );
+    module.add_op(entry, "std.return", vec![window[0]], vec![], BTreeMap::new(), vec![]);
+    let errors = verify(&module).expect_err("order index out of range");
+    assert!(
+        errors.iter().any(|error| error.message.contains("out of range")),
+        "{errors:?}"
+    );
+
+    let (mut module, entry, values, field) = text_field_module();
+    let (_window, window) = module.add_op(
+        entry,
+        "std.window",
+        vec![values, field],
+        vec![plan_type()],
+        attrs(&[
+            ("partition", Attr::Str("0".to_string())),
+            ("order", Attr::Str("0".to_string())),
+            ("func", Attr::Str("sum".to_string())),
+            ("arg", Attr::Int(0)),
+        ]),
+        vec![],
+    );
+    module.add_op(entry, "std.return", vec![window[0]], vec![], BTreeMap::new(), vec![]);
+    let errors = verify(&module).expect_err("sum(text) window");
+    assert!(
+        errors.iter().any(|error| error.message.contains("numeric")),
+        "{errors:?}"
+    );
+
+    let (mut module, entry, values, field) = text_field_module();
+    let (_window, window) = module.add_op(
+        entry,
+        "std.window",
+        vec![values, field],
+        vec![plan_type()],
+        attrs(&[
+            ("partition", Attr::Str("0".to_string())),
+            ("order", Attr::Str("0".to_string())),
+            ("func", Attr::Str("row_number".to_string())),
+        ]),
+        vec![],
+    );
+    module.add_op(entry, "std.return", vec![window[0]], vec![], BTreeMap::new(), vec![]);
+    verify(&module).expect("row_number over text is allowed");
+}
+

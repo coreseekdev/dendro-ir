@@ -364,8 +364,15 @@ fn missing_capability_row_is_an_explicit_error() {
     // std.window is registered but deliberately absent from the P4a matrix.
     let (mut module, entry) = start("window");
     let values = add(&mut module, entry, "std.values", vec![]);
-    let windowed = add(&mut module, entry, "std.window", vec![values]);
-    finish(&mut module, entry, windowed);
+    let (_op, windowed) = module.add_op(
+        entry,
+        "std.window",
+        vec![values],
+        vec![plan()],
+        BTreeMap::from([("func".to_string(), dendro_ir::Attr::Str("row_number".to_string()))]),
+        vec![],
+    );
+    finish(&mut module, entry, windowed[0]);
 
     let report = rejected(
         legalize(&module, "pg-16", MigrationPolicy::default())

@@ -263,7 +263,167 @@ fn check_ops(module: &Module, errors: &mut Vec<VerifyError>) {
         if let Err(message) = check_schema(module, i, op) {
             errors.push(VerifyError::new(message));
         }
+        if let Err(message) = check_typing(module, i, op) {
+            errors.push(VerifyError::new(message));
+        }
     }
+}
+
+/// Column/argument type rules for aggregate and window calls (H1).
+fn check_typing(module: &Module, index: usize, op: &Operation) -> Result<(), String> {
+    let fail = |message: String| Err(format!("op {index} ({}): {message}", op.name));
+    let expressions: Vec<&Type> = op
+        .operands
+        .iter()
+        .skip(1)
+        .map(|value| module.value_type(*value))
+        .collect();
+
+    match op.name.as_str() {
+        "std.aggregate" => {
+            let keys_len = match op.attrs.get("keys_len") {
+                Some(Attr::Int(value)) if *value >= 0 => *value as usize,
+                None => 0,
+                Some(_) => return fail("keys_len must be a non-negative integer".to_string()),
+            };
+            if keys_len > expressions.len() {
+                return fail(format!(
+                    "keys_len {keys_len} exceeds {} expressions",
+                    expressions.len()
+                ));
+            }
+            let Some(Attr::Str(spec)) = op.attrs.get("aggs") else {
+                return Ok(());
+            };
+            for part in spec.split(',').filter(|part| !part.trim().is_empty()) {
+                let Some((name, argument)) = part.split_once(':') else {
+                    return fail(format!("aggregate spec \"{part}\" needs function:arg"));
+                };
+                let name = name.trim().to_ascii_lowercase();
+                let ty = match argument.trim() {
+                    "*" => None,
+                    text => {
+                        let index = text.parse::<usize>().map_err(|_| {
+                            format!("aggregate argument \"{text}\" is not an index")
+                        })?;
+                        Some(*expressions.get(index).ok_or_else(|| {
+                            format!("aggregate argument {index} out of range")
+                        })?)
+                    }
+                };
+                match name.as_str() {
+                    "sum" | "avg" => {
+                        let ty = ty.ok_or_else(|| format!("{name} needs an argument"))?;
+                        if !is_numeric(ty) {
+                            return fail(format!("{name} argument must be numeric, got {ty:?}"));
+                        }
+                    }
+                    "min" | "max" => {
+                        let ty = ty.ok_or_else(|| format!("{name} needs an argument"))?;
+                        if !is_comparable(ty) {
+                            return fail(format!("{name} argument must be comparable, got {ty:?}"));
+                        }
+                    }
+                    "count" => {}
+                    other => return fail(format!("unknown aggregate function \"{other}\"")),
+                }
+            }
+            Ok(())
+        }
+        "std.window" => {
+            let indices = |name: &str| -> Result<Vec<usize>, String> {
+                let Some(Attr::Str(spec)) = op.attrs.get(name) else {
+                    return Ok(Vec::new());
+                };
+                spec.split(',')
+                    .filter(|part| !part.trim().is_empty())
+                    .map(|part| {
+                        let index = part.split(':').next().unwrap_or(part).trim();
+                        index
+                            .parse::<usize>()
+                            .map_err(|_| format!("window {name} index \"{index}\" is invalid"))
+                    })
+                    .collect()
+            };
+            for index in indices("partition")? {
+                if index >= expressions.len() {
+                    return fail(format!("window partition index {index} out of range"));
+                }
+            }
+            for index in indices("order")? {
+                let ty = expressions
+                    .get(index)
+                    .ok_or_else(|| format!("window order index {index} out of range"))?;
+                if !is_comparable(ty) {
+                    return fail(format!("window order key must be comparable, got {ty:?}"));
+                }
+            }
+            let function = match op.attrs.get("func") {
+                Some(Attr::Str(value)) => value.to_ascii_lowercase(),
+                _ => return fail("window func is missing".to_string()),
+            };
+            if function == "ntile"
+                && !matches!(op.attrs.get("offset"), Some(Attr::Int(value)) if *value > 0)
+            {
+                return fail("ntile requires a positive offset".to_string());
+            }
+            if matches!(function.as_str(), "lag" | "lead" | "sum" | "avg" | "min" | "max") {
+                let arg = match op.attrs.get("arg") {
+                    Some(Attr::Int(value)) if *value >= 0 => *value as usize,
+                    _ => return fail(format!("{function} requires an arg index")),
+                };
+                let ty = expressions
+                    .get(arg)
+                    .ok_or_else(|| format!("window arg index {arg} out of range"))?;
+                if matches!(function.as_str(), "sum" | "avg") && !is_numeric(ty) {
+                    return fail(format!("{function} argument must be numeric, got {ty:?}"));
+                }
+                if matches!(function.as_str(), "min" | "max" | "lag" | "lead")
+                    && !is_comparable(ty)
+                {
+                    return fail(format!("{function} argument must be comparable, got {ty:?}"));
+                }
+            }
+            Ok(())
+        }
+        "std.project" => {
+            let Some(Type::Rel(rel)) = op.results.first().map(|value| module.value_type(*value)) else {
+                return Ok(());
+            };
+            if rel.columns.len() != expressions.len() {
+                return fail(format!(
+                    "project declares {} columns but has {} expressions",
+                    rel.columns.len(),
+                    expressions.len()
+                ));
+            }
+            for (position, (column, ty)) in rel.columns.iter().zip(&expressions).enumerate() {
+                if is_scalar(ty) && is_scalar(&column.ty) && &column.ty != *ty {
+                    return fail(format!(
+                        "project column {position} is declared {:?} but the expression is {ty:?}",
+                        column.ty
+                    ));
+                }
+            }
+            Ok(())
+        }
+        _ => Ok(()),
+    }
+}
+
+fn is_scalar(ty: &Type) -> bool {
+    !matches!(ty, Type::Rel(_) | Type::Col(_) | Type::Table(_) | Type::Token)
+}
+
+fn is_numeric(ty: &Type) -> bool {
+    matches!(
+        ty,
+        Type::I64 | Type::I32 | Type::Decimal { .. } | Type::Other(_)
+    )
+}
+
+fn is_comparable(ty: &Type) -> bool {
+    is_scalar(ty) && !matches!(ty, Type::Other(text) if text == "plan")
 }
 
 /// Check one operand/result list against its declared ports: arity first, then

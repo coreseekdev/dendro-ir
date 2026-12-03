@@ -30,3 +30,20 @@ fn execution_profile_sums_operator_stats() {
     assert_eq!(profile.total_rows(), 13);
     assert_eq!(profile.total_elapsed_us(), 12);
 }
+
+#[test]
+fn profile_renders_explain_analyze_lines_with_trace_ids() {
+    let mut profile = ExecutionProfile {
+        plan_hash: Some(0xabc),
+        trace_id: Some("trace-1".to_string()),
+        ..ExecutionProfile::default()
+    };
+    profile.push(OperatorStats { fragment: 0, operator: 1, rows: 4, elapsed_us: 9, bytes: 64 });
+    let rendered = profile.render();
+    assert!(rendered.contains("plan 0000000000000abc"), "{rendered}");
+    assert!(rendered.contains("trace trace-1"), "{rendered}");
+    assert!(
+        rendered.contains("fragment 0 operator 1: rows=4 bytes=64 elapsed_us=9"),
+        "{rendered}"
+    );
+}

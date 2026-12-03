@@ -13,6 +13,10 @@ pub struct OperatorStats {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ExecutionProfile {
     pub operators: Vec<OperatorStats>,
+    /// Plan hash the profile belongs to (from `PlanKey`).
+    pub plan_hash: Option<u64>,
+    /// Correlation id shared with logs/traces.
+    pub trace_id: Option<String>,
 }
 
 impl ExecutionProfile {
@@ -26,5 +30,23 @@ impl ExecutionProfile {
 
     pub fn total_elapsed_us(&self) -> u64 {
         self.operators.iter().map(|stats| stats.elapsed_us).sum()
+    }
+
+    /// EXPLAIN ANALYZE-style rendering: one line per operator.
+    pub fn render(&self) -> String {
+        let mut out = String::new();
+        if let Some(hash) = self.plan_hash {
+            out.push_str(&format!("plan {:016x}\n", hash));
+        }
+        if let Some(trace) = &self.trace_id {
+            out.push_str(&format!("trace {trace}\n"));
+        }
+        for stats in &self.operators {
+            out.push_str(&format!(
+                "fragment {} operator {}: rows={} bytes={} elapsed_us={}\n",
+                stats.fragment, stats.operator, stats.rows, stats.bytes, stats.elapsed_us
+            ));
+        }
+        out
     }
 }

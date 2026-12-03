@@ -44,8 +44,9 @@ bitcode 往返保留类型；禁止 `Operator.output == None` 的新计划（leg
 - `LowerOptions` 增加 `column_types`/`table_columns`，scan/filter/project/join/sort/limit/
   distinct/semi/setop/window/aggregate 都会写 `Operator.output`（values 源没有类型信息，保持 None）；
 - `meta::TableConstraints`（unique/foreign_keys/checks）进入 `TableDef`，serde 可持久化；
-- 测试：`tests/typecheck.rs`（5 例）覆盖谓词类型、schema 传播、约束往返；
-- 剩余：aggregate/window 的参数类型校验（目前只写输出 schema）、values 源的类型推断。
+- 测试：`tests/typecheck.rs`（7 例）覆盖谓词类型、schema 传播、约束往返、
+  aggregate/window 参数类型（sum/avg 需数值、min/max/lag/lead 需可比、索引越界）；
+- 剩余：values 源的类型推断（该源没有列类型信息）。
 
 ### H2 存储/快照契约
 
@@ -130,8 +131,9 @@ spec 增加 `Partitioning`/`Epoch`；生产非目标：真实跨节点容错实�
 验收：`tests/functions.rs`、`tests/observability.rs`；spec 增加 `FunctionSignature`。
 
 状态（2026-12-03，契约层完成）：`meta::FunctionSignature`/`FunctionRegistry`、
-`observe::OperatorStats`/`ExecutionProfile`，`tests/functions_observe.rs` 2 例。
-EXPLAIN ANALYZE 输出与 trace id 关联仍未实现。
+`observe::OperatorStats`/`ExecutionProfile`（含 `plan_hash`/`trace_id` 与
+`render()` 的 EXPLAIN ANALYZE 行），`tests/functions_observe.rs` 3 例。
+剩余：把 profile 接入 VM 实际计时、bitcode 资源上限/不可信节点校验。
 
 ## 2. 顺序与依赖
 
