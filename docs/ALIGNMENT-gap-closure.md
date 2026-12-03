@@ -153,3 +153,11 @@ G1 至此完成：单一 std 源 + 单一解析路径。后续若要彻底删除
 
 测试：`tests/txn.rs`（8 例：分支/fast-forward/非快进/合并/快照读/计划携带 base/键区分）、
 `tests/rls.rs` 新增屏障用例。
+
+## 8. 窗口算子（2026-12-03）
+
+- `ExecOp::Window` + bitcode opcode 29；payload 约定
+  `[分区数, 分区列.., 排序列数, (列, 升序).., 函数]`，函数 0=row_number、1=rank、2=dense_rank。
+- VM `builtin_window`：按分区键分组（保留首次出现顺序）、组内按排序列排序、追加一列排名；
+  分区内 peer 判定用排序列值，rank 跳号、dense_rank 不跳号。
+- 测试：`tests/vm_window.rs`（2 例）。

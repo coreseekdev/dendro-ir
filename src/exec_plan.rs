@@ -116,6 +116,8 @@ pub enum ExecOp {
         mode: AggregateMode,
     },
     Sort,
+    /// Window function over partition/order keys; the spec lives in `payload`.
+    Window,
     Limit,
     Exchange(ExchangeKind),
     Sink(SinkKind),
@@ -751,6 +753,7 @@ fn encode_exec_op(op: &ExecOp) -> Result<(u32, Vec<u32>), String> {
             }],
         ),
         ExecOp::Sort => (B::Sort, Vec::new()),
+        ExecOp::Window => (B::Window, Vec::new()),
         ExecOp::Limit => (B::Limit, Vec::new()),
         ExecOp::Exchange(kind) => (
             match kind {
@@ -836,6 +839,7 @@ fn decode_exec_op(opcode: u32, payload: &[u32]) -> Result<ExecOp, String> {
             }
         }
         B::Sort => ExecOp::Sort,
+        B::Window => ExecOp::Window,
         B::Limit => ExecOp::Limit,
         B::ExchangeBroadcast => ExecOp::Exchange(ExchangeKind::Broadcast),
         B::ExchangeHash => ExecOp::Exchange(ExchangeKind::Hash),

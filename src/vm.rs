@@ -531,6 +531,10 @@ fn eval_operator(
                 sort_chunks(input, &keys)?
             }
         }
+        ExecOp::Window => {
+            let input = single_input(plan, fragment, operator, runtime, cache, max_batches)?;
+            builtin_window(operator, input)?
+        }
         ExecOp::Exchange(_) => {
             // Locally, an exchange materialises every input stream; the network
             // transport is what actually moves rows between fragments.
@@ -1143,6 +1147,120 @@ fn final_hash_aggregate(
         }
         for (index, state) in states.iter().enumerate() {
             columns[group_keys.len() + index].push(state.finish());
+        }
+    }
+    Ok(vec![Chunk::new(columns)?])
+}
+
+/// Window functions over partition/order keys.
+///
+/// Payload: `[partition_count, partition_columns.., order_count,
+/// (column, ascending).., function]` with function 0 = row_number, 1 = rank,
+/// 2 = dense_rank.  The result appends one integer column.
+fn builtin_window(operator: &Operator, input: Vec<Chunk>) -> Result<Vec<Chunk>, VmError> {
+    let payload = &operator.payload;
+    if payload.is_empty() {
+        return Err("vm: window payload is empty".to_string());
+    }
+    let mut index = 0usize;
+    let partition_count = payload[index] as usize;
+    index += 1;
+    if index + partition_count > payload.len() {
+        return Err("vm: window partition keys truncated".to_string());
+    }
+    let partitions = payload[index..index + partition_count].to_vec();
+    index += partition_count;
+    if index >= payload.len() {
+        return Err("vm: window order section missing".to_string());
+    }
+    let order_count = payload[index] as usize;
+    index += 1;
+    if index + order_count * 2 + 1 > payload.len() {
+        return Err("vm: window order keys truncated".to_string());
+    }
+    let mut order: Vec<(usize, bool)> = Vec::with_capacity(order_count);
+    for _ in 0..order_count {
+        let column = payload[index] as usize;
+        let ascending = payload[index + 1] != 0;
+        order.push((column, ascending));
+        index += 2;
+    }
+    let function = payload[index];
+    if function > 2 {
+        return Err(format!("vm: unknown window function {function}"));
+    }
+
+    let mut width = 0usize;
+    let mut rows: Vec<Vec<Value>> = Vec::new();
+    for chunk in &input {
+        width = width.max(chunk.column_count());
+        for row in 0..chunk.len() {
+            rows.push(
+                chunk
+                    .row(row)
+                    .ok_or_else(|| "vm: row out of range".to_string())?,
+            );
+        }
+    }
+
+    // Partition by key, preserving first-seen partition order.
+    let mut groups: Vec<(String, Vec<Vec<Value>>)> = Vec::new();
+    for row in rows {
+        let mut key = String::new();
+        for column in &partitions {
+            key.push_str(&format!(
+                "{:?}|",
+                row.get(*column as usize).unwrap_or(&Value::Null)
+            ));
+        }
+        match groups.iter_mut().find(|(existing, _)| *existing == key) {
+            Some((_, bucket)) => bucket.push(row),
+            None => groups.push((key, vec![row])),
+        }
+    }
+
+    let mut out_rows: Vec<Vec<Value>> = Vec::new();
+    for (_, mut bucket) in groups {
+        bucket.sort_by(|left, right| {
+            for (column, ascending) in &order {
+                let left = left.get(*column).unwrap_or(&Value::Null);
+                let right = right.get(*column).unwrap_or(&Value::Null);
+                let ordering = compare_values(left, right);
+                let ordering = if *ascending { ordering } else { ordering.reverse() };
+                if ordering != std::cmp::Ordering::Equal {
+                    return ordering;
+                }
+            }
+            std::cmp::Ordering::Equal
+        });
+        let mut dense = 0i64;
+        let mut peer: Option<Vec<Value>> = None;
+        let mut rank = 0i64;
+        for (position, mut row) in bucket.into_iter().enumerate() {
+            let order_values: Vec<Value> = order
+                .iter()
+                .map(|(column, _)| row.get(*column).cloned().unwrap_or(Value::Null))
+                .collect();
+            let new_peer = peer.as_ref() != Some(&order_values);
+            if new_peer {
+                rank = position as i64 + 1;
+                dense += 1;
+                peer = Some(order_values);
+            }
+            let value = match function {
+                0 => position as i64 + 1,
+                1 => rank,
+                _ => dense,
+            };
+            row.push(Value::Int(value));
+            out_rows.push(row);
+        }
+    }
+
+    let mut columns: Vec<Vec<Value>> = vec![Vec::with_capacity(out_rows.len()); width + 1];
+    for row in out_rows {
+        for (column_index, column) in columns.iter_mut().enumerate() {
+            column.push(row.get(column_index).cloned().unwrap_or(Value::Null));
         }
     }
     Ok(vec![Chunk::new(columns)?])
