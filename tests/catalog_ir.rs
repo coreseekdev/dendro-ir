@@ -323,11 +323,11 @@ fn ddl_merges_disjoint_changes_and_conflicts_on_divergence() {
         def: other,
         if_not_exists: false,
     };
-    let merged = merge_ddl(&[], &[create_orders.clone()], &[create_customers.clone()]);
+    let merged = merge_ddl(&[], std::slice::from_ref(&create_orders), std::slice::from_ref(&create_customers));
     assert!(merged.conflicts.is_empty());
     assert_eq!(merged.statements.len(), 2);
 
-    let same = merge_ddl(&[], &[create_orders.clone()], &[create_orders.clone()]);
+    let same = merge_ddl(&[], std::slice::from_ref(&create_orders), std::slice::from_ref(&create_orders));
     assert_eq!(same.statements.len(), 1);
     assert!(same.conflicts.is_empty());
 
