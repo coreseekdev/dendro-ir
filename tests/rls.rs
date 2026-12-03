@@ -263,3 +263,45 @@ fn injected_plan_survives_bitcode_roundtrip() {
     let restored = ExecutionPlan::from_bitcode(&decoded).unwrap();
     assert_eq!(run(&restored), vec![1, 3]);
 }
+
+#[test]
+fn barrier_filter_must_stay_above_the_scan() {
+    use dendro_ir::exec_plan::{ExecOp, JoinKind, OperatorId, PortRef, SinkKind, SourceKind};
+
+    // Healthy plan: scan -> barrier filter -> sink.
+    let (mut plan, fragment, scan) = scan_plan();
+    let policy = plan.add_policy(PolicySpec::new(1, "docs", PolicyCommand::Select).with_using(0));
+    plan.add_scalar_program(ScalarProgram::constant(true));
+    let filter = plan.fragment_mut(fragment).add_operator(ExecOp::PolicyFilter(policy));
+    plan.fragment_mut(fragment).operator_mut(filter).inputs = vec![PortRef::new(scan, 0)];
+    plan.fragment_mut(fragment).operator_mut(filter).payload = vec![policy, 1];
+    let sink = plan.fragment(fragment).sinks[0];
+    plan.fragment_mut(fragment).operator_mut(sink).inputs = vec![PortRef::new(filter, 0)];
+    rls::check_barriers(&plan).unwrap();
+
+    // Barrier filter pushed below a join must be rejected.
+    let mut plan = ExecutionPlan::new(FragmentId(0));
+    let mut fragment = Fragment::new(FragmentId(0));
+    let left = fragment.add_operator(ExecOp::Source(SourceKind::CurrentPoint));
+    let right = fragment.add_operator(ExecOp::Source(SourceKind::Values));
+    let join = fragment.add_operator(ExecOp::Join(JoinKind::Hash));
+    fragment.operator_mut(join).inputs = vec![PortRef::new(left, 0), PortRef::new(right, 0)];
+    let policy = plan.add_policy(PolicySpec::new(1, "docs", PolicyCommand::Select));
+    let filter = fragment.add_operator(ExecOp::PolicyFilter(policy));
+    fragment.operator_mut(filter).inputs = vec![PortRef::new(join, 0)];
+    fragment.operator_mut(filter).payload = vec![policy, 1];
+    let sink = fragment.add_operator(ExecOp::Sink(SinkKind::Result));
+    fragment.operator_mut(sink).inputs = vec![PortRef::new(filter, 0)];
+    fragment.sources.push(left);
+    fragment.sources.push(right);
+    fragment.sinks.push(sink);
+    plan.add_fragment(fragment);
+    let error = rls::check_barriers(&plan).expect_err("barrier below join");
+    assert!(error.contains("barrier"), "{error}");
+
+    // The same shape without the barrier flag is allowed.
+    plan.fragment_mut(FragmentId(0))
+        .operator_mut(OperatorId(3))
+        .payload = vec![policy, 0];
+    rls::check_barriers(&plan).unwrap();
+}

@@ -37,6 +37,7 @@ pub mod scalar;
 pub mod schedule;
 pub mod schema_std_gen;
 pub mod text;
+pub mod txn;
 pub mod verify;
 pub mod vm;
 

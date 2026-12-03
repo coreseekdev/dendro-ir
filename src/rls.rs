@@ -217,3 +217,32 @@ fn insert_filter(
     plan.validate()?;
     Ok(filter_id)
 }
+
+/// Leakproof barrier enforcement.
+///
+/// A policy marked `uses_barrier` must stay directly above its scan: moving it
+/// below a join or an exchange would let a leakproof function observe rows the
+/// policy already excluded.  This rejects plans where that happened.
+pub fn check_barriers(plan: &ExecutionPlan) -> Result<(), String> {
+    for fragment in &plan.fragments {
+        for operator in &fragment.operators {
+            if !matches!(operator.op, ExecOp::PolicyFilter(_)) {
+                continue;
+            }
+            let barrier = operator.payload.get(1).copied().unwrap_or(0) == 1;
+            if !barrier {
+                continue;
+            }
+            for input in &operator.inputs {
+                let source = fragment.operator(input.operator);
+                if matches!(source.op, ExecOp::Join(_) | ExecOp::Exchange(_)) {
+                    return Err(format!(
+                        "rls: barrier filter {:?} sits above {:?}; it must stay above the scan",
+                        operator.id, source.op
+                    ));
+                }
+            }
+        }
+    }
+    Ok(())
+}

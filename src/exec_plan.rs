@@ -294,12 +294,30 @@ impl Fragment {
     }
 }
 
+/// Git-like read/write context: the branch and the commit the plan is bound to.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TxnContext {
+    pub branch: String,
+    pub base: u64,
+}
+
+impl TxnContext {
+    pub fn new(branch: impl Into<String>, base: u64) -> Self {
+        Self {
+            branch: branch.into(),
+            base,
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct ExecutionPlan {
     pub fragments: Vec<Fragment>,
     pub root: FragmentId,
     pub scalar_programs: Vec<ScalarProgram>,
     pub policies: Vec<PolicySpec>,
+    /// Branch/commit the plan is bound to, when it is transactional.
+    pub txn: Option<TxnContext>,
 }
 
 impl ExecutionPlan {
@@ -309,6 +327,7 @@ impl ExecutionPlan {
             root,
             scalar_programs: Vec::new(),
             policies: Vec::new(),
+            txn: None,
         }
     }
 
@@ -403,6 +422,8 @@ impl ExecutionPlan {
                 }
             }
         }
+        // Leakproof policy filters must stay above their scans.
+        crate::rls::check_barriers(self)?;
         Ok(())
     }
 }
@@ -418,6 +439,12 @@ impl ExecutionPlan {
         let mut program = crate::bitcode::BitcodeProgram::new();
         program.scalar_programs = self.scalar_programs.clone();
         program.policies = self.policies.iter().map(policy_to_bitcode).collect();
+        if let Some(txn) = &self.txn {
+            program.annotations.push(crate::bitcode::BitcodeAnnotation {
+                key: "txn".to_string(),
+                value: format!("{}:{:016x}", txn.branch, txn.base),
+            });
+        }
         for fragment in &self.fragments {
             for exchange in &fragment.exchanges {
                 program.exchanges.push(crate::bitcode::BitcodeExchange {
@@ -473,6 +500,15 @@ impl ExecutionPlan {
         program.validate()?;
         let mut plan = ExecutionPlan::new(FragmentId(0));
         plan.scalar_programs = program.scalar_programs.clone();
+        if let Some(annotation) = program.annotations.iter().find(|a| a.key == "txn") {
+            if let Some((branch, base)) = annotation.value.rsplit_once(':') {
+                plan.txn = Some(TxnContext::new(
+                    branch.to_string(),
+                    u64::from_str_radix(base, 16)
+                        .map_err(|error| format!("txn annotation: {error}"))?,
+                ));
+            }
+        }
         plan.policies = program
             .policies
             .iter()
@@ -550,7 +586,11 @@ impl ExecutionPlan {
         branch: impl Into<String>,
     ) -> Result<crate::plan_key::PlanKey, String> {
         let program = self.to_bitcode()?;
-        crate::plan_key::PlanKey::for_plan(&program, catalog_version, branch)
+        let key = crate::plan_key::PlanKey::for_plan(&program, catalog_version, branch)?;
+        Ok(match &self.txn {
+            Some(txn) => key.with_snapshot(txn.base),
+            None => key,
+        })
     }
 
     /// Encode with metadata carrying the plan hash, so a decoded plan reports

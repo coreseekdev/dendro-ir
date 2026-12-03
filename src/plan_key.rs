@@ -14,6 +14,8 @@ pub struct PlanKey {
     pub catalog_version: String,
     pub branch: String,
     pub isa_version: u32,
+    /// Commit the plan was bound against (git-like snapshot).
+    pub snapshot: Option<u64>,
 }
 
 impl PlanKey {
@@ -38,7 +40,13 @@ impl PlanKey {
             catalog_version: catalog_version.into(),
             branch: branch.into(),
             isa_version: program.isa_version,
+            snapshot: None,
         })
+    }
+
+    pub fn with_snapshot(mut self, snapshot: u64) -> Self {
+        self.snapshot = Some(snapshot);
+        self
     }
 
     pub fn hash_hex(&self) -> String {
@@ -52,6 +60,7 @@ impl PlanKey {
             && self.catalog_version == other.catalog_version
             && self.branch == other.branch
             && self.isa_version == other.isa_version
+            && self.snapshot == other.snapshot
     }
 }
 

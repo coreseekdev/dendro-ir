@@ -136,3 +136,20 @@ G1 至此完成：单一 std 源 + 单一解析路径。后续若要彻底删除
   测试 `tests/arrow_vectorized.rs`（2 例，runtime 的 filter 被设为必定失败以证明走列式路径）。
 
 仍未覆盖：Arrow 作为默认执行器、全算子向量化、按 flow 的分布式运行体。
+
+## 7. 事务/分支与 RLS 屏障（2026-12-03）
+
+我们的模型不是 Percolator/MVCC+lease，而是 **git 式**：只追加提交、分支是指向提交的引用、
+读是快照、写是乐观提交。
+
+- `src/txn.rs`：`CommitId`（内容寻址）+ `CommitGraph`。支持 `create_branch`、`commit_on`
+  （必须包含当前 head，否则 `NonFastForward`）、`merge_write`（双父提交）、`is_ancestor` /
+  `merge_base`、`begin_read`（快照）/`begin_write`（记录 base 与 expected_head）。
+  写冲突不靠锁：`commit_write` 在 head 移动后直接拒绝，调用方改用 merge。
+- IR 集成：`exec_plan::TxnContext{branch, base}` 挂在 `ExecutionPlan.txn`；
+  编码时写成 `txn` 注解随文件往返；`PlanKey.snapshot` 参与匹配，快照不同即不共用缓存。
+- RLS 屏障：`rls::check_barriers` 拒绝“屏障策略过滤器被压到 Join/Exchange 之下”的计划，
+  并已接入 `ExecutionPlan::validate`，所有计划校验都会检查。
+
+测试：`tests/txn.rs`（8 例：分支/fast-forward/非快进/合并/快照读/计划携带 base/键区分）、
+`tests/rls.rs` 新增屏障用例。
