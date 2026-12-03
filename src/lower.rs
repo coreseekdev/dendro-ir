@@ -107,33 +107,55 @@ impl Lowerer<'_> {
             .regions
             .get(function.body.0 as usize)
             .ok_or_else(|| LowerError::Invalid("function body region is missing".to_string()))?;
-        if region.blocks.len() != 1 {
-            return Err(LowerError::MultiBlock {
-                blocks: region.blocks.len(),
-            });
-        }
-        let block = self
-            .module
-            .blocks
-            .get(region.blocks[0].0 as usize)
-            .ok_or_else(|| LowerError::Invalid("entry block is missing".to_string()))?;
 
-        let mut order = block.ops.clone();
-        if let Some(terminator) = block.terminator {
-            if !order.contains(&terminator) {
-                order.push(terminator);
+        let mut order = Vec::new();
+        for block_id in &region.blocks {
+            let block = self
+                .module
+                .blocks
+                .get(block_id.0 as usize)
+                .ok_or_else(|| LowerError::Invalid("block is missing".to_string()))?;
+            order.extend(block.ops.iter().copied());
+            if let Some(terminator) = block.terminator {
+                if !order.contains(&terminator) {
+                    order.push(terminator);
+                }
             }
         }
-        for op_id in order {
+        self.lower_ops(&order, true)?;
+        Ok(())
+    }
+
+    /// Lower a list of ops in order.  When `allow_root` is false the trailing
+    /// `std.return` yields its operand instead of creating a sink (used when
+    /// inlining a CTE body).
+    fn lower_ops(&mut self, ops: &[crate::model::OpId], allow_root: bool) -> Result<Option<ValueId>, LowerError> {
+        let mut yielded = None;
+        for op_id in ops {
             let op = self
                 .module
                 .ops
                 .get(op_id.0 as usize)
                 .ok_or_else(|| LowerError::Invalid(format!("op {op_id:?} is missing")))?;
+            if matches!(op.name.as_str(), "std.return" | "std.yield") {
+                let value = self.operand_value(op, 0)?;
+                yielded = Some(value);
+                if allow_root {
+                    let input = self
+                        .ports
+                        .get(&value)
+                        .copied()
+                        .ok_or(LowerError::UnknownValue(value))?;
+                    let id = self.add(ExecOp::Sink(SinkKind::Result), vec![input], Vec::new());
+                    self.root = Some(id);
+                }
+                continue;
+            }
             self.lower_op(op)?;
         }
-        Ok(())
+        Ok(yielded)
     }
+
 
     fn lower_op(&mut self, op: &Operation) -> Result<(), LowerError> {
         match op.name.as_str() {
@@ -171,7 +193,7 @@ impl Lowerer<'_> {
                 let left = self.operand(op, 0)?;
                 let right = self.operand(op, 1)?;
                 let on = self.operand_value(op, 2)?;
-                let pairs = self.join_pairs(on)?;
+                let pairs = self.join_pairs_multi(on)?;
                 let mut payload = Vec::new();
                 for (left_column, right_column) in pairs {
                     payload.push(left_column);
@@ -200,18 +222,74 @@ impl Lowerer<'_> {
             }
             "std.limit" => {
                 let input = self.operand(op, 0)?;
+                let limit = match op.attrs.get("limit") {
+                    Some(Attr::Int(value)) if *value >= 0 => *value as u32,
+                    _ => 0,
+                };
+                let offset = match op.attrs.get("offset") {
+                    Some(Attr::Int(value)) if *value >= 0 => *value as u32,
+                    _ => 0,
+                };
                 let id = self.add(ExecOp::Limit, vec![input], Vec::new());
-                if let Some(Attr::Int(limit)) = op.attrs.get("limit") {
-                    self.fragment.operator_mut(id).payload = vec![*limit as u32];
-                }
+                self.fragment.operator_mut(id).payload = vec![limit, offset];
                 self.bind(op, id);
+            }
+            "std.window" => self.lower_window(op)?,
+            "std.subquery_scan" => {
+                // A subquery scan only renames/aliases its input; inline it.
+                let input = self.operand(op, 0)?;
+                for (index, value) in op.results.iter().enumerate() {
+                    self.ports.insert(
+                        *value,
+                        PortRef::new(input.operator, input.port + index as u16),
+                    );
+                }
+            }
+            "std.cte" => {
+                let region_id = *op.regions.first().ok_or_else(|| LowerError::BadAttr {
+                    op: op.name.clone(),
+                    attr: "regions".to_string(),
+                })?;
+                let region = self
+                    .module
+                    .regions
+                    .get(region_id.0 as usize)
+                    .ok_or_else(|| LowerError::Invalid("cte body region is missing".to_string()))?;
+                let mut ops = Vec::new();
+                for block_id in &region.blocks {
+                    let block = self
+                        .module
+                        .blocks
+                        .get(block_id.0 as usize)
+                        .ok_or_else(|| LowerError::Invalid("cte block is missing".to_string()))?;
+                    ops.extend(block.ops.iter().copied());
+                    if let Some(terminator) = block.terminator {
+                        if !ops.contains(&terminator) {
+                            ops.push(terminator);
+                        }
+                    }
+                }
+                let value = self.lower_ops(&ops, false)?.ok_or_else(|| {
+                    LowerError::Invalid("cte body does not yield a value".to_string())
+                })?;
+                let port = self
+                    .ports
+                    .get(&value)
+                    .copied()
+                    .ok_or(LowerError::UnknownValue(value))?;
+                for (index, result) in op.results.iter().enumerate() {
+                    self.ports.insert(
+                        *result,
+                        PortRef::new(port.operator, port.port + index as u16),
+                    );
+                }
             }
             "std.aggregate" => self.lower_aggregate(op)?,
             "std.semi_join" => {
                 let input = self.operand(op, 0)?;
                 let sub = self.operand(op, 1)?;
                 let key = self.operand_value(op, 2)?;
-                let pairs = self.join_pairs(key)?;
+                let pairs = self.join_pairs_multi(key)?;
                 let anti = matches!(op.attrs.get("anti"), Some(Attr::Bool(true)));
                 let mut payload = vec![0, u32::from(anti)];
                 for (left, right) in pairs {
@@ -304,9 +382,24 @@ impl Lowerer<'_> {
             let program = self.compile(op.operands[index + 1])?;
             scalars.push(self.program_id(program));
         }
+        let aggregates = parse_aggregates(op)?;
         let mut payload = vec![keys_len as u32];
         payload.extend(scalars.iter().take(keys_len).copied());
-        payload.push(0);
+        payload.push(aggregates.len() as u32);
+        for (function, argument) in aggregates {
+            let argument = match argument {
+                Some(index) if index < scalars.len() => scalars[index],
+                Some(index) => {
+                    return Err(LowerError::BadAttr {
+                        op: op.name.clone(),
+                        attr: format!("aggs argument {index} out of range"),
+                    });
+                }
+                None => u32::MAX,
+            };
+            payload.push(function);
+            payload.push(argument);
+        }
         let id = self.add(
             ExecOp::Aggregate {
                 kind: AggregateKind::Hash,
@@ -479,6 +572,72 @@ impl Lowerer<'_> {
             .map(|value| &value.ty)
     }
 
+
+    fn join_pairs_multi(&self, value: ValueId) -> Result<Vec<(u32, u32)>, LowerError> {
+        let op = self.defining_op(value)?;
+        if op.name == "std.logic" {
+            let keyword = self.string_attr(op, "op")?.to_ascii_uppercase();
+            if keyword != "AND" {
+                return Err(LowerError::Unsupported {
+                    op: op.name.clone(),
+                    hint: "join conditions must be equality joined with AND".to_string(),
+                });
+            }
+            let mut pairs = self.join_pairs_multi(self.operand_value(op, 0)?)?;
+            pairs.extend(self.join_pairs_multi(self.operand_value(op, 1)?)?);
+            return Ok(pairs);
+        }
+        self.join_pairs(value)
+    }
+
+    fn lower_window(&mut self, op: &Operation) -> Result<(), LowerError> {
+        let input = self.operand(op, 0)?;
+        let exprs: Vec<ValueId> = op.operands.iter().skip(1).copied().collect();
+        let partition = parse_indices(op, "partition")?;
+        let order = parse_order(op)?;
+        let function = match op.attrs.get("func") {
+            Some(Attr::Str(value)) => match value.to_ascii_lowercase().as_str() {
+                "row_number" => 0,
+                "rank" => 1,
+                "dense_rank" => 2,
+                _ => {
+                    return Err(LowerError::BadAttr {
+                        op: op.name.clone(),
+                        attr: "func".to_string(),
+                    });
+                }
+            },
+            _ => {
+                return Err(LowerError::BadAttr {
+                    op: op.name.clone(),
+                    attr: "func".to_string(),
+                });
+            }
+        };
+        let mut payload = vec![partition.len() as u32];
+        for index in partition {
+            let value = *exprs.get(index).ok_or_else(|| LowerError::BadAttr {
+                op: op.name.clone(),
+                attr: format!("partition index {index} out of range"),
+            })?;
+            payload.push(self.field_ordinal(value, &op.name)?);
+        }
+        payload.push(order.len() as u32);
+        for (index, ascending) in order {
+            let value = *exprs.get(index).ok_or_else(|| LowerError::BadAttr {
+                op: op.name.clone(),
+                attr: format!("order index {index} out of range"),
+            })?;
+            payload.push(self.field_ordinal(value, &op.name)?);
+            payload.push(u32::from(ascending));
+        }
+        payload.push(function);
+        let id = self.add(ExecOp::Window, vec![input], Vec::new());
+        self.fragment.operator_mut(id).payload = payload;
+        self.bind(op, id);
+        Ok(())
+    }
+
     fn field_ordinal(&self, value: ValueId, op: &str) -> Result<u32, LowerError> {
         let field = self.defining_op(value)?;
         let column = field.column_id().ok_or_else(|| LowerError::BadAttr {
@@ -625,3 +784,87 @@ impl Lowerer<'_> {
         }
     }
 }
+
+fn parse_indices(op: &Operation, name: &str) -> Result<Vec<usize>, LowerError> {
+    let Some(Attr::Str(spec)) = op.attrs.get(name) else {
+        return Ok(Vec::new());
+    };
+    let mut out = Vec::new();
+    for part in spec.split(',') {
+        let part = part.trim();
+        if part.is_empty() {
+            continue;
+        }
+        out.push(part.parse::<usize>().map_err(|_| LowerError::BadAttr {
+            op: op.name.clone(),
+            attr: name.to_string(),
+        })?);
+    }
+    Ok(out)
+}
+
+fn parse_order(op: &Operation) -> Result<Vec<(usize, bool)>, LowerError> {
+    let Some(Attr::Str(spec)) = op.attrs.get("order") else {
+        return Ok(Vec::new());
+    };
+    let mut out = Vec::new();
+    for part in spec.split(',') {
+        let part = part.trim();
+        if part.is_empty() {
+            continue;
+        }
+        let (index, direction) = match part.split_once(':') {
+            Some((index, direction)) => (index.trim(), direction.trim()),
+            None => (part, "asc"),
+        };
+        let index = index.parse::<usize>().map_err(|_| LowerError::BadAttr {
+            op: op.name.clone(),
+            attr: "order".to_string(),
+        })?;
+        let ascending = !direction.eq_ignore_ascii_case("desc");
+        out.push((index, ascending));
+    }
+    Ok(out)
+}
+
+fn parse_aggregates(op: &Operation) -> Result<Vec<(u32, Option<usize>)>, LowerError> {
+    let Some(Attr::Str(spec)) = op.attrs.get("aggs") else {
+        return Ok(Vec::new());
+    };
+    let mut out = Vec::new();
+    for part in spec.split(',') {
+        let part = part.trim();
+        if part.is_empty() {
+            continue;
+        }
+        let (name, argument) = part.split_once(':').ok_or_else(|| LowerError::BadAttr {
+            op: op.name.clone(),
+            attr: "aggs".to_string(),
+        })?;
+        let function = match name.trim().to_ascii_lowercase().as_str() {
+            "count" => 0,
+            "sum" => 1,
+            "min" => 2,
+            "max" => 3,
+            "avg" => 4,
+            _ => {
+                return Err(LowerError::BadAttr {
+                    op: op.name.clone(),
+                    attr: format!("aggs function {name}"),
+                });
+            }
+        };
+        let argument = argument.trim();
+        let argument = if argument == "*" || argument.is_empty() {
+            None
+        } else {
+            Some(argument.parse::<usize>().map_err(|_| LowerError::BadAttr {
+                op: op.name.clone(),
+                attr: "aggs".to_string(),
+            })?)
+        };
+        out.push((function, argument));
+    }
+    Ok(out)
+}
+

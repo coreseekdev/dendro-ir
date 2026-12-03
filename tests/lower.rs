@@ -181,17 +181,17 @@ fn lowered_plan_survives_bitcode_roundtrip() {
 fn unsupported_operator_reports_its_name() {
     let mut module = Module::new();
     let (_func, entry) = module.add_function("q", vec![], plan_type());
-    let (_cte, _values) = module.add_op(
+    let (_iterative, _values) = module.add_op(
         entry,
-        "std.cte",
+        "std.iterative_scan",
         vec![],
         vec![plan_type()],
-        attrs(&[("name", Attr::Str("c".to_string()))]),
+        BTreeMap::new(),
         vec![],
     );
-    let error = lower(&module, &lower_options()).expect_err("cte is not lowered yet");
+    let error = lower(&module, &lower_options()).expect_err("iterative scan is not lowered");
     assert!(matches!(error, LowerError::Unsupported { .. }), "{error}");
-    assert!(error.to_string().contains("std.cte"), "{error}");
+    assert!(error.to_string().contains("std.iterative_scan"), "{error}");
 }
 
 #[test]

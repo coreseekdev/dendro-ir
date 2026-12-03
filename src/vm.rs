@@ -80,6 +80,21 @@ impl Chunk {
         Chunk::new(columns)
     }
 
+    /// Row window `[offset, offset + length)` across every column.
+    pub fn slice_rows(&self, offset: usize, length: usize) -> Result<Self, VmError> {
+        let mut columns = Vec::with_capacity(self.column_count());
+        for index in 0..self.column_count() {
+            let column = self
+                .columns
+                .get(index)
+                .ok_or_else(|| format!("chunk: column {index} out of range"))?;
+            let start = offset.min(column.len());
+            let end = (start + length).min(column.len());
+            columns.push(column[start..end].to_vec());
+        }
+        Chunk::new(columns)
+    }
+
     pub fn project(&self, indices: &[usize]) -> Result<Self, VmError> {
         let mut columns = Vec::with_capacity(indices.len());
         for index in indices {
@@ -208,6 +223,16 @@ impl Vm {
         }
         let mut source = runtime.open_source(source_operator)?;
         let mut stats = VmStats::default();
+        let mut limit_state = chain
+            .iter()
+            .map(|id| fragment.operator(*id))
+            .find(|operator| matches!(operator.op, ExecOp::Limit))
+            .map(|operator| LimitState::from_payload(&operator.payload))
+            .unwrap_or(LimitState {
+                skip: 0,
+                take: usize::MAX,
+                active: false,
+            });
 
         while let Some(chunk) = source.next()? {
             if let Some(max) = self.max_batches {
@@ -251,7 +276,9 @@ impl Vm {
                             runtime.project(operator, current)?
                         };
                     }
-                    ExecOp::Limit => {}
+                    ExecOp::Limit => {
+                        current = limit_state.apply(current)?;
+                    }
                     ExecOp::Sink(_) => {
                         return Err("vm: sink must be the last operator".to_string());
                     }
@@ -467,7 +494,10 @@ fn eval_operator(
             }
             out
         }
-        ExecOp::Limit => single_input(plan, fragment, operator, runtime, cache, max_batches)?,
+        ExecOp::Limit => {
+            let input = single_input(plan, fragment, operator, runtime, cache, max_batches)?;
+            apply_limit(input, &operator.payload)?
+        }
         ExecOp::Join(kind) => {
             if operator.inputs.len() != 2 {
                 return Err("vm: join requires two inputs".to_string());
@@ -1495,6 +1525,109 @@ fn parse_pairs(payload: &[u32]) -> Result<Vec<(usize, usize)>, VmError> {
         .collect())
 }
 
+#[derive(Clone, Copy, Debug)]
+struct ArrowLimitState {
+    skip: usize,
+    take: usize,
+    active: bool,
+}
+
+impl ArrowLimitState {
+    fn from_chain(fragment: &Fragment, chain: &[OperatorId]) -> Self {
+        chain
+            .iter()
+            .map(|id| fragment.operator(*id))
+            .find(|operator| matches!(operator.op, ExecOp::Limit))
+            .map(|operator| {
+                let state = LimitState::from_payload(&operator.payload);
+                Self {
+                    skip: state.skip,
+                    take: state.take,
+                    active: state.active,
+                }
+            })
+            .unwrap_or(Self {
+                skip: 0,
+                take: usize::MAX,
+                active: false,
+            })
+    }
+
+    fn apply(&mut self, chunk: crate::arrow_chunk::ArrowChunk) -> Result<crate::arrow_chunk::ArrowChunk, VmError> {
+        if !self.active || self.take == 0 {
+            return chunk.slice(0, 0);
+        }
+        let len = chunk.len();
+        let skip = self.skip.min(len);
+        self.skip -= skip;
+        let available = len - skip;
+        let take = available.min(self.take);
+        self.take -= take;
+        chunk.slice(skip, take)
+    }
+}
+
+/// Streaming LIMIT/OFFSET state: payload is `[limit, offset]` (offset optional).
+#[derive(Clone, Copy, Debug)]
+struct LimitState {
+    skip: usize,
+    take: usize,
+    active: bool,
+}
+
+impl LimitState {
+    fn from_payload(payload: &[u32]) -> Self {
+        match payload {
+            [limit, offset, ..] => Self {
+                skip: *offset as usize,
+                take: *limit as usize,
+                active: true,
+            },
+            [limit] => Self {
+                skip: 0,
+                take: *limit as usize,
+                active: true,
+            },
+            _ => Self {
+                skip: 0,
+                take: usize::MAX,
+                active: false,
+            },
+        }
+    }
+
+    fn apply(&mut self, chunk: Chunk) -> Result<Chunk, VmError> {
+        if !self.active || self.take == 0 {
+            return Chunk::new(vec![Vec::new(); chunk.column_count()]);
+        }
+        let len = chunk.len();
+        let skip = self.skip.min(len);
+        self.skip -= skip;
+        let available = len - skip;
+        let take = available.min(self.take);
+        self.take -= take;
+        chunk.slice_rows(skip, take)
+    }
+}
+
+fn apply_limit(input: Vec<Chunk>, payload: &[u32]) -> Result<Vec<Chunk>, VmError> {
+    let mut state = LimitState::from_payload(payload);
+    if !state.active {
+        return Ok(input);
+    }
+    let mut out = Vec::new();
+    for chunk in input {
+        if state.take == 0 {
+            break;
+        }
+        let chunk = state.apply(chunk)?;
+        if !chunk.is_empty() {
+            out.push(chunk);
+        }
+    }
+    Ok(out)
+}
+
 /// Stable sort of every input row by the required ordering keys.
 fn sort_chunks(input: Vec<Chunk>, keys: &[crate::memo::SortKey]) -> Result<Vec<Chunk>, VmError> {
     let mut rows: Vec<Vec<Value>> = Vec::new();
@@ -1826,6 +1959,7 @@ impl ArrowVm {
         }
         let mut source = runtime.open_source(source_operator)?;
         let mut stats = VmStats::default();
+        let mut arrow_limit = ArrowLimitState::from_chain(fragment, &chain);
         while let Some(chunk) = source.next()? {
             if let Some(max) = self.max_batches {
                 if stats.batches >= max {
@@ -1853,7 +1987,9 @@ impl ArrowVm {
                     ExecOp::Project => {
                         current = runtime.project(operator, current)?;
                     }
-                    ExecOp::Limit => {}
+                    ExecOp::Limit => {
+                        current = arrow_limit.apply(current)?;
+                    }
                     other => {
                         return Err(format!(
                             "arrow vm: operator {:?} is not supported in the linear Arrow VM",
@@ -1971,7 +2107,32 @@ fn eval_operator_arrow(
             }
             out
         }
-        ExecOp::Limit => single_input_arrow(plan, fragment, operator, runtime, cache, max_batches)?,
+        ExecOp::Limit => {
+            let input = single_input_arrow(plan, fragment, operator, runtime, cache, max_batches)?;
+            let state = LimitState::from_payload(&operator.payload);
+            if !state.active {
+                input
+            } else {
+                let mut skip = state.skip;
+                let mut take = state.take;
+                let mut out = Vec::new();
+                for chunk in input {
+                    if take == 0 {
+                        break;
+                    }
+                    let len = chunk.len();
+                    let chunk_skip = skip.min(len);
+                    skip -= chunk_skip;
+                    let available = len - chunk_skip;
+                    let chunk_take = available.min(take);
+                    take -= chunk_take;
+                    if chunk_take > 0 {
+                        out.push(chunk.slice(chunk_skip, chunk_take)?);
+                    }
+                }
+                out
+            }
+        }
         ExecOp::Join(_) => {
             if operator.inputs.len() != 2 {
                 return Err("arrow vm: join requires two inputs".to_string());

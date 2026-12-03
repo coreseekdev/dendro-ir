@@ -191,6 +191,11 @@ S10 placement/coverage 最后
 - `lower()` 只接受单 block，`subquery_scan/cte` 未映射；
 - lowering 未设置 `Operator.output`（S3 的 schema 字段目前要靠手搭计划才能验证）。
 
+- S7（完成）：`run` 支持多 block 顺序 lowering；`std.subquery_scan` 内联、`std.cte` body 内联；
+  嵌套错误保留内层算子名。测试 `tests/lower_regions.rs`（4 例）。
+- S6（完成）：LIMIT 在 Value/Arrow 线性与 DAG 均生效（payload `[limit, offset]`）；
+  聚合函数按 `aggs` 字符串约定生成 payload；`std.window` lowering；多键 join（AND 链）。
+  测试 `tests/lower_ops.rs`（5）+ `tests/vm_limit.rs`（3）。
 - S5（完成）：`CostModel::estimate_join_rows/join_selectivity`（NDV 已知用 1/max(ndv)，否则 10% 笛卡尔积），
   `Implement` 的 join 输出改用该估计；`ScalarStep::Cast` + `CastKind`（int↔float、int→text、text→int），
   VM 求值、bitcode STEP_CAST、lowering 的 `std.cast` 映射。测试 `tests/join_cost_cast.rs`（6 例）。
