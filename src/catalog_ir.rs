@@ -138,6 +138,149 @@ pub fn apply_ddl(
     }
 }
 
+/// One DDL statement that both branches changed differently.
+#[derive(Clone, Debug, PartialEq)]
+pub struct DdlConflict {
+    pub table: String,
+    pub base: Option<DdlStatement>,
+    pub ours: Option<DdlStatement>,
+    pub theirs: Option<DdlStatement>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct DdlMerge {
+    pub statements: Vec<DdlStatement>,
+    pub conflicts: Vec<DdlConflict>,
+}
+
+/// Three-way merge of DDL lists.  The key is the affected object: a table for
+/// table-level statements, (table, index) for index statements, so independent
+/// changes compose and divergent changes conflict.
+pub fn merge_ddl(
+    base: &[DdlStatement],
+    ours: &[DdlStatement],
+    theirs: &[DdlStatement],
+) -> DdlMerge {
+    type Key = (String, u8, Option<String>);
+    fn key(statement: &DdlStatement) -> Key {
+        match statement {
+            DdlStatement::CreateTable { def, .. } => (def.name.name.clone(), 0, None),
+            DdlStatement::DropTable { name, .. } => (name.name.clone(), 0, None),
+            DdlStatement::AlterTable { table, .. } => (table.name.clone(), 0, None),
+            DdlStatement::CreateIndex { table, index, .. } => {
+                (table.name.clone(), 1, Some(index.name.clone()))
+            }
+            DdlStatement::DropIndex { table, name, .. } => {
+                (table.name.clone(), 1, Some(name.clone()))
+            }
+        }
+    }
+    let mut keys: std::collections::BTreeSet<Key> = std::collections::BTreeSet::new();
+    for statement in base.iter().chain(ours).chain(theirs) {
+        keys.insert(key(statement));
+    }
+    let base_map: std::collections::BTreeMap<Key, DdlStatement> =
+        base.iter().map(|statement| (key(statement), statement.clone())).collect();
+    let ours_map: std::collections::BTreeMap<Key, DdlStatement> =
+        ours.iter().map(|statement| (key(statement), statement.clone())).collect();
+    let theirs_map: std::collections::BTreeMap<Key, DdlStatement> =
+        theirs.iter().map(|statement| (key(statement), statement.clone())).collect();
+
+    let mut merge = DdlMerge::default();
+    for key in keys {
+        let base_entry = base_map.get(&key);
+        let ours_entry = ours_map.get(&key);
+        let theirs_entry = theirs_map.get(&key);
+        match (ours_entry, theirs_entry) {
+            (None, None) => {}
+            (Some(ours), None) => {
+                if Some(ours) != base_entry {
+                    merge.statements.push(ours.clone());
+                }
+            }
+            (None, Some(theirs)) => {
+                if Some(theirs) != base_entry {
+                    merge.statements.push(theirs.clone());
+                }
+            }
+            (Some(ours), Some(theirs)) => {
+                if ours == theirs {
+                    merge.statements.push(ours.clone());
+                } else if Some(ours) == base_entry {
+                    merge.statements.push(theirs.clone());
+                } else if Some(theirs) == base_entry {
+                    merge.statements.push(ours.clone());
+                } else {
+                    merge.conflicts.push(DdlConflict {
+                        table: key.0,
+                        base: base_entry.cloned(),
+                        ours: Some(ours.clone()),
+                        theirs: Some(theirs.clone()),
+                    });
+                }
+            }
+        }
+    }
+    merge
+}
+
+/// Online index build phases; a resumed build restarts from the recorded phase.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum IndexPhase {
+    Build,
+    Backfill,
+    Swap,
+    Done,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct IndexBuild {
+    pub table: u32,
+    pub index: u32,
+    pub phase: IndexPhase,
+    pub scanned_rows: u64,
+    pub total_rows: u64,
+}
+
+impl IndexBuild {
+    pub fn new(table: u32, index: u32, total_rows: u64) -> Self {
+        Self {
+            table,
+            index,
+            phase: IndexPhase::Build,
+            scanned_rows: 0,
+            total_rows,
+        }
+    }
+
+    pub fn record_backfill(&mut self, rows: u64) {
+        if self.phase == IndexPhase::Build {
+            self.phase = IndexPhase::Backfill;
+        }
+        self.scanned_rows = (self.scanned_rows + rows).min(self.total_rows);
+    }
+
+    pub fn advance(&mut self) {
+        self.phase = match self.phase {
+            IndexPhase::Build => IndexPhase::Backfill,
+            IndexPhase::Backfill => IndexPhase::Swap,
+            IndexPhase::Swap => IndexPhase::Done,
+            IndexPhase::Done => IndexPhase::Done,
+        };
+    }
+
+    pub fn is_done(&self) -> bool {
+        self.phase == IndexPhase::Done
+    }
+
+    pub fn progress_percent(&self) -> u64 {
+        if self.total_rows == 0 {
+            return if self.is_done() { 100 } else { 0 };
+        }
+        self.scanned_rows * 100 / self.total_rows
+    }
+}
+
 /// Reference plan shape for an online index build: scan the base table and write
 /// the index entries.  Build/backfill/swap staging is the host's responsibility;
 /// the plan pins the table and index id so it can be resumed.

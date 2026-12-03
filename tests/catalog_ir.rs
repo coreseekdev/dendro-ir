@@ -307,3 +307,70 @@ fn index_build_plan_pins_table_and_index() {
     assert_eq!(sink.payload, vec![3]);
 }
 
+
+#[test]
+fn ddl_merges_disjoint_changes_and_conflicts_on_divergence() {
+    use dendro_ir::catalog_ir::{merge_ddl, DdlStatement, IndexBuild, IndexPhase};
+    use dendro_ir::meta::{IndexDef, IndexMethod, TableName};
+
+    let create_orders = DdlStatement::CreateTable {
+        def: table(),
+        if_not_exists: false,
+    };
+    let mut other = table();
+    other.name = TableName::simple("customers");
+    let create_customers = DdlStatement::CreateTable {
+        def: other,
+        if_not_exists: false,
+    };
+    let merged = merge_ddl(&[], &[create_orders.clone()], &[create_customers.clone()]);
+    assert!(merged.conflicts.is_empty());
+    assert_eq!(merged.statements.len(), 2);
+
+    let same = merge_ddl(&[], &[create_orders.clone()], &[create_orders.clone()]);
+    assert_eq!(same.statements.len(), 1);
+    assert!(same.conflicts.is_empty());
+
+    let index = IndexDef {
+        name: "idx".to_string(),
+        columns: vec!["name".to_string()],
+        unique: false,
+        method: IndexMethod::BTree,
+    };
+    let create_index = DdlStatement::CreateIndex {
+        table: TableName::simple("orders"),
+        index,
+        if_not_exists: false,
+    };
+    let alter_a = DdlStatement::AlterTable {
+        table: TableName::simple("orders"),
+        change: SchemaChange::AddColumn {
+            def: column("a", SqlType::Bool, Nullable::Yes),
+            after: None,
+        },
+    };
+    let alter_b = DdlStatement::AlterTable {
+        table: TableName::simple("orders"),
+        change: SchemaChange::AddColumn {
+            def: column("b", SqlType::Bool, Nullable::Yes),
+            after: None,
+        },
+    };
+    let merged = merge_ddl(&[], &[create_index.clone(), alter_a], &[alter_b]);
+    assert_eq!(merged.conflicts.len(), 1);
+    assert_eq!(merged.conflicts[0].table, "orders");
+    assert_eq!(merged.statements.len(), 1, "the index change survives");
+
+    let build = IndexBuild::new(1, 2, 100);
+    assert_eq!(build.phase, IndexPhase::Build);
+    let mut build = build;
+    build.record_backfill(50);
+    assert_eq!(build.phase, IndexPhase::Backfill);
+    assert_eq!(build.progress_percent(), 50);
+    build.advance();
+    assert_eq!(build.phase, IndexPhase::Swap);
+    build.advance();
+    assert!(build.is_done());
+    assert_eq!(build.progress_percent(), 50, "scanned progress is preserved");
+}
+

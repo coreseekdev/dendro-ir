@@ -321,6 +321,26 @@ entity DdlStatement {
     table: String?
 }
 
+entity DdlConflict {
+    table: String
+    base: String?
+    ours: String?
+    theirs: String?
+}
+
+entity DdlMerge {
+    statements: Integer
+    conflicts: List<DdlConflict>
+}
+
+entity IndexBuild {
+    table: Integer
+    index: Integer
+    phase: build | backfill | swap | done
+    scanned_rows: Integer
+    total_rows: Integer
+}
+
 entity StreamingSpec {
     watermark_lag_ms: Integer
     state_ttl_ms: Integer?
@@ -429,6 +449,8 @@ entity Contract {
     storage_errors: List<StorageError>
     schema_changes: List<SchemaChange>
     ddl: List<DdlStatement>
+    ddl_merges: List<DdlMerge>
+    index_builds: List<IndexBuild>
     streaming: List<StreamingSpec>
     watermarks: List<Watermark>
     state_keys: List<StateKey>

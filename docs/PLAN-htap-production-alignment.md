@@ -90,8 +90,10 @@ bitcode 往返保留类型；禁止 `Operator.output == None` 的新计划（leg
 实现 schema evolution 规则（加列需默认/NULL 性、主键与索引列不可删、重命名冲突、
 类型只能放宽）；`DdlStatement`（Create/Drop Table、Create/Drop Index、Alter）
 可在 `InMemoryCatalog` 上应用，`index_build_plan` 给出 build/backfill 的参考计划形态。
-`tests/catalog_ir.rs` 8 例。剩余：DDL 作为分支提交参与三方合并、在线索引的
-build/backfill/swap 阶段状态机。
+`tests/catalog_ir.rs` 9 例。`merge_ddl` 已实现对象级三方合并
+（table / table+index 为键，独立变更合并、分歧报 `DdlConflict`），
+`IndexBuild` 提供 Build/Backfill/Swap/Done 状态机与进度。剩余：把 DDL 载荷挂到
+`Commit` 并接入分支合并（需要 CommitGraph 持有表 catalog）。
 
 ### H4 流式/有状态执行
 
