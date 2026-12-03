@@ -82,6 +82,10 @@ bitcode 往返保留类型；禁止 `Operator.output == None` 的新计划（leg
 
 验收：`tests/ddl_ir.rs`、跨分支 DDL 合并用例；catalog 冲突可 `RESOLVE CATALOG`。
 
+状态（2026-12-03，契约层完成）：`catalog_ir::SchemaChange` + `apply_schema_change`
+实现 schema evolution 规则（加列需默认/NULL 性、主键与索引列不可删、重命名冲突、
+类型只能放宽），`tests/catalog_ir.rs` 6 例。DDL 语句提交与在线索引构建仍未实现。
+
 ### H4 流式/有状态执行
 
 范围：
@@ -93,6 +97,10 @@ bitcode 往返保留类型；禁止 `Operator.output == None` 的新计划（leg
 
 验收：`tests/streaming_state.rs` 覆盖 watermark 推进、迟到数据、状态恢复；
 `spec/execution.allium` 增加 state/watermark 实体；生产非目标：流式 SQL 前端。
+
+状态（2026-12-03，契约层完成）：`streaming::StreamingSpec`/`Watermark`/
+`StateStore` + `MemoryStateStore`（单调 watermark、迟到判定、checkpoint/restore），
+`tests/streaming_state.rs` 2 例。窗口跨批状态与 retraction 执行仍未实现。
 
 ### H5 并行/分布式生产化
 
@@ -106,6 +114,10 @@ bitcode 往返保留类型；禁止 `Operator.output == None` 的新计划（leg
 验收：`tests/parallel_contract.rs`、fragment 并行度校验、exchange 失败恢复用例；
 spec 增加 `Partitioning`/`Epoch`；生产非目标：真实跨节点容错实现。
 
+状态（2026-12-03，契约层完成）：`parallel::Partitioning`/`FragmentDegree` 与
+`validate_parallelism`（hash 需键、gather/broadcast 目标度为 1、度为正），
+`tests/parallel_contract.rs` 2 例。调度器与 exchange epoch/容错仍未实现。
+
 ### H6 函数/UDF 与可观测性
 
 范围：
@@ -116,6 +128,10 @@ spec 增加 `Partitioning`/`Epoch`；生产非目标：真实跨节点容错实�
 - 安全：bitcode 资源上限、不可信节点校验（此前 open question）。
 
 验收：`tests/functions.rs`、`tests/observability.rs`；spec 增加 `FunctionSignature`。
+
+状态（2026-12-03，契约层完成）：`meta::FunctionSignature`/`FunctionRegistry`、
+`observe::OperatorStats`/`ExecutionProfile`，`tests/functions_observe.rs` 2 例。
+EXPLAIN ANALYZE 输出与 trace id 关联仍未实现。
 
 ## 2. 顺序与依赖
 

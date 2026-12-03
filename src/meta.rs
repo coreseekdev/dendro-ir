@@ -719,6 +719,47 @@ pub struct FunctionMeta {
     pub volatile: bool,
 }
 
+/// Full function contract: argument/result types plus pushdown capability.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FunctionSignature {
+    pub name: String,
+    #[serde(default)]
+    pub args: Vec<SqlType>,
+    pub result: SqlType,
+    #[serde(default)]
+    pub volatile: bool,
+    /// Whether the planner may push the function below a scan/exchange.
+    #[serde(default)]
+    pub pushdown: bool,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct FunctionRegistry {
+    signatures: BTreeMap<String, FunctionSignature>,
+}
+
+impl FunctionRegistry {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn register(&mut self, signature: FunctionSignature) {
+        self.signatures.insert(signature.name.clone(), signature);
+    }
+
+    pub fn lookup(&self, name: &str) -> Option<&FunctionSignature> {
+        self.signatures.get(name)
+    }
+
+    pub fn len(&self) -> usize {
+        self.signatures.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.signatures.is_empty()
+    }
+}
+
 // ---------------------------------------------------------------------------
 // MetaProvider trait（骨架一次定好，内容按阶段加）
 // ---------------------------------------------------------------------------

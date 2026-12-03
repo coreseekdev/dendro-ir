@@ -300,6 +300,60 @@ entity TableDef {
     constraints: TableConstraints
 }
 
+entity SchemaChange {
+    kind: add_column | drop_column | rename_column | change_type
+    column: String?
+}
+
+entity StreamingSpec {
+    watermark_lag_ms: Integer
+    state_ttl_ms: Integer?
+    retractions: Boolean
+}
+
+value Watermark {
+    current: Integer?
+}
+
+entity StateKey {
+    operator: Integer
+    key: String
+}
+
+value Partitioning {
+    kind: single | hash | range | replicated
+    keys: List<Integer>
+}
+
+entity FragmentDegree {
+    fragment: Integer
+    degree: Integer
+}
+
+entity FunctionSignature {
+    name: String
+    args: List<String>
+    result: String
+    volatile: Boolean
+    pushdown: Boolean
+}
+
+entity FunctionRegistry {
+    size: Integer
+}
+
+entity OperatorStats {
+    fragment: Integer
+    operator: Integer
+    rows: Integer
+    elapsed_us: Integer
+    bytes: Integer
+}
+
+entity ExecutionProfile {
+    operators: List<OperatorStats>
+}
+
 entity TableStats {
     rows: Integer
     columns: List<ColumnStats>
@@ -347,6 +401,15 @@ entity Contract {
     arrow_chunks: List<ArrowChunk>
     requests: List<SnapshotRequest>
     storage_errors: List<StorageError>
+    schema_changes: List<SchemaChange>
+    streaming: List<StreamingSpec>
+    watermarks: List<Watermark>
+    state_keys: List<StateKey>
+    partitionings: List<Partitioning>
+    degrees: List<FragmentDegree>
+    functions: List<FunctionSignature>
+    function_registries: List<FunctionRegistry>
+    profiles: List<ExecutionProfile>
 }
 
 rule ContractIsConsistent {
