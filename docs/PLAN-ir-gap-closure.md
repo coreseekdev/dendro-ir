@@ -193,9 +193,10 @@ S10 placement/coverage 最后
 
 - S10（完成）：`ScanSpec` 增加 `coverage: Option<(i64,i64)>` 与 `locality: Option<u32>`，
   编解码带区间校验（start > end 报错），旧 payload 缺尾部解码为 None。测试 `tests/placement.rs`（3 例）。
-- S9（完成）：`src/text/plan.rs` 的 `print`/`parse`（line-oriented）：含 txn 与 exchange 行，
-  print→parse 等价、再编码字节一致；标量程序体不入文本，parse 遇到 scalars 显式报错（代码以 bitcode 为准）。
-  测试 `tests/text_plan.rs`（5 例）。
+- S9（完成）：`src/text/plan.rs` 的 `print`/`parse`（line-oriented）：含 txn、exchange、
+  ordering/distribution/engine/layout 与列 schema；print→parse 等价、再编码字节一致；
+  标量程序体不入文本，parse 遇到 scalars 显式报错（代码以 bitcode 为准）。
+  测试 `tests/text_plan.rs`（7 例）。
 - S8（完成）：`plan_passes::eliminate_redundant_sorts`（属性满足即删 Sort，消费者重连、算子重编号）；
   `LimitOverProject`、`JoinAssociate`、`AggregatePushdown` 三条 Normalize/Explore 规则，
   `with_reorder_rules()` 组合。测试 `tests/rules_extra.rs`（6 例）。
@@ -219,6 +220,16 @@ S10 placement/coverage 最后
 - S1（完成，commit 见下）：`src/lower.rs` 支持 scan/values/filter/project/join/aggregate/sort/limit/return；
   表达式 lowering 覆盖 field/literal/compare/logic/arith/not；未支持算子返回 `Unsupported{op,hint}`。
   `tests/lower.rs` 4 例（端到端、bitcode 往返、未支持报错、列未映射报错）。
+
+### 6.3 偏差与修正（提交前检查）
+
+| # | 偏差 | 结论 |
+|---|---|---|
+| 1 | S6 与 S7 合并在一个提交（`8555554`） | 接受：两者改同一段 `lower.rs` 结构，拆分会留下不可编译的中间提交；提交信息已标明两阶段 |
+| 2 | S8 的 3 表重排是 `JoinCommute + JoinAssociate` 的有限枚举 | 接受：避免搜索爆炸，超出 3 表保持现状；已在计划中写明 |
+| 3 | S9 文本不承载标量程序体 | 接受：代码以 bitcode 为准；`parse` 遇到 `scalars=` 显式报错，不静默丢弃 |
+| 4 | **检查时发现**：文本最初漏印 distribution/engine/layout 与列 schema | **已修**：`print`/`parse` 补上这些字段（含类型 token 与分隔符转义），新增 `physical_properties_and_schema_round_trip` 用例 |
+| 5 | **检查时发现**：`std.limit` 缺 `limit` 属性时静默取 0 | **已修**：改为 `LowerError::BadAttr{limit}`，新增用例 |
 
 ## 7. 风险
 

@@ -224,7 +224,12 @@ impl Lowerer<'_> {
                 let input = self.operand(op, 0)?;
                 let limit = match op.attrs.get("limit") {
                     Some(Attr::Int(value)) if *value >= 0 => *value as u32,
-                    _ => 0,
+                    _ => {
+                        return Err(LowerError::BadAttr {
+                            op: op.name.clone(),
+                            attr: "limit".to_string(),
+                        });
+                    }
                 };
                 let offset = match op.attrs.get("offset") {
                     Some(Attr::Int(value)) if *value >= 0 => *value as u32,

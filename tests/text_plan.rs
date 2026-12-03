@@ -64,4 +64,41 @@ fn scalar_programs_are_not_carried_in_text() {
     let error = plan::parse(&text).expect_err("scalars require bitcode");
     assert!(error.contains("scalar programs"), "{error}");
 }
+#[test]
+fn physical_properties_and_schema_round_trip() {
+    use dendro_ir::memo::{Distribution, Engine, Layout, PhysicalProperties, SortKey};
+    use dendro_ir::model::{ColumnType, RelType, Type};
+
+    let mut plan = plan();
+    let source = plan
+        .fragment_mut(FragmentId(0))
+        .operator_mut(OperatorId(0));
+    source.properties = Some(PhysicalProperties {
+        ordering: vec![SortKey {
+            column: 0,
+            descending: true,
+            nulls_first: false,
+        }],
+        distribution: Distribution::Hash(vec![0, 1]),
+        engine: Engine::Columnar,
+        layout: Layout::Row,
+    });
+    source.output = Some(RelType::new([
+        ColumnType::required("a,b", Type::I64),
+        ColumnType::nullable("c:d", Type::Text),
+        ColumnType::required("amount", Type::Decimal { precision: Some(10), scale: Some(2) }),
+    ]));
+
+    let text = plan::print(&plan);
+    let parsed = plan::parse(&text).expect("parse physical plan");
+    assert_eq!(parsed, plan);
+}
+
+#[test]
+fn text_rejects_unknown_type_tokens() {
+    let text = "plan root 0\nfragment 0\n  op 0 source:values schema=x:bogus\n  sinks 0\n";
+    let error = plan::parse(text).expect_err("unknown type");
+    assert!(error.contains("unknown type"), "{error}");
+}
+
 

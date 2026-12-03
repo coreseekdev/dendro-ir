@@ -9,7 +9,8 @@ use crate::exec_plan::{
     Fragment, FragmentId, IoKind, JoinKind, Operator, OperatorId, PortRef, SetOpKind, SinkKind,
     SourceKind, TxnContext,
 };
-use crate::memo::{PhysicalProperties, SortKey};
+use crate::memo::{Distribution, Engine, Layout, PhysicalProperties, SortKey};
+use crate::model::{ColumnType, RelType, Type};
 
 pub fn print(plan: &ExecutionPlan) -> String {
     let mut out = String::new();
@@ -66,6 +67,24 @@ fn format_operator(operator: &Operator) -> String {
         if !keys.is_empty() {
             parts.push(format!("ordering={}", keys.join(",")));
         }
+        parts.push(format!("dist={}", dist_token(&properties.distribution)));
+        parts.push(format!("engine={}", engine_name(properties.engine)));
+        parts.push(format!("layout={}", layout_name(properties.layout)));
+    }
+    if let Some(output) = &operator.output {
+        let columns: Vec<String> = output
+            .columns
+            .iter()
+            .map(|column| {
+                format!(
+                    "{}:{}{}",
+                    escape(&column.name),
+                    if column.nullable { "?" } else { "" },
+                    type_token(&column.ty)
+                )
+            })
+            .collect();
+        parts.push(format!("schema={}", columns.join("|")));
     }
     parts.join(" ")
 }
@@ -283,6 +302,8 @@ fn parse_operator(text: &str) -> Result<Operator, String> {
     let id = OperatorId(parts.next().ok_or("op: missing id")?.parse().map_err(|_| "op: bad id")?);
     let kind = parts.next().ok_or("op: missing kind")?;
     let mut operator = Operator::new(id, parse_op_token(kind)?);
+    let mut properties = PhysicalProperties::default();
+    let mut has_properties = false;
     for token in parts {
         let (key, value) = token.split_once('=').ok_or("op: bad attribute")?;
         match key {
@@ -290,10 +311,37 @@ fn parse_operator(text: &str) -> Result<Operator, String> {
             "scalars" => operator.scalars = parse_u32_list(value)?,
             "payload" => operator.payload = parse_u32_list(value)?,
             "ordering" => {
-                operator.properties = Some(PhysicalProperties::ordered(parse_ordering(value)?));
+                properties.ordering = parse_ordering(value)?;
+                has_properties = true;
             }
+            "dist" => {
+                properties.distribution = parse_distribution(value)?;
+                has_properties = true;
+            }
+            "engine" => {
+                properties.engine = match value {
+                    "auto" => Engine::Auto,
+                    "row" => Engine::Row,
+                    "columnar" => Engine::Columnar,
+                    other => return Err(format!("op: bad engine `{other}`")),
+                };
+                has_properties = true;
+            }
+            "layout" => {
+                properties.layout = match value {
+                    "any" => Layout::Any,
+                    "row" => Layout::Row,
+                    "columnar" => Layout::Columnar,
+                    other => return Err(format!("op: bad layout `{other}`")),
+                };
+                has_properties = true;
+            }
+            "schema" => operator.output = Some(parse_schema(value)?),
             other => return Err(format!("op: unknown attribute `{other}`")),
         }
+    }
+    if has_properties {
+        operator.properties = Some(properties);
     }
     if !operator.scalars.is_empty() {
         return Err(
@@ -470,4 +518,203 @@ fn parse_io(name: &str) -> Result<IoKind, String> {
         "copy" => IoKind::Copy,
         other => return Err(format!("op: bad io `{other}`")),
     })
+}
+fn engine_name(engine: Engine) -> &'static str {
+    match engine {
+        Engine::Auto => "auto",
+        Engine::Row => "row",
+        Engine::Columnar => "columnar",
+    }
+}
+
+fn layout_name(layout: Layout) -> &'static str {
+    match layout {
+        Layout::Any => "any",
+        Layout::Row => "row",
+        Layout::Columnar => "columnar",
+    }
+}
+
+fn dist_token(distribution: &Distribution) -> String {
+    match distribution {
+        Distribution::Any => "any".to_string(),
+        Distribution::Single => "single".to_string(),
+        Distribution::Broadcast => "broadcast".to_string(),
+        Distribution::Hash(keys) => format!(
+            "hash:{}",
+            keys.iter().map(u32::to_string).collect::<Vec<_>>().join(",")
+        ),
+        Distribution::Range(keys) => format!(
+            "range:{}",
+            keys.iter().map(u32::to_string).collect::<Vec<_>>().join(",")
+        ),
+    }
+}
+
+fn parse_distribution(text: &str) -> Result<Distribution, String> {
+    if let Some(keys) = text.strip_prefix("hash:") {
+        return Ok(Distribution::Hash(parse_u32_list(keys)?));
+    }
+    if let Some(keys) = text.strip_prefix("range:") {
+        return Ok(Distribution::Range(parse_u32_list(keys)?));
+    }
+    Ok(match text {
+        "any" => Distribution::Any,
+        "single" => Distribution::Single,
+        "broadcast" => Distribution::Broadcast,
+        other => return Err(format!("op: bad distribution `{other}`")),
+    })
+}
+
+/// Escape the separators the text format reserves.
+fn escape(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for ch in text.chars() {
+        match ch {
+            '%' | '|' | ':' | '?' | '(' | ')' | ';' | '[' | ']' | '^' | '~' | ',' => {
+                out.push_str(&format!("%{:02X}", ch as u32));
+            }
+            other => out.push(other),
+        }
+    }
+    out
+}
+
+fn unescape(text: &str) -> Result<String, String> {
+    let bytes = text.as_bytes();
+    let mut out = String::with_capacity(text.len());
+    let mut index = 0;
+    while index < bytes.len() {
+        if bytes[index] == b'%' {
+            if index + 2 >= bytes.len() {
+                return Err("text: truncated escape".to_string());
+            }
+            let hex = &text[index + 1..index + 3];
+            let code = u32::from_str_radix(hex, 16).map_err(|_| "text: bad escape")?;
+            out.push(char::from_u32(code).ok_or("text: bad escape char")?);
+            index += 3;
+        } else {
+            out.push(bytes[index] as char);
+            index += 1;
+        }
+    }
+    Ok(out)
+}
+
+fn schema_token(rel: &RelType) -> String {
+    rel.columns
+        .iter()
+        .map(|column| {
+            format!(
+                "{}~{}{}",
+                escape(&column.name),
+                if column.nullable { "?" } else { "" },
+                type_token(&column.ty)
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("^")
+}
+
+fn type_token(ty: &Type) -> String {
+    match ty {
+        Type::I64 => "i64".to_string(),
+        Type::I32 => "i32".to_string(),
+        Type::Bool => "bool".to_string(),
+        Type::Text => "text".to_string(),
+        Type::Decimal { precision, scale } => format!(
+            "dec({},{})",
+            precision.map_or("-".to_string(), |value| value.to_string()),
+            scale.map_or("-".to_string(), |value| value.to_string())
+        ),
+        Type::Tuple(items) => format!(
+            "tuple({})",
+            items.iter().map(type_token).collect::<Vec<_>>().join(";")
+        ),
+        Type::Other(name) => format!("other({})", escape(name)),
+        Type::Rel(rel) => format!("rel[{}]", schema_token(rel)),
+        other => format!("other({})", escape(&format!("{other:?}"))),
+    }
+}
+
+fn parse_type(text: &str) -> Result<Type, String> {
+    Ok(match text {
+        "i64" => Type::I64,
+        "i32" => Type::I32,
+        "bool" => Type::Bool,
+        "text" => Type::Text,
+        _ => {
+            if let Some(inner) = text.strip_prefix("dec(").and_then(|rest| rest.strip_suffix(')')) {
+                let (precision, scale) = inner.split_once(',').ok_or("text: bad decimal")?;
+                Type::Decimal {
+                    precision: if precision == "-" {
+                        None
+                    } else {
+                        Some(precision.parse().map_err(|_| "text: bad precision")?)
+                    },
+                    scale: if scale == "-" {
+                        None
+                    } else {
+                        Some(scale.parse().map_err(|_| "text: bad scale")?)
+                    },
+                }
+            } else if let Some(inner) = text.strip_prefix("tuple(").and_then(|rest| rest.strip_suffix(')')) {
+                let mut items = Vec::new();
+                for part in inner.split(';') {
+                    if !part.is_empty() {
+                        items.push(parse_type(part)?);
+                    }
+                }
+                Type::Tuple(items)
+            } else if let Some(inner) = text.strip_prefix("other(").and_then(|rest| rest.strip_suffix(')')) {
+                Type::Other(unescape(inner)?)
+            } else if let Some(inner) = text.strip_prefix("rel[").and_then(|rest| rest.strip_suffix(']')) {
+                Type::Rel(parse_schema_token(inner)?)
+            } else {
+                return Err(format!("text: unknown type `{text}`"));
+            }
+        }
+    })
+}
+
+fn parse_schema_token(text: &str) -> Result<RelType, String> {
+    let mut columns = Vec::new();
+    for part in text.split('^') {
+        if part.is_empty() {
+            continue;
+        }
+        let (name, rest) = part.split_once('~').ok_or("text: bad column")?;
+        let (nullable, ty) = match rest.strip_prefix('?') {
+            Some(rest) => (true, rest),
+            None => (false, rest),
+        };
+        columns.push(ColumnType {
+            id: None,
+            name: unescape(name)?,
+            ty: parse_type(ty)?,
+            nullable,
+        });
+    }
+    Ok(RelType::new(columns))
+}
+
+fn parse_schema(text: &str) -> Result<RelType, String> {
+    let mut columns = Vec::new();
+    for part in text.split('|') {
+        if part.is_empty() {
+            continue;
+        }
+        let (name, rest) = part.split_once(':').ok_or("text: bad column")?;
+        let (nullable, ty) = match rest.strip_prefix('?') {
+            Some(rest) => (true, rest),
+            None => (false, rest),
+        };
+        columns.push(ColumnType {
+            id: None,
+            name: unescape(name)?,
+            ty: parse_type(ty)?,
+            nullable,
+        });
+    }
+    Ok(RelType::new(columns))
 }

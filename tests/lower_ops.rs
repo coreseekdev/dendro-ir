@@ -222,3 +222,22 @@ fn multi_key_join_lowering_collects_both_pairs() {
     let payload = &plan.fragment(FragmentId(0)).operators[2].payload;
     assert_eq!(payload.len(), 4, "two column pairs");
 }
+#[test]
+fn limit_without_a_value_is_an_error() {
+    let mut module = Module::new();
+    let (_func, entry) = module.add_function("q", vec![], plan_type());
+    let (_values_op, values) = module.add_op(entry, "std.values", vec![], vec![plan_type()], BTreeMap::new(), vec![]);
+    let (_limit_op, limit) = module.add_op(
+        entry,
+        "std.limit",
+        vec![values[0]],
+        vec![plan_type()],
+        BTreeMap::new(),
+        vec![],
+    );
+    module.add_op(entry, "std.return", vec![limit[0]], vec![], BTreeMap::new(), vec![]);
+
+    let error = lower(&module, &options()).expect_err("limit needs a value");
+    assert!(error.to_string().contains("limit"), "{error}");
+}
+
