@@ -331,6 +331,11 @@ allium plan    → 37 obligations
 对应 bitcode/覆盖区间的未决细节。**Cascades/Memo、operator VM ISA、
 Invocation/Exchange 尚未进 spec；下一步补。**
 
+> 2026-12-02 更正：Cascades/Memo（src/memo.rs、src/cascades.rs）、operator VM
+> ISA（src/vm.rs、src/bitcode.rs）、Exchange（src/exchange.rs、ExecutionPlan.exchanges）
+> 均已实现并有测试；spec 仍按“执行计划结果”而非“搜索过程”建模，因此本条不再
+> 代表未完成工作。
+
 ## 6. 结论
 
 - **已对齐**：单逻辑 IR + placement、TP/AP 两套物理实现（Delta/Main/

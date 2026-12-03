@@ -10,7 +10,8 @@
 -- Excludes:
 --   - concrete bitcode byte layout (open question);
 --   - distributed exchange/MPP (not in the mono-repo v1 scope);
---   - optimizer rule algorithms (rule-level v1, no Cascades).
+--   - optimizer search internals (Cascades/Memo live in src/memo.rs and
+--     src/cascades.rs; the spec models the resulting ExecutionPlan).
 
 ------------------------------------------------------------
 -- Value Types
