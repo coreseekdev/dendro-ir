@@ -26,7 +26,8 @@ fn dml_spec_is_only_read_from_dml_or_sink_operators() {
 fn truncated_dml_payload_is_rejected() {
     let spec = DmlSpec::new(3).returning([1, 2, 3]);
     let mut payload = spec.encode();
-    payload.pop();
+    // Remove the checks count and the last returning column.
+    payload.truncate(payload.len() - 2);
     assert!(DmlSpec::decode(&payload).is_err());
 }
 

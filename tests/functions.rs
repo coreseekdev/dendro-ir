@@ -23,7 +23,7 @@ fn module_with(name: &str, args: usize, result: Type) -> Module {
         BTreeMap::from([("col_id".to_string(), Attr::Int(0))]),
         vec![],
     );
-    let operands = std::iter::repeat(field[0]).take(args).collect();
+    let operands = vec![field[0]; args];
     let (_function, function) = module.add_op(
         entry,
         "std.function",
