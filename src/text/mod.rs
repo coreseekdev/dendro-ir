@@ -5,6 +5,7 @@
 //! vocabulary so dialect/op names cannot drift between formats.
 
 pub mod lex;
+pub mod plan;
 pub mod pretty;
 pub mod sexp;
 

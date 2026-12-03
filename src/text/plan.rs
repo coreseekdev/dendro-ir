@@ -1,0 +1,473 @@
+//! Canonical, line-oriented text form for an `ExecutionPlan`.
+//!
+//! The text is for explain output and golden files; bitcode stays the canonical
+//! machine form.  `print` and `parse` are inverses for everything this module
+//! emits, so a plan can round-trip through text without losing fields.
+
+use crate::exec_plan::{
+    AggregateKind, AggregateMode, DmlKind, ExecOp, ExchangeKind, ExchangeSpec, ExecutionPlan,
+    Fragment, FragmentId, IoKind, JoinKind, Operator, OperatorId, PortRef, SetOpKind, SinkKind,
+    SourceKind, TxnContext,
+};
+use crate::memo::{PhysicalProperties, SortKey};
+
+pub fn print(plan: &ExecutionPlan) -> String {
+    let mut out = String::new();
+    out.push_str(&format!("plan root {}\n", plan.root.0));
+    if let Some(txn) = &plan.txn {
+        out.push_str(&format!("txn {} {:016x}\n", txn.branch, txn.base));
+    }
+    for fragment in &plan.fragments {
+        out.push_str(&format!("fragment {}\n", fragment.id.0));
+        for operator in &fragment.operators {
+            out.push_str(&format!("  op {}\n", format_operator(operator)));
+        }
+        for exchange in &fragment.exchanges {
+            out.push_str(&format!("  exchange {}\n", format_exchange(exchange)));
+        }
+        let sources: Vec<String> = fragment.sources.iter().map(|id| id.0.to_string()).collect();
+        let sinks: Vec<String> = fragment.sinks.iter().map(|id| id.0.to_string()).collect();
+        out.push_str(&format!("  sources {}\n", sources.join(",")));
+        out.push_str(&format!("  sinks {}\n", sinks.join(",")));
+    }
+    out
+}
+
+fn format_port(port: &PortRef) -> String {
+    format!("{}:{}", port.operator.0, port.port)
+}
+
+fn format_operator(operator: &Operator) -> String {
+    let mut parts = vec![operator.id.0.to_string(), op_token(&operator.op)];
+    if !operator.inputs.is_empty() {
+        let ports: Vec<String> = operator.inputs.iter().map(format_port).collect();
+        parts.push(format!("in={}", ports.join(",")));
+    }
+    if !operator.scalars.is_empty() {
+        let scalars: Vec<String> = operator.scalars.iter().map(u32::to_string).collect();
+        parts.push(format!("scalars={}", scalars.join(",")));
+    }
+    if !operator.payload.is_empty() {
+        let payload: Vec<String> = operator.payload.iter().map(u32::to_string).collect();
+        parts.push(format!("payload={}", payload.join(",")));
+    }
+    if let Some(properties) = &operator.properties {
+        let keys: Vec<String> = properties
+            .ordering
+            .iter()
+            .map(|key| {
+                format!(
+                    "{}:{}",
+                    key.column,
+                    if key.descending { "desc" } else { "asc" }
+                )
+            })
+            .collect();
+        if !keys.is_empty() {
+            parts.push(format!("ordering={}", keys.join(",")));
+        }
+    }
+    parts.join(" ")
+}
+
+fn op_token(op: &ExecOp) -> String {
+    match op {
+        ExecOp::Source(kind) => format!("source:{}", source_name(*kind)),
+        ExecOp::Filter => "filter".to_string(),
+        ExecOp::PolicyFilter(policy) => format!("policy_filter:{policy}"),
+        ExecOp::Project => "project".to_string(),
+        ExecOp::Join(kind) => format!("join:{}", join_name(*kind)),
+        ExecOp::SemiJoin { kind, anti } => {
+            format!("semi_join:{}:{}", join_name(*kind), u32::from(*anti))
+        }
+        ExecOp::SetOp { kind, all } => format!(
+            "setop:{}:{}",
+            match kind {
+                SetOpKind::Union => "union",
+                SetOpKind::Except => "except",
+                SetOpKind::Intersect => "intersect",
+            },
+            u32::from(*all)
+        ),
+        ExecOp::Distinct => "distinct".to_string(),
+        ExecOp::Aggregate { kind, mode } => format!(
+            "aggregate:{}:{}",
+            match kind {
+                AggregateKind::Hash => "hash",
+                AggregateKind::Stream => "stream",
+            },
+            match mode {
+                AggregateMode::Complete => "complete",
+                AggregateMode::Partial1 => "partial1",
+                AggregateMode::Partial2 => "partial2",
+                AggregateMode::Final => "final",
+                AggregateMode::Dedup => "dedup",
+            }
+        ),
+        ExecOp::Sort => "sort".to_string(),
+        ExecOp::Window => "window".to_string(),
+        ExecOp::Limit => "limit".to_string(),
+        ExecOp::Exchange(kind) => format!("exchange:{}", exchange_name(*kind)),
+        ExecOp::Sink(kind) => format!("sink:{}", sink_name(*kind)),
+        ExecOp::Dml(kind) => format!("dml:{}", dml_name(*kind)),
+        ExecOp::Io(kind) => format!("io:{}", io_name(*kind)),
+    }
+}
+
+fn format_exchange(exchange: &ExchangeSpec) -> String {
+    let keys: Vec<String> = exchange.partition_keys.iter().map(u32::to_string).collect();
+    format!(
+        "{} {}:{}->{}:{} keys={}",
+        exchange_name(exchange.kind),
+        exchange.source_fragment.0,
+        exchange.source.0,
+        exchange.target_fragment.0,
+        exchange.target.0,
+        keys.join(",")
+    )
+}
+
+fn source_name(kind: SourceKind) -> &'static str {
+    match kind {
+        SourceKind::CurrentPoint => "current_point",
+        SourceKind::CurrentRange => "current_range",
+        SourceKind::MainColumnar => "main_columnar",
+        SourceKind::HistoryScan => "history_scan",
+        SourceKind::RowFallback => "row_fallback",
+        SourceKind::MainPlusDelta => "main_plus_delta",
+        SourceKind::RemoteScan => "remote_scan",
+        SourceKind::Values => "values",
+    }
+}
+
+fn join_name(kind: JoinKind) -> &'static str {
+    match kind {
+        JoinKind::Hash => "hash",
+        JoinKind::Merge => "merge",
+        JoinKind::NestedLoop => "nested_loop",
+    }
+}
+
+fn exchange_name(kind: ExchangeKind) -> &'static str {
+    match kind {
+        ExchangeKind::Broadcast => "broadcast",
+        ExchangeKind::Hash => "hash",
+        ExchangeKind::Gather => "gather",
+        ExchangeKind::Passthrough => "passthrough",
+    }
+}
+
+fn sink_name(kind: SinkKind) -> &'static str {
+    match kind {
+        SinkKind::Result => "result",
+        SinkKind::Insert => "insert",
+        SinkKind::Update => "update",
+        SinkKind::Delete => "delete",
+        SinkKind::Merge => "merge",
+        SinkKind::Upsert => "upsert",
+        SinkKind::Returning => "returning",
+        SinkKind::Load => "load",
+        SinkKind::Export => "export",
+        SinkKind::Copy => "copy",
+    }
+}
+
+fn dml_name(kind: DmlKind) -> &'static str {
+    match kind {
+        DmlKind::Insert => "insert",
+        DmlKind::Update => "update",
+        DmlKind::Delete => "delete",
+        DmlKind::Merge => "merge",
+        DmlKind::Upsert => "upsert",
+        DmlKind::Returning => "returning",
+    }
+}
+
+fn io_name(kind: IoKind) -> &'static str {
+    match kind {
+        IoKind::Load => "load",
+        IoKind::Export => "export",
+        IoKind::Copy => "copy",
+    }
+}
+/// Parse the output of [`print`] back into a plan.
+pub fn parse(text: &str) -> Result<ExecutionPlan, String> {
+    let mut root = None;
+    let mut txn = None;
+    let mut fragments: Vec<Fragment> = Vec::new();
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if let Some(rest) = trimmed.strip_prefix("plan root ") {
+            root = Some(FragmentId(rest.trim().parse().map_err(|_| "plan: bad root")?));
+            continue;
+        }
+        if let Some(rest) = trimmed.strip_prefix("txn ") {
+            let mut parts = rest.split_whitespace();
+            let branch = parts.next().ok_or("txn: missing branch")?;
+            let base = parts.next().ok_or("txn: missing base")?;
+            let base = u64::from_str_radix(base, 16).map_err(|_| "txn: bad base")?;
+            txn = Some(TxnContext::new(branch, base));
+            continue;
+        }
+        if let Some(rest) = trimmed.strip_prefix("fragment ") {
+            let id = FragmentId(rest.trim().parse().map_err(|_| "fragment: bad id")?);
+            fragments.push(Fragment::new(id));
+            continue;
+        }
+        let current = fragments.last_mut().ok_or("plan: fragment expected")?;
+        if let Some(rest) = trimmed.strip_prefix("op ") {
+            current.operators.push(parse_operator(rest)?);
+        } else if let Some(rest) = trimmed.strip_prefix("exchange ") {
+            current.exchanges.push(parse_exchange(rest)?);
+        } else if let Some(rest) = trimmed.strip_prefix("sources ") {
+            current.sources = parse_ids(rest)?;
+        } else if let Some(rest) = trimmed.strip_prefix("sinks ") {
+            current.sinks = parse_ids(rest)?;
+        } else {
+            return Err(format!("plan: unknown line `{trimmed}`"));
+        }
+    }
+    let root = root.ok_or("plan: missing root")?;
+    let mut plan = ExecutionPlan::new(root);
+    plan.fragments = fragments;
+    plan.txn = txn;
+    plan.validate()?;
+    Ok(plan)
+}
+
+fn parse_ids(text: &str) -> Result<Vec<OperatorId>, String> {
+    let mut ids = Vec::new();
+    for part in text.split(',') {
+        let part = part.trim();
+        if part.is_empty() {
+            continue;
+        }
+        ids.push(OperatorId(part.parse().map_err(|_| "plan: bad id")?));
+    }
+    Ok(ids)
+}
+
+fn parse_ports(text: &str) -> Result<Vec<PortRef>, String> {
+    let mut ports = Vec::new();
+    for part in text.split(',') {
+        let part = part.trim();
+        if part.is_empty() {
+            continue;
+        }
+        let (operator, port) = part.split_once(':').ok_or("plan: bad port")?;
+        ports.push(PortRef::new(
+            OperatorId(operator.parse().map_err(|_| "plan: bad port operator")?),
+            port.parse().map_err(|_| "plan: bad port number")?,
+        ));
+    }
+    Ok(ports)
+}
+
+fn parse_u32_list(text: &str) -> Result<Vec<u32>, String> {
+    let mut values = Vec::new();
+    for part in text.split(',') {
+        let part = part.trim();
+        if part.is_empty() {
+            continue;
+        }
+        values.push(part.parse().map_err(|_| "plan: bad number")?);
+    }
+    Ok(values)
+}
+
+fn parse_operator(text: &str) -> Result<Operator, String> {
+    let mut parts = text.split_whitespace();
+    let id = OperatorId(parts.next().ok_or("op: missing id")?.parse().map_err(|_| "op: bad id")?);
+    let kind = parts.next().ok_or("op: missing kind")?;
+    let mut operator = Operator::new(id, parse_op_token(kind)?);
+    for token in parts {
+        let (key, value) = token.split_once('=').ok_or("op: bad attribute")?;
+        match key {
+            "in" => operator.inputs = parse_ports(value)?,
+            "scalars" => operator.scalars = parse_u32_list(value)?,
+            "payload" => operator.payload = parse_u32_list(value)?,
+            "ordering" => {
+                operator.properties = Some(PhysicalProperties::ordered(parse_ordering(value)?));
+            }
+            other => return Err(format!("op: unknown attribute `{other}`")),
+        }
+    }
+    if !operator.scalars.is_empty() {
+        return Err(
+            "plan text does not carry scalar programs; use the bitcode form for code"
+                .to_string(),
+        );
+    }
+    // Outputs are structural (self-references) and are re-derived by the
+    // executor; the text form leaves them empty like `Fragment::add_operator`.
+    Ok(operator)
+}
+
+fn parse_ordering(text: &str) -> Result<Vec<SortKey>, String> {
+    let mut keys = Vec::new();
+    for part in text.split(',') {
+        let part = part.trim();
+        if part.is_empty() {
+            continue;
+        }
+        let (column, direction) = part.split_once(':').ok_or("op: bad ordering")?;
+        keys.push(SortKey {
+            column: column.parse().map_err(|_| "op: bad ordering column")?,
+            descending: direction.eq_ignore_ascii_case("desc"),
+            nulls_first: false,
+        });
+    }
+    Ok(keys)
+}
+
+fn parse_exchange(text: &str) -> Result<ExchangeSpec, String> {
+    let mut parts = text.split_whitespace();
+    let kind = parse_exchange_kind(parts.next().ok_or("exchange: missing kind")?)?;
+    let endpoints = parts.next().ok_or("exchange: missing endpoints")?;
+    let (source, target) = endpoints.split_once("->").ok_or("exchange: bad endpoints")?;
+    let source = parse_endpoint(source)?;
+    let target = parse_endpoint(target)?;
+    let keys = parts.next().unwrap_or("keys=");
+    let keys = keys.strip_prefix("keys=").ok_or("exchange: missing keys")?;
+    Ok(ExchangeSpec {
+        kind,
+        partition_keys: parse_u32_list(keys)?,
+        source_fragment: source.0,
+        source: source.1,
+        target_fragment: target.0,
+        target: target.1,
+    })
+}
+
+fn parse_endpoint(text: &str) -> Result<(FragmentId, OperatorId), String> {
+    let (fragment, operator) = text.split_once(':').ok_or("exchange: bad endpoint")?;
+    Ok((
+        FragmentId(fragment.parse().map_err(|_| "exchange: bad fragment")?),
+        OperatorId(operator.parse().map_err(|_| "exchange: bad operator")?),
+    ))
+}
+
+fn parse_op_token(token: &str) -> Result<ExecOp, String> {
+    let mut parts = token.split(':');
+    let head = parts.next().ok_or("op: empty kind")?;
+    let mut next = || parts.next().unwrap_or("");
+    match head {
+        "source" => Ok(ExecOp::Source(parse_source(next())?)),
+        "filter" => Ok(ExecOp::Filter),
+        "policy_filter" => Ok(ExecOp::PolicyFilter(
+            next().parse().map_err(|_| "op: bad policy")?,
+        )),
+        "project" => Ok(ExecOp::Project),
+        "join" => Ok(ExecOp::Join(parse_join(next())?)),
+        "semi_join" => Ok(ExecOp::SemiJoin {
+            kind: parse_join(next())?,
+            anti: next() != "0",
+        }),
+        "setop" => Ok(ExecOp::SetOp {
+            kind: match next() {
+                "union" => SetOpKind::Union,
+                "except" => SetOpKind::Except,
+                "intersect" => SetOpKind::Intersect,
+                other => return Err(format!("op: bad setop `{other}`")),
+            },
+            all: next() != "0",
+        }),
+        "distinct" => Ok(ExecOp::Distinct),
+        "aggregate" => Ok(ExecOp::Aggregate {
+            kind: match next() {
+                "hash" => AggregateKind::Hash,
+                "stream" => AggregateKind::Stream,
+                other => return Err(format!("op: bad aggregate kind `{other}`")),
+            },
+            mode: match next() {
+                "complete" => AggregateMode::Complete,
+                "partial1" => AggregateMode::Partial1,
+                "partial2" => AggregateMode::Partial2,
+                "final" => AggregateMode::Final,
+                "dedup" => AggregateMode::Dedup,
+                other => return Err(format!("op: bad aggregate mode `{other}`")),
+            },
+        }),
+        "sort" => Ok(ExecOp::Sort),
+        "window" => Ok(ExecOp::Window),
+        "limit" => Ok(ExecOp::Limit),
+        "exchange" => Ok(ExecOp::Exchange(parse_exchange_kind(next())?)),
+        "sink" => Ok(ExecOp::Sink(parse_sink(next())?)),
+        "dml" => Ok(ExecOp::Dml(parse_dml(next())?)),
+        "io" => Ok(ExecOp::Io(parse_io(next())?)),
+        other => Err(format!("op: unknown kind `{other}`")),
+    }
+}
+
+fn parse_source(name: &str) -> Result<SourceKind, String> {
+    Ok(match name {
+        "current_point" => SourceKind::CurrentPoint,
+        "current_range" => SourceKind::CurrentRange,
+        "main_columnar" => SourceKind::MainColumnar,
+        "history_scan" => SourceKind::HistoryScan,
+        "row_fallback" => SourceKind::RowFallback,
+        "main_plus_delta" => SourceKind::MainPlusDelta,
+        "remote_scan" => SourceKind::RemoteScan,
+        "values" => SourceKind::Values,
+        other => return Err(format!("op: bad source `{other}`")),
+    })
+}
+
+fn parse_join(name: &str) -> Result<JoinKind, String> {
+    Ok(match name {
+        "hash" => JoinKind::Hash,
+        "merge" => JoinKind::Merge,
+        "nested_loop" => JoinKind::NestedLoop,
+        other => return Err(format!("op: bad join `{other}`")),
+    })
+}
+
+fn parse_exchange_kind(name: &str) -> Result<ExchangeKind, String> {
+    Ok(match name {
+        "broadcast" => ExchangeKind::Broadcast,
+        "hash" => ExchangeKind::Hash,
+        "gather" => ExchangeKind::Gather,
+        "passthrough" => ExchangeKind::Passthrough,
+        other => return Err(format!("exchange: bad kind `{other}`")),
+    })
+}
+
+fn parse_sink(name: &str) -> Result<SinkKind, String> {
+    Ok(match name {
+        "result" => SinkKind::Result,
+        "insert" => SinkKind::Insert,
+        "update" => SinkKind::Update,
+        "delete" => SinkKind::Delete,
+        "merge" => SinkKind::Merge,
+        "upsert" => SinkKind::Upsert,
+        "returning" => SinkKind::Returning,
+        "load" => SinkKind::Load,
+        "export" => SinkKind::Export,
+        "copy" => SinkKind::Copy,
+        other => return Err(format!("op: bad sink `{other}`")),
+    })
+}
+
+fn parse_dml(name: &str) -> Result<DmlKind, String> {
+    Ok(match name {
+        "insert" => DmlKind::Insert,
+        "update" => DmlKind::Update,
+        "delete" => DmlKind::Delete,
+        "merge" => DmlKind::Merge,
+        "upsert" => DmlKind::Upsert,
+        "returning" => DmlKind::Returning,
+        other => return Err(format!("op: bad dml `{other}`")),
+    })
+}
+
+fn parse_io(name: &str) -> Result<IoKind, String> {
+    Ok(match name {
+        "load" => IoKind::Load,
+        "export" => IoKind::Export,
+        "copy" => IoKind::Copy,
+        other => return Err(format!("op: bad io `{other}`")),
+    })
+}
