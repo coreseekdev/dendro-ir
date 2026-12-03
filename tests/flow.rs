@@ -187,6 +187,51 @@ fn runner_checkpoint_records_epoch_and_completed_fragments() {
 
 
 #[test]
+fn a_failed_fragment_can_be_retried_without_replaying_completed_ones() {
+    let plan = chain_plan();
+    let mut runner = FlowRunner::new();
+    let mut attempts = 0usize;
+    let mut source_runs = 0usize;
+    let error = runner
+        .run(&plan, None, |fragment, _inputs| {
+            if fragment == FragmentId(0) {
+                source_runs += 1;
+            } else {
+                attempts += 1;
+                if attempts == 1 {
+                    return Err("transient exchange failure".to_string());
+                }
+            }
+            Ok(vec![number_chunk(vec![fragment.0 as i64])])
+        })
+        .expect_err("first attempt fails");
+    assert!(error.contains("transient"), "{error}");
+    assert_eq!(source_runs, 1);
+    assert_eq!(attempts, 1);
+
+    let checkpoint = runner.checkpoint();
+    assert_eq!(checkpoint.completed, vec![FragmentId(0)]);
+
+    // Inputs routed before the failure are still queued, so retrying the same
+    // runner resumes at fragment 1 rather than re-scanning fragment 0.
+    let outputs = runner
+        .run(&plan, None, |fragment, _inputs| {
+            if fragment == FragmentId(0) {
+                source_runs += 1;
+            } else {
+                attempts += 1;
+            }
+            Ok(vec![number_chunk(vec![fragment.0 as i64])])
+        })
+        .expect("retry succeeds");
+    assert_eq!(source_runs, 1, "completed fragment is not replayed");
+    assert_eq!(attempts, 2);
+    assert_eq!(outputs.len(), 1, "only the retried fragment runs");
+    assert!(outputs.contains_key(&FragmentId(1)));
+    assert_eq!(runner.pending(), 0);
+}
+
+#[test]
 fn resumed_runner_skips_completed_fragments() {
     let plan = plan_with(ExchangeKind::Gather, Vec::new());
     let mut first = FlowRunner::new();

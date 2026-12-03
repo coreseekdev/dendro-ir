@@ -1,5 +1,5 @@
 use dendro_ir::scalar::Value;
-use dendro_ir::streaming::{MemoryStateStore, StateKey, StateStore, Watermark};
+use dendro_ir::streaming::{MemoryStateStore, StateKey, StateStore, StreamingRanking, StreamingSpec, Watermark};
 
 #[test]
 fn watermark_advances_monotonically_and_flags_late_rows() {
@@ -99,6 +99,20 @@ fn streaming_ranking_continues_and_drops_late_rows() {
     assert_eq!(ranking.push(b"A", 200), Some(3));
     ranking.restore(snapshot);
     assert_eq!(ranking.push(b"A", 201), Some(3), "restored rank continues");
+}
+
+#[test]
+fn late_rows_go_to_a_side_output_with_spec_lag() {
+    let mut ranking = StreamingRanking::from_spec(StreamingSpec {
+        watermark_lag_ms: 30,
+        ..StreamingSpec::default()
+    });
+    let mut late = Vec::new();
+    assert_eq!(ranking.push_with_side_output(b"p", 100, &mut late), Some(1));
+    assert_eq!(ranking.push_with_side_output(b"p", 60, &mut late), None);
+    assert_eq!(ranking.push_with_side_output(b"p", 80, &mut late), Some(2));
+    assert_eq!(late, vec![60]);
+    assert_eq!(ranking.dropped_late(), 1);
 }
 
 #[test]

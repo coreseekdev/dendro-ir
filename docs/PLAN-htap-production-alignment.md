@@ -252,10 +252,11 @@ ddl_commit 2 例、index_build 3 例。
 
 验收：`tests/streaming_exec.rs`（跨批 frame、retraction、watermark、恢复）。
 
-状态（2026-12-03，完成）：`StreamingRanking` 维护 watermark 并丢弃迟到行，
-`FrameState` 跨批保留 ROWS/GROUPS frame，`RetractingSum` 应用 insert/delete；
-`StreamingSpec.state_ttl_ms` 由 `MemoryStateStore::put_at/expire` 落地，TTL 时间戳
-随 checkpoint/restore 一起保存。测试集中在 `tests/streaming_state.rs`（8 例）。
+状态（2026-12-03，完成）：`StreamingRanking::from_spec` 直接采用 `StreamingSpec`
+的 lag，`push_with_side_output` 把迟到时间戳交给宿主的侧输出；`FrameState` 跨批
+保留 ROWS/GROUPS frame，`RetractingSum` 应用 insert/delete；`state_ttl_ms` 由
+`MemoryStateStore::put_at/expire` 落地，TTL 时间戳随 checkpoint/restore 一起保存。
+测试集中在 `tests/streaming_state.rs`（9 例）。
 
 ### H11 并行与 exchange 生产化
 
@@ -270,7 +271,7 @@ ddl_commit 2 例、index_build 3 例。
 状态（2026-12-03，完成）：`FlowRunner::run_parallel` 按 `Schedule::degree` 把输入
 切分成连续行 morsel 并用 scoped thread 并发执行各副本，按 morsel 顺序合并，结果与
 串行 `run` 等价；`ExchangeClient` 提供 retry/backpressure/checkpoint-resume。测试：
-parallel_exec 2 例、exchange 7 例、flow 7 例。
+parallel_exec 2 例、exchange 7 例、flow 8 例（含失败 fragment 重试）。
 
 ### H12 观测、trace 与行为级一致性
 
@@ -289,7 +290,8 @@ parallel_exec 2 例、exchange 7 例、flow 7 例。
 文本；`PlanKey.hash`/`trace_id` 贯通；bitcode 增加限额与签名校验；`ExecOp` 公开
 opcode/payload 编解码，`tests/conformance.rs` 遍历所有变体（含 Io 独立 opcode，修正
 了 Io 与 Sink 混用同一 opcode 的歧义），DAG VM 对每个变体都有分派覆盖。测试：
-observe_vm 1 例、conformance 3 例、vm_timing 2 例、bitcode_limits 2 例。
+observe_vm 1 例、conformance 3 例、vm_timing 2 例、bitcode_limits 2 例。DAG VM 现在
+覆盖全部 `ExecOp`（Dml/Io 走 `Runtime::dml/io` 宿主钩子，不再有 unsupported 分支）。
 
 ### H13 冲突/catalog 边界收口
 

@@ -223,6 +223,25 @@ pub trait Runtime {
     ) -> Result<Vec<Chunk>, VmError> {
         Err("vm: runtime does not implement aggregate".to_string())
     }
+
+    /// Host hook for DML: the runtime performs the write and returns RETURNING
+    /// rows (empty when the statement returns nothing).
+    fn dml(
+        &mut self,
+        _operator: &Operator,
+        _input: Vec<Chunk>,
+    ) -> Result<Vec<Chunk>, VmError> {
+        Err("vm: runtime does not implement dml".to_string())
+    }
+
+    /// Host hook for load/export/copy.
+    fn io(
+        &mut self,
+        _operator: &Operator,
+        _input: Vec<Chunk>,
+    ) -> Result<Vec<Chunk>, VmError> {
+        Err("vm: runtime does not implement io".to_string())
+    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -667,11 +686,13 @@ fn eval_operator(
             }
             builtin_exchange(operator, input)?
         }
-        other => {
-            return Err(format!(
-                "vm: operator {:?} is not supported in the DAG VM",
-                other
-            ));
+        ExecOp::Dml(_) => {
+            let input = single_input(plan, fragment, operator, runtime, cache, max_batches)?;
+            runtime.dml(operator, input)?
+        }
+        ExecOp::Io(_) => {
+            let input = single_input(plan, fragment, operator, runtime, cache, max_batches)?;
+            runtime.io(operator, input)?
         }
     };
     cache.insert(operator_id, chunks.clone());

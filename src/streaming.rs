@@ -113,10 +113,28 @@ impl StreamingRanking {
         }
     }
 
+    /// Build the operator from the plan's `StreamingSpec` so watermark lag is a
+    /// plan property rather than a duplicated constant in the host.
+    pub fn from_spec(spec: StreamingSpec) -> Self {
+        Self::new(spec.watermark_lag_ms)
+    }
+
     /// Returns the next rank, or `None` when the row is late.
     pub fn push(&mut self, partition: &[u8], timestamp: i64) -> Option<u64> {
+        self.push_with_side_output(partition, timestamp, &mut Vec::new())
+    }
+
+    /// Same as `push`, but appends late timestamps to `late` so the host can
+    /// route them to a side output instead of silently dropping them.
+    pub fn push_with_side_output(
+        &mut self,
+        partition: &[u8],
+        timestamp: i64,
+        late: &mut Vec<i64>,
+    ) -> Option<u64> {
         if self.watermark.is_late(timestamp, self.lag_ms) {
             self.dropped_late += 1;
+            late.push(timestamp);
             return None;
         }
         self.watermark.advance(timestamp);

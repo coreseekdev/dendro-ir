@@ -166,6 +166,18 @@ impl Runtime for ProbeRuntime {
     ) -> Result<Vec<Chunk>, VmError> {
         Ok(vec![Chunk::new(vec![vec![Value::Int(1)]]).unwrap()])
     }
+
+    fn dml(
+        &mut self,
+        _operator: &Operator,
+        input: Vec<Chunk>,
+    ) -> Result<Vec<Chunk>, VmError> {
+        Ok(input)
+    }
+
+    fn io(&mut self, _operator: &Operator, input: Vec<Chunk>) -> Result<Vec<Chunk>, VmError> {
+        Ok(input)
+    }
 }
 
 #[derive(Default)]
@@ -190,8 +202,9 @@ fn probe_plan(op: ExecOp) -> ExecutionPlan {
         ExecOp::Join(_)
         | ExecOp::SemiJoin { .. }
         | ExecOp::SetOp { .. }
-        | ExecOp::Aggregate { .. }
+        |         ExecOp::Aggregate { .. }
         | ExecOp::Exchange(_) => 2,
+        ExecOp::Dml(_) | ExecOp::Io(_) => 1,
         _ => 0,
     };
     let mut fragment = Fragment::new(FragmentId(0));
@@ -219,10 +232,12 @@ fn the_dag_vm_dispatches_every_exec_op() {
         // Either the VM executes the operator or it returns a diagnostic that
         // names it; a wrong-but-successful route would show up as a panic or a
         // silent result from the debug assertion below.
-        let _ = Vm::new().execute_dag(&plan, FragmentId(0), &mut runtime, &mut sink);
-        if matches!(op, ExecOp::Sink(_) | ExecOp::Dml(_) | ExecOp::Io(_)) {
-            // Sinks are terminal; DML/IO are host-owned.  Both are rejected at
-            // this position rather than being treated as ordinary operators.
+        let result = Vm::new().execute_dag(&plan, FragmentId(0), &mut runtime, &mut sink);
+        if matches!(op, ExecOp::Dml(_) | ExecOp::Io(_)) {
+            result.unwrap_or_else(|error| panic!("{op:?} must reach its host hook: {error}"));
+        } else if matches!(op, ExecOp::Sink(_)) {
+            // Sinks are terminal and never appear as a probe operator.
+            assert!(result.is_err());
         }
     }
 }
