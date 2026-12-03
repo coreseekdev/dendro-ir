@@ -304,6 +304,11 @@ REOPEN BRANCH <name>
   `SET CATALOG CONFLICT POLICY ABORT|RECORD|LWW` 设置并作为 catalog 提交持久化。
   合并后的 catalog 变更写入 merge 提交（`Commit.catalog`），所以源分支的策略会随 merge
   进入目标分支，并在后续 `catalog_at` 中生效。
+- **全局冲突策略同样三方合并**：`catalog_conflict_policy`（`SET CATALOG CONFLICT POLICY`）
+  也按 base/ours/theirs 比较：一侧改变取该侧、同值收敛、分歧时按**目标分支合并前的**冲突策略
+  裁定（Record 记录、LWW 取更新的策略变更）。由于冲突意味着 ours 已改过该值，
+  裁定值不可能是 Abort，因此全局策略冲突不会走 Abort 分支——这是“显式 Abort 与未设置
+  不可区分”的限制，而不是遗漏。
 - **catalog 冲突解决**：`SHOW CATALOG CONFLICTS` 列出未决项；
   `RESOLVE CATALOG <table>[,<table>...] WITH OURS|THEIRS|ABORT|RECORD|LWW`
   生成**一个**解决提交（`CatalogResolution`），支持批量；`OURS` 不写变更，
@@ -349,7 +354,7 @@ REOPEN BRANCH <name>
 | RESOLVE | OURS、THEIRS（更新）、THEIRS（删除）、DELETE、行字面量、未知冲突、部分解决 | `resolve_*`、`resolving_one_conflict_leaves_the_others_active` |
 | 按表策略 | 混合 Abort/Record 全量失败、策略切换、分支隔离 | `per_table_policy_mixes_abort_and_record`、`set_merge_policy_parses_and_applies` |
 | LWW | 时间缺失、时间并列、时间优先（id 顺序双向相反）、update vs delete（两向） | `lww_*` 4 例 + `lww_resolves_delete_versus_update` |
-| catalog 合并 | 源侧变更传递、同值收敛、冲突记录 + SHOW + RESOLVE、LWW 自动择新、显式设置策略、ours 保留、不相交并集、安装 base+delta、合并后影响后续 merge | `catalog_*` 12 例 |
+| catalog 合并 | 源侧变更传递、同值收敛、冲突记录 + SHOW + RESOLVE、LWW 自动择新、显式设置策略、ours 保留、不相交并集、安装 base+delta、合并后影响后续 merge、**全局冲突策略三方合并**（传递/收敛/记录/批量含 POLICY/LWW 择新） | `catalog_*` 17 例 |
 | 持久化 | 策略变更是 catalog 提交、serde 往返、install 幂等 | `merge_policy_is_a_versioned_catalog_commit`、`catalog_snapshot_roundtrips_through_serde`、`installed_base_catalog_composes_with_branch_deltas` |
 
 本轮已补齐（2026-12-03）：LWW 的 insert-vs-insert / insert-vs-delete、
@@ -358,7 +363,9 @@ catalog 冲突在 `Abort` 下的显式中止、批量 `RESOLVE CATALOG`、`SHOW 
 
 已知未覆盖（非本轮范围）：
 
-- 全局 catalog 冲突策略本身不参与跨分支三方合并（只取目标分支当前值）；
+- **显式 Abort 与“未设置”不可区分**：catalog 的 `SET ... ABORT` 与默认值同值，
+  因此不会被记为一次变更；这是“冲突在 Abort 策略下不可达”的根因，若需要真正的中止语义，
+  要把 catalog 条目改成三态（unset / explicit abort / record / lww）；
 - `SHOW CATALOG HISTORY` 只走第一父链，没有按提交区间/时间的过滤参数；
 - 行冲突与 catalog 冲突的混合批量解决（`RESOLVE` 与 `RESOLVE CATALOG` 仍是两条语句）。
 

@@ -51,7 +51,7 @@ pub struct Commit {
 /// A catalog conflict resolution recorded on a commit.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct CatalogResolution {
-    pub table: u32,
+    pub table: Option<u32>,
 }
 
 /// One entry of a branch's catalog change log.
@@ -183,7 +183,7 @@ pub enum TxnError {
     /// `RESOLVE` named a row that has no active conflict on this branch.
     UnknownConflict { table: u32, key: i64 },
     /// `RESOLVE CATALOG` named a table with no active catalog conflict.
-    UnknownCatalogConflict { table: u32 },
+    UnknownCatalogConflict { table: Option<u32> },
     /// Two branches changed the same catalog entry differently.
     CatalogConflicts(Vec<CatalogConflict>),
     /// The chosen side of a conflict carries no row image, so it cannot be
@@ -223,15 +223,18 @@ impl std::fmt::Display for TxnError {
             TxnError::UnknownConflict { table, key } => {
                 write!(f, "no active conflict on table {table} key {key}")
             }
-            TxnError::UnknownCatalogConflict { table } => {
-                write!(f, "no active catalog conflict on table {table}")
-            }
+            TxnError::UnknownCatalogConflict { table } => match table {
+                Some(table) => write!(f, "no active catalog conflict on table {table}"),
+                None => write!(f, "no active catalog conflict on the global policy"),
+            },
             TxnError::CatalogConflicts(conflicts) => match conflicts.first() {
                 Some(first) => write!(
                     f,
-                    "catalog conflicts on {} table(s); first: table {} base {:?} ours {:?} theirs {:?}",
+                    "catalog conflicts on {} entry(ies); first: {} base {:?} ours {:?} theirs {:?}",
                     conflicts.len(),
-                    first.table,
+                    first
+                        .table
+                        .map_or_else(|| "global policy".to_string(), |table| format!("table {table}")),
                     first.base,
                     first.ours,
                     first.theirs
@@ -285,10 +288,11 @@ pub struct MergeConflict {
     pub theirs_op: ChangeOp,
 }
 
-/// A catalog entry both sides changed differently.
+/// A catalog entry both sides changed differently.  `table = None` means the
+/// global catalog-conflict policy.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct CatalogConflict {
-    pub table: u32,
+    pub table: Option<u32>,
     pub base: MergePolicy,
     pub ours: MergePolicy,
     pub theirs: MergePolicy,
@@ -536,12 +540,33 @@ impl CommitGraph {
                     });
                 }
                 (true, true) => conflicts.push(CatalogConflict {
-                    table,
+                    table: Some(table),
                     base: base_policy,
                     ours: ours_policy,
                     theirs: theirs_policy,
                 }),
             }
+        }
+
+        // The global catalog-conflict policy is merged the same way.
+        let base_policy = base_catalog.conflict_policy();
+        let ours_policy = ours_catalog.conflict_policy();
+        let theirs_policy = theirs_catalog.conflict_policy();
+        let ours_changed = ours_policy != base_policy;
+        let theirs_changed = theirs_policy != base_policy;
+        match (ours_changed, theirs_changed) {
+            (false, false) => {}
+            (true, false) => {}
+            (false, true) => changes.push(CatalogChange::SetCatalogConflictPolicy {
+                policy: theirs_policy,
+            }),
+            (true, true) if ours_policy == theirs_policy => {}
+            (true, true) => conflicts.push(CatalogConflict {
+                table: None,
+                base: base_policy,
+                ours: ours_policy,
+                theirs: theirs_policy,
+            }),
         }
         (changes, conflicts)
     }
@@ -1123,10 +1148,10 @@ impl CommitGraph {
                 MergePolicy::LastWriterWins => {
                     let ours_wins = self.catalog_ours_wins(&conflict, ours, theirs);
                     let policy = if ours_wins { conflict.ours } else { conflict.theirs };
-                    changes.push(CatalogChange::SetMergePolicy {
-                        table: conflict.table,
-                        policy,
-                    });
+                    match conflict.table {
+                        Some(table) => changes.push(CatalogChange::SetMergePolicy { table, policy }),
+                        None => changes.push(CatalogChange::SetCatalogConflictPolicy { policy }),
+                    }
                 }
                 _ => kept.push(conflict),
             }
@@ -1150,17 +1175,22 @@ impl CommitGraph {
         ours_key >= theirs_key
     }
 
-    fn last_catalog_change_commit(&self, tip: CommitId, table: u32) -> Option<CommitId> {
+    fn last_catalog_change_commit(
+        &self,
+        tip: CommitId,
+        table: Option<u32>,
+    ) -> Option<CommitId> {
         let mut found = None;
         for id in self.history_since(None, tip) {
             let Some(entry) = self.commits.get(&id) else {
                 continue;
             };
-            if entry
-                .catalog
-                .iter()
-                .any(|change| matches!(change, CatalogChange::SetMergePolicy { table: t, .. } if *t == table))
-            {
+            let touched = entry.catalog.iter().any(|change| match (change, table) {
+                (CatalogChange::SetMergePolicy { table: t, .. }, Some(table)) => *t == table,
+                (CatalogChange::SetCatalogConflictPolicy { .. }, None) => true,
+                _ => false,
+            });
+            if touched {
                 found = Some(id);
             }
         }
@@ -1172,7 +1202,7 @@ impl CommitGraph {
         let Some(head) = self.head(branch) else {
             return Vec::new();
         };
-        let mut active: BTreeMap<u32, CatalogConflict> = BTreeMap::new();
+        let mut active: BTreeMap<Option<u32>, CatalogConflict> = BTreeMap::new();
         for id in self.first_parent_history(head) {
             let Some(entry) = self.commits.get(&id) else {
                 continue;
@@ -1192,7 +1222,7 @@ impl CommitGraph {
     pub fn commit_catalog_resolution(
         &mut self,
         txn: &WriteTxn,
-        table: u32,
+        table: Option<u32>,
         policy: Option<MergePolicy>,
         message: impl Into<String>,
     ) -> Result<CommitId, TxnError> {
@@ -1203,7 +1233,7 @@ impl CommitGraph {
     pub fn commit_catalog_resolutions(
         &mut self,
         txn: &WriteTxn,
-        resolutions: Vec<(u32, Option<MergePolicy>)>,
+        resolutions: Vec<(Option<u32>, Option<MergePolicy>)>,
         message: impl Into<String>,
     ) -> Result<CommitId, TxnError> {
         let head = self
@@ -1221,7 +1251,10 @@ impl CommitGraph {
         let mut resolved = Vec::new();
         for (table, policy) in resolutions {
             if let Some(policy) = policy {
-                catalog.push(CatalogChange::SetMergePolicy { table, policy });
+                match table {
+                    Some(table) => catalog.push(CatalogChange::SetMergePolicy { table, policy }),
+                    None => catalog.push(CatalogChange::SetCatalogConflictPolicy { policy }),
+                }
             }
             resolved.push(CatalogResolution { table });
         }

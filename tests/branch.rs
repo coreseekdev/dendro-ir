@@ -84,7 +84,7 @@ fn parses_every_branch_statement() {
     assert_eq!(
         parse_ok("RESOLVE CATALOG 1,2 WITH OURS"),
         BranchStatement::ResolveCatalog {
-            tables: vec![1, 2],
+            tables: vec![Some(1), Some(2)],
             choice: CatalogResolveChoice::Ours,
         }
     );
@@ -771,7 +771,7 @@ fn catalog_conflict_records_under_record_and_resolves() {
     );
     let conflicts = graph.catalog_conflicts("main");
     assert_eq!(conflicts.len(), 1);
-    assert_eq!(conflicts[0].table, 1);
+    assert_eq!(conflicts[0].table, Some(1));
     assert_eq!(conflicts[0].base, MergePolicy::Abort);
     assert_eq!(conflicts[0].ours, MergePolicy::Record);
     assert_eq!(conflicts[0].theirs, MergePolicy::LastWriterWins);
@@ -783,7 +783,7 @@ fn catalog_conflict_records_under_record_and_resolves() {
         panic!("show catalog conflicts returns rows");
     };
     assert_eq!(rows.len(), 1);
-    assert_eq!(rows[0].table, 1);
+    assert_eq!(rows[0].table, Some(1));
     assert_eq!(rows[0].theirs, "LastWriterWins");
 
     execute(&mut graph, &mut session, &parse_ok("RESOLVE CATALOG 1 WITH THEIRS")).unwrap();
@@ -1489,7 +1489,7 @@ fn catalog_resolve_can_set_an_explicit_policy() {
 
     let error = execute(&mut graph, &mut session, &parse_ok("RESOLVE CATALOG 1 WITH THEIRS"))
         .expect_err("already resolved");
-    assert!(matches!(error, TxnError::UnknownCatalogConflict { table: 1 }));
+    assert!(matches!(error, TxnError::UnknownCatalogConflict { table: Some(1) }));
 }
 
 #[test]
@@ -1799,5 +1799,136 @@ fn show_catalog_history_lists_changes_in_order() {
     assert_eq!(policies, vec!["Record", "LastWriterWins", "Record"]);
     assert!(rows.iter().all(|row| row.commit.len() == 16));
     assert!(rows.iter().all(|row| row.at_ms == 0));
+}
+
+
+#[test]
+fn global_conflict_policy_transfers_from_the_source() {
+    let mut graph = CommitGraph::new();
+    let mut session = session("main");
+    execute(&mut graph, &mut session, &parse_ok("CREATE BRANCH feature")).unwrap();
+    let root = graph.head("main").unwrap();
+    graph
+        .commit_changes_on("main", vec![root], "diverge", vec![Change::insert(9, 1, vec![Value::Int(1)])])
+        .unwrap();
+    graph
+        .set_catalog_conflict_policy("feature", MergePolicy::Record)
+        .unwrap();
+
+    execute(&mut graph, &mut session, &parse_ok("MERGE BRANCH feature INTO main")).unwrap();
+    assert_eq!(
+        graph.catalog_conflict_policy("main"),
+        MergePolicy::Record,
+        "one-sided global policy change applies"
+    );
+    assert!(graph.catalog_conflicts("main").is_empty());
+}
+
+#[test]
+fn global_conflict_policy_same_change_converges() {
+    let mut graph = CommitGraph::new();
+    let mut session = session("main");
+    execute(&mut graph, &mut session, &parse_ok("CREATE BRANCH feature")).unwrap();
+    graph
+        .set_catalog_conflict_policy("main", MergePolicy::Record)
+        .unwrap();
+    graph
+        .set_catalog_conflict_policy("feature", MergePolicy::Record)
+        .unwrap();
+
+    execute(&mut graph, &mut session, &parse_ok("MERGE BRANCH feature INTO main")).unwrap();
+    assert_eq!(graph.catalog_conflict_policy("main"), MergePolicy::Record);
+    assert!(graph.catalog_conflicts("main").is_empty());
+}
+
+#[test]
+fn global_conflict_policy_conflict_records_and_resolves() {
+    let mut graph = CommitGraph::new();
+    let mut session = session("main");
+    execute(&mut graph, &mut session, &parse_ok("CREATE BRANCH feature")).unwrap();
+    graph
+        .set_catalog_conflict_policy("main", MergePolicy::Record)
+        .unwrap();
+    graph
+        .set_catalog_conflict_policy("feature", MergePolicy::LastWriterWins)
+        .unwrap();
+
+    // Target's pre-merge policy is Record, so the global conflict is recorded.
+    execute(&mut graph, &mut session, &parse_ok("MERGE BRANCH feature INTO main")).unwrap();
+    let conflicts = graph.catalog_conflicts("main");
+    assert_eq!(conflicts.len(), 1);
+    assert_eq!(conflicts[0].table, None, "global policy entry");
+    assert_eq!(conflicts[0].base, MergePolicy::Abort);
+    assert_eq!(conflicts[0].ours, MergePolicy::Record);
+    assert_eq!(conflicts[0].theirs, MergePolicy::LastWriterWins);
+
+    let BranchOutcome::CatalogConflicts(rows) =
+        execute(&mut graph, &mut session, &parse_ok("SHOW CATALOG CONFLICTS")).unwrap()
+    else {
+        panic!("show catalog conflicts returns rows");
+    };
+    assert_eq!(rows[0].table, None);
+    assert_eq!(rows[0].theirs, "LastWriterWins");
+
+    execute(&mut graph, &mut session, &parse_ok("RESOLVE CATALOG POLICY WITH THEIRS")).unwrap();
+    assert!(graph.catalog_conflicts("main").is_empty());
+    assert_eq!(
+        graph.catalog_conflict_policy("main"),
+        MergePolicy::LastWriterWins
+    );
+}
+
+#[test]
+fn global_conflict_policy_lww_picks_the_newer_change() {
+    let mut graph = CommitGraph::new();
+    let mut session = session("main");
+    execute(&mut graph, &mut session, &parse_ok("CREATE BRANCH feature")).unwrap();
+    let main_change = graph
+        .set_catalog_conflict_policy("main", MergePolicy::Record)
+        .unwrap();
+    let feature_change = graph
+        .set_catalog_conflict_policy("feature", MergePolicy::LastWriterWins)
+        .unwrap();
+    // Target is LWW, so both policy changes compete and the newer one wins.
+    execute(&mut graph, &mut session, &parse_ok("MERGE BRANCH main INTO feature")).unwrap();
+    assert!(graph.catalog_conflicts("feature").is_empty());
+    let expected = if feature_change > main_change {
+        MergePolicy::LastWriterWins
+    } else {
+        MergePolicy::Record
+    };
+    assert_eq!(graph.catalog_conflict_policy("feature"), expected);
+}
+
+#[test]
+fn batch_resolve_catalog_can_include_the_global_policy() {
+    let mut graph = CommitGraph::new();
+    let mut session = session("main");
+    execute(&mut graph, &mut session, &parse_ok("CREATE BRANCH feature")).unwrap();
+    graph.set_merge_policy("main", 1, MergePolicy::Record).unwrap();
+    graph
+        .set_merge_policy("feature", 1, MergePolicy::LastWriterWins)
+        .unwrap();
+    graph
+        .set_catalog_conflict_policy("main", MergePolicy::Record)
+        .unwrap();
+    graph
+        .set_catalog_conflict_policy("feature", MergePolicy::LastWriterWins)
+        .unwrap();
+    execute(&mut graph, &mut session, &parse_ok("MERGE BRANCH feature INTO main")).unwrap();
+    assert_eq!(graph.catalog_conflicts("main").len(), 2, "table + global");
+
+    execute(
+        &mut graph,
+        &mut session,
+        &parse_ok("RESOLVE CATALOG POLICY,1 WITH THEIRS"),
+    )
+    .unwrap();
+    assert!(graph.catalog_conflicts("main").is_empty());
+    assert_eq!(graph.merge_policy("main", 1), MergePolicy::LastWriterWins);
+    assert_eq!(
+        graph.catalog_conflict_policy("main"),
+        MergePolicy::LastWriterWins
+    );
 }
 

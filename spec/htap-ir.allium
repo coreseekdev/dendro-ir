@@ -147,6 +147,10 @@ entity TableMergePolicy {
     policy: abort | record | last_writer_wins
 }
 
+entity GlobalMergePolicy {
+    policy: abort | record | last_writer_wins
+}
+
 entity CatalogConflict {
     table_id: Integer
     base: String
@@ -300,6 +304,11 @@ rule CatalogResolutionsNameATable {
 rule CatalogConflictsNameATable {
     when: conflict: CatalogConflict.created
     ensures: conflict.table_id >= 0
+}
+
+rule GlobalMergePoliciesAreNamed {
+    when: policy: GlobalMergePolicy.created
+    ensures: policy.policy != null
 }
 
 rule MergePoliciesNameATable {

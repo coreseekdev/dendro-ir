@@ -69,7 +69,7 @@ pub enum BranchStatement {
     ShowCatalogConflicts,
     ShowCatalogHistory,
     ResolveCatalog {
-        tables: Vec<u32>,
+        tables: Vec<Option<u32>>,
         choice: CatalogResolveChoice,
     },
     SetCatalogConflictPolicy {
@@ -136,7 +136,7 @@ pub struct ConflictRow {
 /// One active catalog conflict, rendered for `SHOW CATALOG CONFLICTS`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CatalogConflictRow {
-    pub table: u32,
+    pub table: Option<u32>,
     pub base: String,
     pub ours: String,
     pub theirs: String,
@@ -543,7 +543,7 @@ pub fn execute(
             graph.commit_catalog_resolutions(
                 &txn,
                 resolutions,
-                format!("resolve catalog tables {tables:?}"),
+                format!("resolve catalog entries {tables:?}"),
             )?;
             Ok(command("RESOLVE CATALOG", tables.len() as u64))
         }
@@ -642,18 +642,22 @@ fn resolve_change(
 }
 
 /// Parse `<id>[,<id>...]` for batch `RESOLVE CATALOG`.
-fn parse_table_list(text: &str) -> Result<Vec<u32>, BranchError> {
+fn parse_table_list(text: &str) -> Result<Vec<Option<u32>>, BranchError> {
     let mut tables = Vec::new();
     for part in text.split(',') {
         let part = part.trim();
         if part.is_empty() {
             return Err(BranchError::Syntax(
-                "RESOLVE CATALOG needs numeric table ids".to_string(),
+                "RESOLVE CATALOG needs table ids or POLICY".to_string(),
             ));
         }
-        tables.push(part.parse::<u32>().map_err(|_| {
-            BranchError::Syntax("RESOLVE CATALOG needs numeric table ids".to_string())
-        })?);
+        if part.eq_ignore_ascii_case("policy") {
+            tables.push(None);
+            continue;
+        }
+        tables.push(Some(part.parse::<u32>().map_err(|_| {
+            BranchError::Syntax("RESOLVE CATALOG needs table ids or POLICY".to_string())
+        })?));
     }
     if tables.is_empty() {
         return Err(BranchError::Syntax(
