@@ -84,10 +84,32 @@ fn scan_spec_carries_snapshot_and_branch() {
 fn legacy_scan_payload_decodes_without_snapshot() {
     let spec = ScanSpec::new(5).with_keys([0]);
     let mut payload = spec.encode();
-    let tail = payload.len() - 5;
+    let tail = payload.len() - 8;
     payload.truncate(tail);
     let decoded = ScanSpec::decode(&payload).unwrap();
     assert_eq!(decoded.as_of, None);
     assert_eq!(decoded.branch, None);
     assert_eq!(decoded.keys, vec![0]);
+}
+
+#[test]
+fn scan_spec_carries_engine_payload() {
+    let spec = ScanSpec::new(9)
+        .with_keys([1])
+        .with_engine(3, [7, 8, 9]);
+    let decoded = ScanSpec::decode(&spec.encode()).unwrap();
+    assert_eq!(decoded.engine, Some(3));
+    assert_eq!(decoded.engine_payload, vec![7, 8, 9]);
+    assert_eq!(decoded, spec);
+}
+
+#[test]
+fn legacy_payload_without_engine_decodes() {
+    let spec = ScanSpec::new(9).with_keys([1]);
+    let mut payload = spec.encode();
+    let tail = payload.len() - 3;
+    payload.truncate(tail);
+    let decoded = ScanSpec::decode(&payload).unwrap();
+    assert_eq!(decoded.engine, None);
+    assert!(decoded.engine_payload.is_empty());
 }

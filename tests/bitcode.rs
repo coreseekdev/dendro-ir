@@ -12,6 +12,7 @@ fn sample_program() -> BitcodeProgram {
         annotations: vec![],
         metadata: None,
         policies: vec![],
+        record_schema: dendro_ir::bitcode::default_record_schema(),
         fragments: vec![
             BitcodeFragment {
                 id: 0,
@@ -212,3 +213,19 @@ fn abbreviations_shrink_the_stream() {
     assert_eq!(decode(&plain).unwrap(), program);
 }
 
+
+#[test]
+fn record_schema_travels_with_the_file() {
+    let program = sample_program();
+    let bytes = encode(&program).unwrap();
+    let decoded = decode(&bytes).unwrap();
+    assert_eq!(decoded.record_schema, dendro_ir::bitcode::default_record_schema());
+
+    let operator_fields = decoded
+        .record_schema
+        .values()
+        .find(|fields| fields.iter().any(|field| field == "opcode"))
+        .expect("operator record schema");
+    assert!(operator_fields.iter().any(|field| field == "payload"));
+    assert!(operator_fields.iter().any(|field| field == "scalars"));
+}

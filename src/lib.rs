@@ -16,6 +16,7 @@ pub mod compat;
 pub mod cost;
 pub mod exchange;
 pub mod exec_plan;
+pub mod flow;
 mod caps_gen;
 pub mod legalize;
 pub mod memo;

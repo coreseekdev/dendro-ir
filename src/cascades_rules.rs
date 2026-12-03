@@ -68,6 +68,22 @@ impl Implement {
     pub fn limit() -> Self {
         Self::new("implement-limit", OpKind::Limit, 0.01, 0.0)
     }
+
+    pub fn semi_join() -> Self {
+        Self::new("implement-semi-join", OpKind::SemiJoin, 1.0, 0.2)
+    }
+
+    pub fn setop() -> Self {
+        Self::new("implement-setop", OpKind::SetOp, 0.8, 0.4)
+    }
+
+    pub fn distinct() -> Self {
+        Self::new("implement-distinct", OpKind::Distinct, 0.4, 0.0)
+    }
+
+    pub fn window() -> Self {
+        Self::new("implement-window", OpKind::Window, 0.6, 0.1)
+    }
 }
 
 impl Implement {
@@ -96,35 +112,64 @@ impl Rule for Implement {
     }
 
     fn apply(&self, memo: &mut Memo, group: GroupId) -> Result<Vec<GroupId>, String> {
-        let logical = memo.group(group).exprs.iter().copied().find(|expr| {
-            let expression = memo.expr(*expr);
-            !expression.physical && expression.op == self.op
-        });
-        let Some(logical) = logical else {
-            return Ok(Vec::new());
-        };
-        let children = memo.expr(logical).children.clone();
-        let cardinality = memo.group(group).logical.cardinality;
-        let rows = self
-            .model
-            .as_ref()
-            .and_then(|model| {
-                memo.expr(logical)
-                    .payload
-                    .get("table")
-                    .and_then(|table| model.table_rows(table))
+        // Every logical expression of this kind gets its own physical
+        // alternative: pruning/limit rules add marked scans to the same group.
+        let logicals: Vec<_> = memo
+            .group(group)
+            .exprs
+            .iter()
+            .copied()
+            .filter(|expr| {
+                let expression = memo.expr(*expr);
+                !expression.physical && expression.op == self.op
             })
-            .or(cardinality)
-            .unwrap_or(1000.0);
-        let cost = match &self.model {
-            Some(model) => self.model_cost(model, rows),
-            None => Cost::new(rows, rows * self.cpu_per_row, rows * self.io_per_row, 0.0),
-        };
-        memo.add_expr(
-            group,
-            MemoExpr::physical(self.op, children.clone(), PhysicalProperties::any(), cost),
-        );
-        Ok(children)
+            .collect();
+        if logicals.is_empty() {
+            return Ok(Vec::new());
+        }
+        let cardinality = memo.group(group).logical.cardinality;
+        let mut discovered = Vec::new();
+        for logical in logicals {
+            let children = memo.expr(logical).children.clone();
+            let payload = memo.expr(logical).payload.clone();
+            let mut rows = self
+                .model
+                .as_ref()
+                .and_then(|model| {
+                    payload
+                        .get("table")
+                        .and_then(|table| model.table_rows(table))
+                })
+                .or(cardinality)
+                .unwrap_or(1000.0);
+            if let Some(limit) = payload.get("limit").and_then(|value| value.parse::<f64>().ok()) {
+                rows = rows.min(limit);
+            }
+            let io_factor = match (payload.get("columns"), payload.get("width")) {
+                (Some(columns), Some(width)) => {
+                    let kept = columns.split(',').filter(|part| !part.is_empty()).count() as f64;
+                    let total = width.parse::<f64>().unwrap_or(1.0).max(1.0);
+                    (kept / total).clamp(0.0, 1.0)
+                }
+                _ => 1.0,
+            };
+            let cost = match &self.model {
+                Some(model) => {
+                    let mut cost = self.model_cost(model, rows);
+                    cost.io *= io_factor;
+                    cost
+                }
+                None => {
+                    Cost::new(rows, rows * self.cpu_per_row, rows * self.io_per_row * io_factor, 0.0)
+                }
+            };
+            memo.add_expr(
+                group,
+                MemoExpr::physical(self.op, children.clone(), PhysicalProperties::any(), cost),
+            );
+            discovered.extend(children);
+        }
+        Ok(discovered)
     }
 }
 
@@ -143,6 +188,113 @@ pub fn default_implementation_rules() -> Cascades {
     ] {
         cascades.add_rule(rule);
     }
+    cascades
+}
+
+/// Push a projection's column list into the scan that feeds it (G8).
+/// Payload convention: `cols` on the project, `width` on the scan.
+pub struct PruneColumns;
+
+impl Rule for PruneColumns {
+    fn name(&self) -> &str {
+        "prune-columns"
+    }
+
+    fn kind(&self) -> RuleKind {
+        RuleKind::Normalize
+    }
+
+    fn apply(&self, memo: &mut Memo, group: GroupId) -> Result<Vec<GroupId>, String> {
+        let project = memo.group(group).exprs.iter().copied().find(|expr| {
+            let expression = memo.expr(*expr);
+            !expression.physical && expression.op == OpKind::Project
+        });
+        let Some(project) = project else {
+            return Ok(Vec::new());
+        };
+        let Some(columns) = memo.expr(project).payload.get("cols").cloned() else {
+            return Ok(Vec::new());
+        };
+        let children = memo.expr(project).children.clone();
+        let Some(&scan_group) = children.first() else {
+            return Ok(Vec::new());
+        };
+        let already = memo.group(scan_group).exprs.iter().any(|expr| {
+            memo.expr(*expr).payload.get("columns") == Some(&columns)
+        });
+        if already {
+            return Ok(Vec::new());
+        }
+        let scan = memo.group(scan_group).exprs.iter().copied().find(|expr| {
+            let expression = memo.expr(*expr);
+            !expression.physical && expression.op == OpKind::Scan
+        });
+        let Some(scan) = scan else {
+            return Ok(Vec::new());
+        };
+        let width = memo
+            .expr(scan)
+            .payload
+            .get("width")
+            .cloned()
+            .unwrap_or_else(|| columns.split(',').filter(|p| !p.is_empty()).count().to_string());
+        let mut pruned = memo.expr(scan).clone();
+        pruned.payload.insert("columns".to_string(), columns);
+        pruned.payload.insert("width".to_string(), width);
+        memo.add_expr(scan_group, pruned);
+        Ok(vec![scan_group])
+    }
+}
+
+/// Push a limit into the scan feeding it (G8 continuation).
+pub struct LimitPushdown;
+
+impl Rule for LimitPushdown {
+    fn name(&self) -> &str {
+        "limit-into-scan"
+    }
+
+    fn kind(&self) -> RuleKind {
+        RuleKind::Normalize
+    }
+
+    fn apply(&self, memo: &mut Memo, group: GroupId) -> Result<Vec<GroupId>, String> {
+        let limit = memo.group(group).exprs.iter().copied().find(|expr| {
+            let expression = memo.expr(*expr);
+            !expression.physical && expression.op == OpKind::Limit
+        });
+        let Some(limit) = limit else {
+            return Ok(Vec::new());
+        };
+        let Some(value) = memo.expr(limit).payload.get("limit").cloned() else {
+            return Ok(Vec::new());
+        };
+        let children = memo.expr(limit).children.clone();
+        let Some(&scan_group) = children.first() else {
+            return Ok(Vec::new());
+        };
+        let scan = memo.group(scan_group).exprs.iter().copied().find(|expr| {
+            let expression = memo.expr(*expr);
+            !expression.physical && expression.op == OpKind::Scan
+        });
+        let Some(scan) = scan else {
+            return Ok(Vec::new());
+        };
+        if memo.expr(scan).payload.get("limit") == Some(&value) {
+            return Ok(Vec::new());
+        }
+        let mut pushed = memo.expr(scan).clone();
+        pushed.payload.insert("limit".to_string(), value);
+        memo.add_expr(scan_group, pushed);
+        Ok(vec![scan_group])
+    }
+}
+
+/// Default rules plus column pruning and limit pushdown.
+pub fn with_pruning() -> Cascades {
+    let mut cascades = default_implementation_rules();
+    cascades.add_rule(PruneColumns);
+    cascades.add_rule(LimitPushdown);
     cascades
 }
 
@@ -312,6 +464,90 @@ impl Rule for IndexScan {
 pub fn with_index_scans() -> Cascades {
     let mut cascades = default_implementation_rules();
     cascades.add_rule(IndexScan::new());
+    cascades
+}
+
+/// One physical join algorithm: same logical join, different cost profile and
+/// a payload marker so the chosen algorithm is visible in the plan.
+pub struct JoinAlgorithm {
+    name: &'static str,
+    algorithm: &'static str,
+    cpu_per_row: f64,
+    io_per_row: f64,
+    model: Option<CostModel>,
+}
+
+impl JoinAlgorithm {
+    pub fn new(name: &'static str, algorithm: &'static str, cpu_per_row: f64, io_per_row: f64) -> Self {
+        Self {
+            name,
+            algorithm,
+            cpu_per_row,
+            io_per_row,
+            model: None,
+        }
+    }
+
+    pub fn hash() -> Self {
+        Self::new("join-hash", "hash", 2.0, 0.5)
+    }
+
+    pub fn merge() -> Self {
+        Self::new("join-merge", "merge", 1.2, 0.3)
+    }
+
+    pub fn nested_loop() -> Self {
+        Self::new("join-nested-loop", "nested_loop", 5.0, 1.0)
+    }
+
+    pub fn with_model(mut self, model: CostModel) -> Self {
+        self.model = Some(model);
+        self
+    }
+}
+
+impl Rule for JoinAlgorithm {
+    fn name(&self) -> &str {
+        self.name
+    }
+
+    fn kind(&self) -> RuleKind {
+        RuleKind::Implement
+    }
+
+    fn apply(&self, memo: &mut Memo, group: GroupId) -> Result<Vec<GroupId>, String> {
+        let logical = memo.group(group).exprs.iter().copied().find(|expr| {
+            let expression = memo.expr(*expr);
+            !expression.physical && expression.op == OpKind::Join
+        });
+        let Some(logical) = logical else {
+            return Ok(Vec::new());
+        };
+        let children = memo.expr(logical).children.clone();
+        let rows = memo.group(group).logical.cardinality.unwrap_or(1000.0);
+        let cost = match &self.model {
+            Some(model) => model.operator_cost(self.cpu_per_row, self.io_per_row, rows),
+            None => Cost::new(rows, rows * self.cpu_per_row, rows * self.io_per_row, 0.0),
+        };
+        memo.add_expr(
+            group,
+            MemoExpr::physical(OpKind::Join, children.clone(), PhysicalProperties::any(), cost)
+                .with_payload("algorithm", self.algorithm),
+        );
+        Ok(children)
+    }
+}
+
+/// Default rules plus join algorithms and the remaining relational operators.
+pub fn with_relational_rules() -> Cascades {
+    let mut cascades = default_implementation_rules();
+    cascades.add_rule(JoinAlgorithm::hash());
+    cascades.add_rule(JoinAlgorithm::merge());
+    cascades.add_rule(JoinAlgorithm::nested_loop());
+    cascades.add_rule(Implement::semi_join());
+    cascades.add_rule(Implement::setop());
+    cascades.add_rule(Implement::distinct());
+    cascades.add_rule(Implement::window());
     cascades
 }
 

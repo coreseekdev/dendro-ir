@@ -13,6 +13,8 @@ pub const MAGIC: [u8; 4] = [0x42, 0x43, 0xC0, 0xDE];
 pub const FORMAT_VERSION: u32 = 0;
 pub const ISA_VERSION: u32 = 0;
 
+use std::collections::BTreeMap;
+
 use crate::scalar::{ArithOp, CompareOp, ScalarProgram, ScalarStep, Value};
 
 const ROOT_BLOCK: u32 = 8;
@@ -24,6 +26,7 @@ const REC_EXCHANGE: u32 = 5;
 const REC_ANNOTATION: u32 = 6;
 const REC_METADATA: u32 = 7;
 const REC_POLICY: u32 = 8;
+const REC_SCHEMA: u32 = 9;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PortRefRecord {
@@ -175,6 +178,9 @@ pub struct BitcodeProgram {
     pub annotations: Vec<BitcodeAnnotation>,
     pub metadata: Option<BitcodeMetadata>,
     pub policies: Vec<BitcodePolicy>,
+    /// Record code -> operand names.  Travels with the file so a reader knows
+    /// what each field means without compiling against this version.
+    pub record_schema: BTreeMap<u32, Vec<String>>,
 }
 
 impl BitcodeProgram {
@@ -188,6 +194,7 @@ impl BitcodeProgram {
             annotations: Vec::new(),
             metadata: None,
             policies: Vec::new(),
+            record_schema: default_record_schema(),
         }
     }
 
@@ -602,6 +609,18 @@ fn encode_with(program: &BitcodeProgram, use_abbrevs: bool) -> Result<Vec<u8>, S
         writer.write_bits(u64::from(byte), 8);
     }
     writer.enter_block(ROOT_BLOCK);
+    let schema = if program.record_schema.is_empty() {
+        default_record_schema()
+    } else {
+        program.record_schema.clone()
+    };
+    for (code, names) in &schema {
+        let mut operands = vec![*code, names.len() as u32];
+        for name in names {
+            encode_string(&mut operands, name);
+        }
+        writer.write_record(REC_SCHEMA, &operands);
+    }
     writer.write_record(REC_HEADER, &[program.format_version, program.isa_version]);
     for scalar in &program.scalar_programs {
         writer.write_record(REC_SCALAR, &encode_scalar_program(scalar));
@@ -702,6 +721,20 @@ pub fn decode(bytes: &[u8]) -> Result<BitcodeProgram, String> {
     let mut current_fragment: Option<BitcodeFragment> = None;
     while let Some((code, operands)) = reader.read_record()? {
         match code {
+            REC_SCHEMA => {
+                let mut cursor = ScalarCursor {
+                    operands: &operands,
+                    index: 0,
+                };
+                let record = cursor.next()?;
+                let count = cursor.next()? as usize;
+                let mut names = Vec::with_capacity(count);
+                for _ in 0..count {
+                    names.push(decode_string(&mut cursor)?);
+                }
+                cursor.finish()?;
+                program.record_schema.insert(record, names);
+            }
             REC_HEADER => {
                 if operands.len() != 2 {
                     return Err("bitcode: malformed header".to_string());
@@ -872,7 +905,11 @@ pub fn decode(bytes: &[u8]) -> Result<BitcodeProgram, String> {
                 });
                 cursor.finish()?;
             }
-            other => return Err(format!("bitcode: unknown record {other}")),
+            other => {
+                // Forward compatibility: a record this version does not know is
+                // skipped, not rejected.  The schema record names its fields.
+                let _ = other;
+            }
         }
     }
     if let Some(fragment) = current_fragment.take() {
@@ -880,6 +917,65 @@ pub fn decode(bytes: &[u8]) -> Result<BitcodeProgram, String> {
     }
     program.validate()?;
     Ok(program)
+}
+
+/// Operand names for every record this version writes.  They are stored in the
+/// file (REC_SCHEMA) so a reader can interpret fields it did not compile against.
+pub fn default_record_schema() -> BTreeMap<u32, Vec<String>> {
+    let mut schema = BTreeMap::new();
+    schema.insert(
+        REC_HEADER,
+        vec!["format_version".to_string(), "isa_version".to_string()],
+    );
+    schema.insert(
+        REC_SCHEMA,
+        vec!["record".to_string(), "fields".to_string()],
+    );
+    schema.insert(
+        REC_FRAGMENT,
+        vec!["fragment".to_string()],
+    );
+    schema.insert(
+        REC_OPERATOR,
+        vec![
+            "fragment".to_string(),
+            "operator".to_string(),
+            "opcode".to_string(),
+            "inputs".to_string(),
+            "outputs".to_string(),
+            "payload".to_string(),
+            "scalars".to_string(),
+        ],
+    );
+    schema.insert(
+        REC_SCALAR,
+        vec!["program".to_string()],
+    );
+    schema.insert(
+        REC_EXCHANGE,
+        vec![
+            "kind".to_string(),
+            "source_fragment".to_string(),
+            "target_fragment".to_string(),
+            "source".to_string(),
+            "target".to_string(),
+            "partition_keys".to_string(),
+        ],
+    );
+    schema.insert(
+        REC_ANNOTATION,
+        vec!["key".to_string(), "value".to_string()],
+    );
+    schema.insert(
+        REC_METADATA,
+        vec![
+            "catalog_version".to_string(),
+            "stats_version".to_string(),
+            "plan_hash".to_string(),
+        ],
+    );
+    schema.insert(REC_POLICY, vec!["policy".to_string()]);
+    schema
 }
 
 const STEP_COLUMN: u32 = 1;

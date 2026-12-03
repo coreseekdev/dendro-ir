@@ -30,6 +30,11 @@ pub struct ScanSpec {
     pub as_of: Option<i64>,
     /// Branch the scan reads, when the table is branch-scoped.
     pub branch: Option<u32>,
+    /// Engine-private codec id (columnar/vector/FTS, ...); `None` is the
+    /// row-oriented default.
+    pub engine: Option<u32>,
+    /// Engine-private payload words, opaque to the generic executor.
+    pub engine_payload: Vec<u32>,
 }
 
 const NO_INDEX: u32 = u32::MAX;
@@ -67,6 +72,12 @@ impl ScanSpec {
         self
     }
 
+    pub fn with_engine(mut self, engine: u32, payload: impl IntoIterator<Item = u32>) -> Self {
+        self.engine = Some(engine);
+        self.engine_payload = payload.into_iter().collect();
+        self
+    }
+
     pub fn encode(&self) -> Vec<u32> {
         let mut out = vec![self.table, self.index.unwrap_or(NO_INDEX)];
         out.push(self.keys.len() as u32);
@@ -87,6 +98,10 @@ impl ScanSpec {
         out.push((self.as_of.unwrap_or(0) as u64 >> 32) as u32);
         out.push(self.branch.map_or(0, |_| 1));
         out.push(self.branch.unwrap_or(0));
+        out.push(self.engine.map_or(0, |_| 1));
+        out.push(self.engine.unwrap_or(0));
+        out.push(self.engine_payload.len() as u32);
+        out.extend(self.engine_payload.iter().copied());
         out
     }
 
@@ -146,6 +161,23 @@ impl ScanSpec {
             }
             cursor += 5;
         }
+        let mut engine = None;
+        let mut engine_payload = Vec::new();
+        if cursor < payload.len() {
+            if cursor + 3 > payload.len() {
+                return Err("payload: scan engine truncated".to_string());
+            }
+            if payload[cursor] != 0 {
+                engine = Some(payload[cursor + 1]);
+            }
+            let len = payload[cursor + 2] as usize;
+            let start = cursor + 3;
+            if start + len > payload.len() {
+                return Err("payload: scan engine payload truncated".to_string());
+            }
+            engine_payload.extend_from_slice(&payload[start..start + len]);
+            cursor = start + len;
+        }
         if cursor != payload.len() {
             return Err("payload: scan spec has trailing words".to_string());
         }
@@ -156,6 +188,8 @@ impl ScanSpec {
             ranges,
             as_of,
             branch,
+            engine,
+            engine_payload,
         })
     }
 }

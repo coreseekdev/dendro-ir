@@ -88,5 +88,22 @@
   Exchange 的网络成本取 `network_per_row`；统计变化会改变计划。`TableStats` 增加
   `ndv` 字段（`#[serde(default)]`，JSON 向后兼容）。测试：`tests/cost_model.rs`（4 例）。
 
+- G6（完成）：`OpKind` 增加 SemiJoin/SetOp/Distinct/Window；`JoinAlgorithm` 提供
+  hash/merge/nested-loop 三种物理选择（payload `algorithm` 可见），`with_relational_rules()`
+  组合 join 算法与其余关系算子。测试：`tests/join_rules.rs`（3 例）。
+- G8（完成）：`PruneColumns` 把 project 的列集写进 scan（`columns`/`width`）并按列占比缩放 IO；
+  `LimitPushdown` 把 limit 写进 scan 并按 min(rows, limit) 估行；`Implement` 改为对同组内每个
+  逻辑变体各生成一个物理替代。测试：`tests/pruning_rules.rs`（2 例）。
+- G9（完成）：`exec_plan::DmlSpec{token, returning}` 编解码进 payload，`Operator::with_dml_spec/
+  `dml_spec`，只对 DML/Sink 生效；bitcode 往返。测试：`tests/dml_spec.rs`（4 例）。
+- G10（完成）：`ScanSpec` 增加 `engine` + `engine_payload`，旧 payload 无该尾部时解码为 None。
+  测试见 `tests/payload.rs`（8 例）。
+- G11（完成）：`tests/golden/sample.hex` 记录编码基线，`tests/golden.rs` 比对并校验可解码；
+  用 `UPDATE_GOLDEN=1` 显式更新。
+- G12（完成）：`src/flow.rs` 由 ExchangeSpec 生成 FlowSpec（Single/Hash/Mirror/PassThrough +
+  Ordered/Unordered），可按 Schedule 解析两端节点；测试：`tests/flow.rs`（4 例）。
+- G7（完成）：bitcode 增加 REC_SCHEMA 记录（record code → 字段名），随文件携带；未知 record
+  改为跳过而非报错，读端可前向兼容。
+
 G1 至此完成：单一 std 源 + 单一解析路径。后续若要彻底删除 legacy 表达式 op，只需等
 `dendro-sql` 的 bridge 停止发射它们。

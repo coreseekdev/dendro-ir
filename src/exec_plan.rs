@@ -185,6 +185,21 @@ impl Operator {
         }
         crate::payload::ScanSpec::decode(&self.payload).map(Some)
     }
+
+    /// Attach a DML token and RETURNING list.
+    pub fn with_dml_spec(mut self, spec: &DmlSpec) -> Self {
+        self.payload = spec.encode();
+        self
+    }
+
+    /// Decode the DML spec when this operator is a DML or sink operator.
+    pub fn dml_spec(&self) -> Result<Option<DmlSpec>, String> {
+        let is_dml = matches!(self.op, ExecOp::Dml(_) | ExecOp::Sink(_));
+        if !is_dml || self.payload.is_empty() {
+            return Ok(None);
+        }
+        DmlSpec::decode(&self.payload).map(Some)
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -557,6 +572,52 @@ impl ExecutionPlan {
             plan_hash: key.hash_hex(),
         });
         Ok(program)
+    }
+}
+
+/// DML statement identity plus the RETURNING column list.  Both are carried in
+/// the operator payload so a cached plan can be re-executed with the same token
+/// and the executor knows which columns to emit.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct DmlSpec {
+    pub token: u32,
+    pub returning: Vec<u32>,
+}
+
+impl DmlSpec {
+    pub fn new(token: u32) -> Self {
+        Self {
+            token,
+            returning: Vec::new(),
+        }
+    }
+
+    pub fn returning(mut self, columns: impl IntoIterator<Item = u32>) -> Self {
+        self.returning = columns.into_iter().collect();
+        self
+    }
+
+    pub fn encode(&self) -> Vec<u32> {
+        let mut out = vec![self.token, self.returning.len() as u32];
+        out.extend(self.returning.iter().copied());
+        out
+    }
+
+    pub fn decode(payload: &[u32]) -> Result<Self, String> {
+        let [token, len, rest @ ..] = payload else {
+            return Err("payload: dml spec truncated".to_string());
+        };
+        let len = *len as usize;
+        if rest.len() < len {
+            return Err("payload: dml returning truncated".to_string());
+        }
+        if rest.len() != len {
+            return Err("payload: dml spec has trailing words".to_string());
+        }
+        Ok(Self {
+            token: *token,
+            returning: rest.to_vec(),
+        })
     }
 }
 
