@@ -162,11 +162,12 @@ entity CatalogConflict {
 
 entity CatalogResolution {
     table_id: Integer
+    action: keep | set | clear
 }
 
 entity CatalogHistoryEntry {
     table_id: Integer?
-    policy: String
+    policy: String?
 }
 
 entity TxnContext {

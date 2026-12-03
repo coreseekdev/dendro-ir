@@ -317,9 +317,16 @@ REOPEN BRANCH <name>
   生成**一个**解决提交（`CatalogResolution`），支持批量；`OURS` 不写变更，
   其余写 `CatalogChange::SetMergePolicy`。
   未决集合由 `CommitGraph::catalog_conflicts(branch)` 沿第一父链回放得到。
-- **审计**：`SHOW CATALOG HISTORY` 按第一父链从旧到新列出每次 catalog 变更
-  （`commit`、`table`（`None` 表示全局冲突策略）、`policy`、`at_ms`），
-  可直接与 `catalog_at_commit`/`AS OF` 对照。
+- **审计**：`SHOW CATALOG HISTORY [SINCE <ms>] [UNTIL <ms>]` 按第一父链从旧到新列出
+  catalog 变更（`commit`、`table`（`None` 表示全局冲突策略）、`policy`
+  （`None` 表示清除）、`at_ms`），可按 epoch 毫秒过滤，直接与
+  `catalog_at_commit`/`AS OF` 对照。
+- **取消设置**：`CLEAR MERGE POLICY <table>` / `CLEAR CATALOG CONFLICT POLICY` 把条目恢复为
+  “从未设置”（`raw = None`），并作为 `ClearMergePolicy`/`ClearCatalogConflictPolicy`
+  变更进入历史；三方合并会把源分支的清除传播到目标分支。
+- **统一解决**：`RESOLVE ALL WITH OURS|THEIRS` 在一个提交里同时清掉所有行冲突与 catalog
+  冲突（行按镜像写 update/insert/delete，catalog 按 `Keep`/`Set`/`Clear`），
+  `affected` 为两者之和。
 - **LAST_WRITER_WINS**：新增第三档策略，按**产生该行变更的提交**的 `(at_ms, commit id)`
   确定性择一（不是按分支 tip，避免策略提交把时间戳带偏），冲突直接转成赢家的
   `Change`、不落冲突表。  时间戳缺失（0）或两侧相同则退化为按 commit id 决胜，
@@ -357,22 +364,20 @@ REOPEN BRANCH <name>
 | RESOLVE | OURS、THEIRS（更新）、THEIRS（删除）、DELETE、行字面量、未知冲突、部分解决 | `resolve_*`、`resolving_one_conflict_leaves_the_others_active` |
 | 按表策略 | 混合 Abort/Record 全量失败、策略切换、分支隔离 | `per_table_policy_mixes_abort_and_record`、`set_merge_policy_parses_and_applies` |
 | LWW | 时间缺失、时间并列、时间优先（id 顺序双向相反）、update vs delete（两向） | `lww_*` 4 例 + `lww_resolves_delete_versus_update` |
-| catalog 合并 | 源侧变更传递、同值收敛、冲突记录 + SHOW + RESOLVE、LWW 自动择新、显式设置策略、ours 保留、不相交并集、安装 base+delta、合并后影响后续 merge、全局冲突策略三方合并（传递/收敛/记录/批量含 POLICY/LWW 择新）、**显式 Abort 三态与可达的 Abort 冲突** | `catalog_*` 20 例 |
+| catalog 合并 | 源侧变更传递、同值收敛、冲突记录 + SHOW + RESOLVE、LWW 自动择新、显式设置策略、ours 保留、不相交并集、安装 base+delta、合并后影响后续 merge、全局冲突策略三方合并（传递/收敛/记录/批量含 POLICY/LWW 择新）、显式 Abort 三态、**CLEAR 取消设置与合并传播、历史时间过滤、RESOLVE ALL 混合批量** | `catalog_*` 26 例 |
 | 持久化 | 策略变更是 catalog 提交、serde 往返、install 幂等 | `merge_policy_is_a_versioned_catalog_commit`、`catalog_snapshot_roundtrips_through_serde`、`installed_base_catalog_composes_with_branch_deltas` |
 
 本轮已补齐（2026-12-03）：LWW 的 insert-vs-insert / insert-vs-delete、
 catalog 级 RESOLVE、解决后再次冲突的序列、多冲突 SHOW 的排序、合并与 AS OF 快照读的组合、
 catalog 冲突在 `Abort` 下的显式中止、批量 `RESOLVE CATALOG`、`SHOW CATALOG HISTORY`。
 
-本轮已补齐（2026-12-03）：显式 Abort 三态存储（unset / explicit abort / record / lww），
-Abort 分支在 catalog 与全局策略冲突下均可达。
+本轮已补齐（2026-12-03）：显式 Abort 三态存储、`CLEAR` 取消设置（含合并传播）、
+`SHOW CATALOG HISTORY` 的 `SINCE`/`UNTIL` 过滤、`RESOLVE ALL` 混合批量解决。
 
 已知未覆盖（非本轮范围）：
 
-- **没有“取消设置”语法**：把显式值恢复成 unset 需要新的 `CLEAR MERGE POLICY`/catalog 变更，
-  目前只能覆盖成另一个显式值；
-- `SHOW CATALOG HISTORY` 只走第一父链，没有按提交区间/时间的过滤参数；
-- 行冲突与 catalog 冲突的混合批量解决（`RESOLVE` 与 `RESOLVE CATALOG` 仍是两条语句）。
+- `RESOLVE ALL` 只支持 `OURS`/`THEIRS`，不支持对多行写同一个行字面量或批量 DELETE；
+- 历史过滤只按 epoch 毫秒，不按提交区间；`SHOW CATALOG HISTORY` 仍只走第一父链。
 
 ## 13. 统计版本 / 统计驱动编码 / 线性 Arrow Window / RANGE 偏移（2026-12-03）
 

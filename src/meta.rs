@@ -571,6 +571,11 @@ impl MergePolicyCatalog {
         self.entries.insert(table, policy);
     }
 
+    /// Remove an explicit entry, restoring the "never set" state.
+    pub fn clear(&mut self, table: u32) {
+        self.entries.remove(&table);
+    }
+
     pub fn get(&self, table: u32) -> MergePolicy {
         self.raw(table).unwrap_or_default()
     }
@@ -587,6 +592,10 @@ impl MergePolicyCatalog {
 
     pub fn set_conflict_policy(&mut self, policy: MergePolicy) {
         self.conflict_policy = Some(policy);
+    }
+
+    pub fn clear_conflict_policy(&mut self) {
+        self.conflict_policy = None;
     }
 
     /// Effective policy (`Abort` when unset).
