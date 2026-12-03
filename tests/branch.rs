@@ -799,3 +799,59 @@ fn set_merge_policy_accepts_lww() {
     );
 }
 
+
+#[test]
+fn lww_falls_back_to_commit_id_when_timestamps_are_missing_or_tied() {
+    // With no timestamp (0) or identical timestamps, LAST_WRITER_WINS must
+    // still be deterministic: the larger commit id wins.  Run both cases so
+    // the degradation is covered explicitly.
+    for at_ms in [0u64, 100u64] {
+        let mut graph = CommitGraph::new();
+        let mut session = session("main");
+        execute(&mut graph, &mut session, &parse_ok("CREATE BRANCH feature")).unwrap();
+        let root = graph.head("main").unwrap();
+        let main_commit = graph
+            .commit_changes_on_at(
+                "main",
+                vec![root],
+                "main side",
+                vec![Change::update(1, 1, vec![Value::Int(0)], vec![Value::Int(1)])],
+                at_ms,
+            )
+            .unwrap();
+        let feature_commit = graph
+            .commit_changes_on_at(
+                "feature",
+                vec![root],
+                "feature side",
+                vec![Change::update(1, 1, vec![Value::Int(0)], vec![Value::Int(2)])],
+                at_ms,
+            )
+            .unwrap();
+        assert_eq!(
+            graph.commit(main_commit).unwrap().at_ms,
+            at_ms,
+            "precondition: timestamps are missing or tied"
+        );
+        graph
+            .set_merge_policy("feature", 1, MergePolicy::LastWriterWins)
+            .unwrap();
+
+        execute(&mut graph, &mut session, &parse_ok("MERGE BRANCH main INTO feature")).unwrap();
+        assert!(graph.conflicts("feature").is_empty());
+
+        let expected = if feature_commit > main_commit { 2 } else { 1 };
+        let head = graph.head("feature").unwrap();
+        assert_eq!(
+            graph.row_at(head, 1, 1),
+            Some(vec![Value::Int(expected)]),
+            "at_ms={at_ms}: the larger commit id must win"
+        );
+        assert_eq!(
+            graph.merge_policy("feature", 1),
+            MergePolicy::LastWriterWins,
+            "policy is still the one configured"
+        );
+    }
+}
+

@@ -303,7 +303,9 @@ REOPEN BRANCH <name>
   进入目标分支，并在后续 `catalog_at` 中生效。
 - **LAST_WRITER_WINS**：新增第三档策略，按**产生该行变更的提交**的 `(at_ms, commit id)`
   确定性择一（不是按分支 tip，避免策略提交把时间戳带偏），冲突直接转成赢家的
-  `Change`、不落冲突表。它是有意的丢写语义，只应在可接受覆盖的表上显式开启。
+  `Change`、不落冲突表。时间戳缺失（0）或两侧相同则退化为按 commit id 决胜，
+  这一点有显式测试（0 与相同时间戳两种输入）。它是有意的丢写语义，
+  只应在可接受覆盖的表上显式开启。
 - **落表**：`BranchStatement::Merge` 改走 `CommitGraph::merge_write_policy`——`Record` 表的冲突
   写进合并提交的 `conflicts` 字段；冲突键保留目标分支（ours）的行，非冲突键正常应用。
   合并提交 + 冲突列表就是“冲突表”的版本化来源，不需要额外物理表。
