@@ -195,7 +195,7 @@ H1–H6 的“契约层”已完成（见各阶段状态段）；下面把仍然
 - 补 `std.function/case/in_list/between/like` 的降界与 verifier 类型规则；
 - DML 计划的 bitcode 往返与文本形式往返。
 
-验收：`tests/lower_dml.rs`（合法/非法 DML、returning、往返）；`tests/scalar_ops.rs`
+验收：`tests/lower_dml.rs`（合法/非法 DML、returning、往返）；`tests/lower_scalar_ops.rs`
 （每个标量算子的类型与执行）。
 
 状态（2026-12-03，大部分完成）：Insert/Update/Delete 已按 `std` 操作数降为
@@ -250,7 +250,7 @@ ddl_commit 2 例、index_build 3 例。
 - watermark 接入 VM/FlowRunner，迟到数据按 `StreamingSpec` 丢弃或侧输出；
 - state TTL 与 `StateStore` checkpoint/restore 的执行路径。
 
-验收：`tests/streaming_exec.rs`（跨批 frame、retraction、watermark、恢复）。
+验收：`tests/streaming_state.rs`（跨批 frame、retraction、watermark、恢复）。
 
 状态（2026-12-03，完成）：`StreamingRanking::from_spec` 直接采用 `StreamingSpec`
 的 lag，`push_with_side_output` 把迟到时间戳交给宿主的侧输出；`FrameState` 跨批
