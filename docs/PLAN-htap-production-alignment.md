@@ -295,6 +295,11 @@ catalog 冲突记录、批量逐条选择、历史提交区间、跨分支 resol
 
 验收：`tests/optimizer.rs`（计划形状、成本选择、属性满足）。
 
+状态（2026-12-03，已有基础）：`cascades_rules` 已提供 `IndexScan`（selectivity 驱动）、
+join 结合/交换与物理算法选择、属性 enforcement，`cost.rs` 有 index/join/exchange/sort
+成本；`tests/cascades_rules.rs` 覆盖。剩余：统计驱动（直方图/NDV）成本校准的
+显式用例、plan cache 与 `stats_version` 的联动集成测试。
+
 ### 阶段依赖
 
 ```text
