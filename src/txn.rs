@@ -16,6 +16,8 @@ use std::collections::BTreeMap;
 use crate::plan_key::fnv1a64;
 use crate::scalar::Value;
 
+pub use crate::meta::{MergePolicy, MergePolicyCatalog};
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct CommitId(pub u64);
 
@@ -38,6 +40,14 @@ pub struct Commit {
     pub conflicts: Vec<MergeConflict>,
     /// Conflicts this commit resolved.
     pub resolutions: Vec<Resolution>,
+    /// Catalog changes (currently merge policies) carried by this commit.
+    pub catalog: Vec<CatalogChange>,
+}
+
+/// A catalog-level change carried by a commit.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CatalogChange {
+    SetMergePolicy { table: u32, policy: MergePolicy },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -203,16 +213,6 @@ impl std::fmt::Display for TxnError {
 
 impl std::error::Error for TxnError {}
 
-/// How a merge treats conflicting rows of one table.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum MergePolicy {
-    /// Default: any conflict on this table aborts the whole merge.
-    #[default]
-    Abort,
-    /// Keep the target branch's row and record the conflict for `RESOLVE`.
-    Record,
-}
-
 /// A conflict resolution recorded on a commit.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Resolution {
@@ -314,8 +314,8 @@ fn same_effect(left: &Change, right: &Change) -> bool {
 pub struct CommitGraph {
     commits: BTreeMap<CommitId, Commit>,
     branches: BTreeMap<String, CommitId>,
-    /// Per-table merge policy; tables without an entry default to `Abort`.
-    policies: BTreeMap<u32, MergePolicy>,
+    /// Catalog state loaded from storage; branch commits carry deltas on top.
+    base_catalog: MergePolicyCatalog,
 }
 
 impl CommitGraph {
@@ -335,17 +335,80 @@ impl CommitGraph {
         self.branches.keys().map(String::as_str).collect()
     }
 
-    /// Set how merges treat conflicts on `table`.
-    pub fn set_merge_policy(&mut self, table: u32, policy: MergePolicy) {
-        self.policies.insert(table, policy);
+    /// Record a merge-policy change as a commit on `branch` (the catalog entry
+    /// is versioned and auditable like any other commit).
+    pub fn set_merge_policy(
+        &mut self,
+        branch: &str,
+        table: u32,
+        policy: MergePolicy,
+    ) -> Result<CommitId, TxnError> {
+        let head = self
+            .head(branch)
+            .ok_or_else(|| TxnError::UnknownBranch(branch.to_string()))?;
+        let message = format!("set merge policy table {table} {policy:?}");
+        self.new_commit_full(
+            vec![head],
+            branch,
+            &message,
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            vec![CatalogChange::SetMergePolicy { table, policy }],
+            0,
+        )
     }
 
-    pub fn merge_policy(&self, table: u32) -> MergePolicy {
-        self.policies.get(&table).copied().unwrap_or_default()
+    /// Effective merge policy at the branch head.
+    pub fn merge_policy(&self, branch: &str, table: u32) -> MergePolicy {
+        self.catalog_at(branch).get(table)
     }
 
-    pub fn merge_policies(&self) -> &BTreeMap<u32, MergePolicy> {
-        &self.policies
+    /// Catalog snapshot at a branch head: the installed base catalog plus every
+    /// catalog change on the branch's first-parent chain.
+    pub fn catalog_at(&self, branch: &str) -> MergePolicyCatalog {
+        let mut catalog = self.base_catalog.clone();
+        let Some(head) = self.head(branch) else {
+            return catalog;
+        };
+        for id in self.first_parent_history(head) {
+            let Some(commit) = self.commits.get(&id) else {
+                continue;
+            };
+            for change in &commit.catalog {
+                let CatalogChange::SetMergePolicy { table, policy } = change;
+                catalog.set(*table, *policy);
+            }
+        }
+        catalog
+    }
+
+    /// Install a catalog loaded from storage.  Branch commits apply on top, so
+    /// calling this with the latest snapshot is idempotent.
+    pub fn install_catalog(&mut self, catalog: MergePolicyCatalog) {
+        self.base_catalog = catalog;
+    }
+
+    pub fn base_catalog(&self) -> &MergePolicyCatalog {
+        &self.base_catalog
+    }
+
+    fn first_parent_history(&self, head: CommitId) -> Vec<CommitId> {
+        let mut chain = Vec::new();
+        let mut seen = std::collections::BTreeSet::new();
+        let mut current = Some(head);
+        while let Some(id) = current {
+            if !seen.insert(id) {
+                break;
+            }
+            chain.push(id);
+            current = self
+                .commits
+                .get(&id)
+                .and_then(|commit| commit.parents.first().copied());
+        }
+        chain.reverse();
+        chain
     }
 
     /// Create a branch pointing at `from` (or at nothing for a new root).
@@ -420,7 +483,16 @@ impl CommitGraph {
         changes: Vec<Change>,
         at_ms: u64,
     ) -> Result<CommitId, TxnError> {
-        self.new_commit_full(parents, branch, message, changes, Vec::new(), Vec::new(), at_ms)
+        self.new_commit_full(
+            parents,
+            branch,
+            message,
+            changes,
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            at_ms,
+        )
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -432,6 +504,7 @@ impl CommitGraph {
         changes: Vec<Change>,
         conflicts: Vec<MergeConflict>,
         resolutions: Vec<Resolution>,
+        catalog: Vec<CatalogChange>,
         at_ms: u64,
     ) -> Result<CommitId, TxnError> {
         if !parents.is_empty() {
@@ -463,6 +536,7 @@ impl CommitGraph {
             changes,
             conflicts,
             resolutions,
+            catalog,
         };
         self.commits.insert(id, commit);
         self.branches.insert(branch.to_string(), id);
@@ -729,7 +803,7 @@ impl CommitGraph {
             && merged
                 .conflicts
                 .iter()
-                .any(|conflict| self.merge_policy(conflict.table) == MergePolicy::Abort)
+                .any(|conflict| self.merge_policy(&txn.branch, conflict.table) == MergePolicy::Abort)
         {
             return Err(TxnError::Conflicts(merged.conflicts));
         }
@@ -741,6 +815,7 @@ impl CommitGraph {
             &message.into(),
             merged.changes.clone(),
             conflicts.clone(),
+            Vec::new(),
             Vec::new(),
             0,
         )?;
@@ -780,6 +855,7 @@ impl CommitGraph {
             changes,
             Vec::new(),
             vec![Resolution { table, key }],
+            Vec::new(),
             0,
         )
     }
@@ -790,19 +866,8 @@ impl CommitGraph {
         let Some(head) = self.branches.get(branch).copied() else {
             return Vec::new();
         };
-        let mut chain = Vec::new();
-        let mut seen = std::collections::BTreeSet::new();
-        let mut current = Some(head);
-        while let Some(id) = current {
-            if !seen.insert(id) {
-                break;
-            }
-            chain.push(id);
-            current = self.commits.get(&id).and_then(|commit| commit.parents.first().copied());
-        }
-        chain.reverse();
         let mut active: BTreeMap<(u32, i64), MergeConflict> = BTreeMap::new();
-        for id in chain {
+        for id in self.first_parent_history(head) {
             let Some(commit) = self.commits.get(&id) else {
                 continue;
             };

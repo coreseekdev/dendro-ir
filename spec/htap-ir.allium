@@ -113,6 +113,7 @@ entity Commit {
     branch: String
     parents: List<Commit>
     changes: List<Change>
+    catalog: List<TableMergePolicy>
     message: String
 }
 

@@ -418,7 +418,8 @@ pub fn execute(
             }
         }
         BranchStatement::SetMergePolicy { table, policy } => {
-            graph.set_merge_policy(*table, *policy);
+            let branch = session.branch().to_string();
+            graph.set_merge_policy(&branch, *table, *policy)?;
             Ok(command(format!("SET MERGE POLICY {table} {policy:?}"), 1))
         }
         BranchStatement::ShowConflicts => {

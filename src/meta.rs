@@ -525,6 +525,57 @@ impl TableStats {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Merge policy catalog
+// ---------------------------------------------------------------------------
+
+/// How a merge treats conflicting rows of one table.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MergePolicy {
+    /// Default: any conflict on this table aborts the whole merge.
+    #[default]
+    Abort,
+    /// Keep the target branch's row and record the conflict for `RESOLVE`.
+    Record,
+}
+
+/// Persisted per-table merge policy.  An engine stores this alongside the rest
+/// of the catalog (the type is serde-serializable); a branch's commits carry
+/// `SET MERGE POLICY` deltas, so the snapshot can be rebuilt with
+/// `CommitGraph::catalog_at`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MergePolicyCatalog {
+    #[serde(default)]
+    entries: BTreeMap<u32, MergePolicy>,
+}
+
+impl MergePolicyCatalog {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn set(&mut self, table: u32, policy: MergePolicy) {
+        self.entries.insert(table, policy);
+    }
+
+    pub fn get(&self, table: u32) -> MergePolicy {
+        self.entries.get(&table).copied().unwrap_or_default()
+    }
+
+    pub fn entries(&self) -> &BTreeMap<u32, MergePolicy> {
+        &self.entries
+    }
+
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+}
+
 /// Table statistics plus a monotonic version.
 ///
 /// `ANALYZE` (or any engine-side refresh) writes through [`Self::upsert`], which

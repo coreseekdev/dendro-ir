@@ -285,12 +285,18 @@ REOPEN BRANCH <name>
 
 ### 12.4 冲突表、RESOLVE 与按表策略（2026-12-03）
 
-- **策略开关**：`CommitGraph::set_merge_policy(table, MergePolicy)`，策略
-  `Abort`（默认，冲突即整体失败）或 `Record`（落冲突表）。SQL 面：
-  `SET MERGE POLICY <table> ABORT|RECORD`。`merge_write_policy` 按表判定；
+- **策略开关**：`meta::MergePolicy`（`Abort` 默认 / `Record`），按表存放在
+  `meta::MergePolicyCatalog`（serde 可序列化，随 catalog 持久化）。SQL 面：
+  `SET MERGE POLICY <table> ABORT|RECORD` 生成一个 catalog 变更提交（`CatalogChange::SetMergePolicy`），
+  策略本身有版本、可审计。`merge_write_policy` 按**目标分支** head 处生效的策略判定；
   只要有一个 `Abort` 表的冲突，整个 merge 失败（不会部分落表）。
   `merge_write_recorded` 保留为“无视策略、全部记录”的显式入口，
   `merge_write_checked` 保留为“无视策略、全部拒绝”的入口。
+- **持久化与恢复**：`CommitGraph::catalog_at(branch)` = 已安装的 base catalog +
+  该分支第一父链上的 catalog 变更，即引擎应持久化的快照；`install_catalog(snapshot)`
+  在启动时装载，分支提交再叠加（重复安装幂等）。策略按分支生效：
+  在 feature 上 `SET MERGE POLICY` 不影响 main。源分支的策略变更不会随 merge 自动带入，
+  需要目标分支显式设置（catalog 合并策略留待后续）。
 - **落表**：`BranchStatement::Merge` 改走 `CommitGraph::merge_write_policy`——`Record` 表的冲突
   写进合并提交的 `conflicts` 字段；冲突键保留目标分支（ours）的行，非冲突键正常应用。
   合并提交 + 冲突列表就是“冲突表”的版本化来源，不需要额外物理表。
