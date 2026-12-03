@@ -124,6 +124,41 @@ fn commit_applies_writes_at_the_new_commit_timestamp() {
 }
 
 #[test]
+fn a_committed_transaction_becomes_a_branch_patch() {
+    use dendro_ir::mvcc::commit_to_graph;
+    use dendro_ir::txn::{ChangeOp, CommitGraph};
+
+    let mut storage = fixture();
+    storage.insert(1, 2, 5, vec![Value::Int(2)]);
+    storage.insert(1, 3, 5, vec![Value::Int(3)]);
+    let mut graph = CommitGraph::new();
+    let root = graph.create_branch("main", None).unwrap();
+
+    let mut txn = txn(IsolationLevel::Snapshot, 5);
+    txn.write(1, 1, vec![Value::Int(11)]);
+    txn.write(1, 4, vec![Value::Int(44)]);
+    txn.delete(1, 3);
+    txn.commit(&mut storage, 6).expect("commit");
+
+    let commit = commit_to_graph(
+        &mut graph,
+        "main",
+        vec![root],
+        "mvcc patch",
+        &txn,
+        &storage,
+        6,
+    )
+    .expect("graph commit");
+    assert_eq!(graph.head("main"), Some(commit));
+    let changes = graph.changes_of(commit);
+    assert_eq!(changes.len(), 3);
+    assert!(changes.iter().any(|change| change.op == ChangeOp::Update && change.key == 1));
+    assert!(changes.iter().any(|change| change.op == ChangeOp::Insert && change.key == 4));
+    assert!(changes.iter().any(|change| change.op == ChangeOp::Delete && change.key == 3));
+}
+
+#[test]
 fn gc_keeps_the_base_version_at_the_safe_point() {
     let mut store = MemoryStorage::new(0);
     store.insert(1, 1, 5, vec![Value::Int(1)]);

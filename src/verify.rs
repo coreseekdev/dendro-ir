@@ -339,14 +339,37 @@ fn check_function(
 }
 
 fn sql_type_matches(ir: &Type, sql: &SqlType) -> bool {
+    let Some(actual) = ir_type(ir) else {
+        return false;
+    };
     matches!(
-        (ir, sql),
-        (Type::I64, SqlType::Int { bits: 64, .. })
-            | (Type::I32, SqlType::Int { bits: 32, .. })
-            | (Type::Bool, SqlType::Bool)
-            | (Type::Text, SqlType::Text { .. })
-            | (Type::Decimal { .. }, SqlType::Decimal { .. })
+        crate::typesys::cast(&actual, sql),
+        crate::typesys::CastKind::Exact | crate::typesys::CastKind::Implicit
     )
+}
+
+/// Map the logical IR type onto the SQL type lattice used by the type system.
+fn ir_type(ir: &Type) -> Option<SqlType> {
+    match ir {
+        Type::I64 => Some(SqlType::Int {
+            bits: 64,
+            signed: true,
+        }),
+        Type::I32 => Some(SqlType::Int {
+            bits: 32,
+            signed: true,
+        }),
+        Type::Bool => Some(SqlType::Bool),
+        Type::Text => Some(SqlType::Text {
+            max: None,
+            padded: false,
+        }),
+        Type::Decimal { precision, scale } => Some(SqlType::Decimal {
+            p: *precision,
+            s: *scale,
+        }),
+        _ => None,
+    }
 }
 
 /// Column/argument type rules for aggregate and window calls (H1).

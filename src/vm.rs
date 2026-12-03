@@ -109,6 +109,32 @@ impl Chunk {
         Chunk::new(columns)
     }
 
+    /// Apply column masks to this chunk (sink-side enforcement).
+    pub fn mask(
+        &self,
+        masks: &[crate::security::ColumnMask],
+        roles: &[String],
+    ) -> Self {
+        let columns = self
+            .columns
+            .iter()
+            .enumerate()
+            .map(|(index, column)| {
+                match masks
+                    .iter()
+                    .find(|mask| mask.column as usize == index && mask.applies_to(roles))
+                {
+                    Some(mask) => column.iter().map(|value| mask.mask(value)).collect(),
+                    None => column.clone(),
+                }
+            })
+            .collect();
+        Self {
+            columns,
+            len: self.len,
+        }
+    }
+
     pub fn limit(&self, limit: usize) -> Result<Self, VmError> {
         if limit >= self.len {
             return Ok(self.clone());
@@ -169,6 +195,33 @@ impl<'a> DmlSink<'a> {
             .validate_rows(&self.rows, self.validator)
             .map_err(|error| format!("dml: {error}"))?;
         Ok(rows)
+    }
+}
+
+/// Sink adapter that applies column masks before forwarding to another sink.
+pub struct MaskedSink<'a, S: Sink> {
+    inner: &'a mut S,
+    masks: &'a [crate::security::ColumnMask],
+    roles: &'a [String],
+}
+
+impl<'a, S: Sink> MaskedSink<'a, S> {
+    pub fn new(
+        inner: &'a mut S,
+        masks: &'a [crate::security::ColumnMask],
+        roles: &'a [String],
+    ) -> Self {
+        Self {
+            inner,
+            masks,
+            roles,
+        }
+    }
+}
+
+impl<S: Sink> Sink for MaskedSink<'_, S> {
+    fn push(&mut self, chunk: Chunk) -> Result<FlowControl, VmError> {
+        self.inner.push(chunk.mask(self.masks, self.roles))
     }
 }
 

@@ -2,6 +2,7 @@
 
 use dendro_ir::exec_plan::{ExecOp, ExecutionPlan, Fragment, FragmentId, PortRef, SinkKind, SourceKind};
 use dendro_ir::observe::ExecutionProfile;
+use dendro_ir::telemetry::{Metrics, Trace};
 use dendro_ir::scalar::Value;
 use dendro_ir::vm::{Chunk, ChunkSource, FlowControl, Runtime, Sink, Vm, VmError};
 
@@ -87,6 +88,13 @@ fn profile_reflects_real_per_operator_execution() {
         profile.total_elapsed_us(),
         stats.operator_elapsed_us.iter().map(|(_, us)| us).sum::<u64>()
     );
+    let mut metrics = Metrics::default();
+    let mut trace = Trace::default();
+    profile.export(&mut metrics, &mut trace);
+    assert_eq!(metrics.latest("elapsed_us"), Some(profile.total_elapsed_us() as f64));
+    assert_eq!(metrics.counter_sum("rows"), stats.rows as f64);
+    assert_eq!(trace.children(0).count(), profile.operators.len());
+
     let rendered = profile.render();
     assert!(rendered.contains("trace trace-42"), "{rendered}");
     assert!(rendered.contains("plan "), "{rendered}");

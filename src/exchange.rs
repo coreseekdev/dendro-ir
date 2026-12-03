@@ -123,7 +123,7 @@ pub struct ExchangeCheckpoint {
 
 pub struct ExchangeClient<T> {
     transport: T,
-    max_attempts: usize,
+    retry: crate::fault::RetryPolicy,
     cancelled: bool,
     max_in_flight: Option<usize>,
     in_flight: usize,
@@ -134,7 +134,7 @@ impl<T: ExchangeTransport> ExchangeClient<T> {
     pub fn new(transport: T, max_attempts: usize) -> Self {
         Self {
             transport,
-            max_attempts: max_attempts.max(1),
+            retry: crate::fault::RetryPolicy::new(max_attempts as u32, 0),
             cancelled: false,
             max_in_flight: None,
             in_flight: 0,
@@ -157,6 +157,12 @@ impl<T: ExchangeTransport> ExchangeClient<T> {
 
     /// Cap outstanding (sent but not yet received) chunks.  A send beyond the
     /// cap fails immediately with a backpressure error instead of queueing.
+    /// Reuse the distributed retry contract for transport attempts.
+    pub fn with_retry_policy(mut self, policy: crate::fault::RetryPolicy) -> Self {
+        self.retry = policy;
+        self
+    }
+
     pub fn with_max_in_flight(mut self, limit: usize) -> Self {
         self.max_in_flight = Some(limit.max(1));
         self
@@ -187,7 +193,7 @@ impl<T: ExchangeTransport> ExchangeClient<T> {
             }
         }
         let mut last = None;
-        for _ in 0..self.max_attempts {
+        for _ in 0..self.retry.max_attempts {
             match self.transport.send(key, chunk) {
                 Ok(bytes) => {
                     self.in_flight += 1;
@@ -205,7 +211,7 @@ impl<T: ExchangeTransport> ExchangeClient<T> {
             return Err("exchange: cancelled".to_string());
         }
         let mut last = None;
-        for _ in 0..self.max_attempts {
+        for _ in 0..self.retry.max_attempts {
             match self.transport.recv(key) {
                 Ok(chunk) => {
                     if chunk.is_some() {

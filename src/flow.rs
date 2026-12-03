@@ -124,6 +124,7 @@ pub struct FlowRunner {
     queues: BTreeMap<FlowKey, VecDeque<Vec<ArrowChunk>>>,
     epoch: u64,
     completed: BTreeSet<FragmentId>,
+    retry: Option<crate::fault::RetryPolicy>,
 }
 
 impl FlowRunner {
@@ -133,6 +134,16 @@ impl FlowRunner {
 
     pub fn epoch(&self) -> u64 {
         self.epoch
+    }
+
+    /// Retry a failed fragment execution using the shared fault contract.
+    pub fn with_retry(mut self, policy: crate::fault::RetryPolicy) -> Self {
+        self.retry = Some(policy);
+        self
+    }
+
+    fn attempts(&self) -> u32 {
+        self.retry.map_or(1, |policy| policy.max_attempts)
     }
 
     /// Resume after an interruption: fragments already completed are skipped.
@@ -178,7 +189,21 @@ impl FlowRunner {
                 continue;
             }
             let inputs = self.take_inputs(fragment);
-            let output = execute(fragment, inputs)?;
+            let mut output = Vec::new();
+            let mut last_error = None;
+            for _ in 0..self.attempts() {
+                match execute(fragment, inputs.clone()) {
+                    Ok(chunks) => {
+                        output = chunks;
+                        last_error = None;
+                        break;
+                    }
+                    Err(error) => last_error = Some(error),
+                }
+            }
+            if let Some(error) = last_error {
+                return Err(error);
+            }
             let outgoing: Vec<&FlowSpec> = flows
                 .iter()
                 .filter(|flow| flow.source_fragment == fragment)
@@ -222,12 +247,22 @@ impl FlowRunner {
                 .and_then(|schedule| schedule.degree(fragment))
                 .unwrap_or(1) as usize;
             let morsels = split_morsels(&inputs, degree)?;
+            let attempts = self.attempts();
             let results = std::thread::scope(|scope| {
                 let mut handles = Vec::with_capacity(morsels.len());
                 for morsel in &morsels {
                     let execute = &execute;
                     let morsel = morsel.clone();
-                    handles.push(scope.spawn(move || execute(fragment, morsel)));
+                    handles.push(scope.spawn(move || {
+                        let mut last = None;
+                        for _ in 0..attempts {
+                            match execute(fragment, morsel.clone()) {
+                                Ok(chunks) => return Ok(chunks),
+                                Err(error) => last = Some(error),
+                            }
+                        }
+                        Err(last.unwrap_or_else(|| "flow: fragment failed".to_string()))
+                    }));
                 }
                 let mut results = Vec::with_capacity(handles.len());
                 for handle in handles {

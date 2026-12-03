@@ -4,6 +4,7 @@ use dendro_ir::scalar::Value;
 use dendro_ir::security::{
     AuditEvent, AuditLog, ColumnMask, MaskStrategy, QuotaError, QuotaUsage, TenantQuota,
 };
+use dendro_ir::vm::{Chunk, FlowControl, MaskedSink, Sink, VmError};
 
 #[test]
 fn masks_transform_values_and_skip_exempt_roles() {
@@ -27,6 +28,49 @@ fn masks_transform_values_and_skip_exempt_roles() {
     let admin = ColumnMask::new(3, MaskStrategy::Null).exempt(["admin"]);
     assert!(!admin.applies_to(&["analyst".to_string(), "admin".to_string()]));
     assert!(admin.applies_to(&["analyst".to_string()]));
+}
+
+struct Collect(Vec<Chunk>);
+
+impl Sink for Collect {
+    fn push(&mut self, chunk: Chunk) -> Result<FlowControl, VmError> {
+        self.0.push(chunk);
+        Ok(FlowControl::Continue)
+    }
+}
+
+#[test]
+fn masked_sink_enforces_masks_during_execution() {
+    let chunk = Chunk::new(vec![
+        vec![Value::Int(1), Value::Int(2)],
+        vec![Value::Text("alice".into()), Value::Text("bob".into())],
+    ])
+    .unwrap();
+    let masks = [ColumnMask::new(1, MaskStrategy::Redact)];
+    let roles = vec!["analyst".to_string()];
+    let mut collect = Collect(Vec::new());
+    {
+        let mut sink = MaskedSink::new(&mut collect, &masks, &roles);
+        sink.push(chunk.clone()).unwrap();
+    }
+    let masked = &collect.0[0];
+    assert_eq!(masked.column(0).unwrap(), &[Value::Int(1), Value::Int(2)]);
+    assert_eq!(
+        masked.column(1).unwrap(),
+        &[Value::Text("***".into()), Value::Text("***".into())]
+    );
+
+    let exempt = [ColumnMask::new(1, MaskStrategy::Redact).exempt(["admin"])];
+    let admin = vec!["admin".to_string()];
+    let mut collect = Collect(Vec::new());
+    {
+        let mut sink = MaskedSink::new(&mut collect, &exempt, &admin);
+        sink.push(chunk).unwrap();
+    }
+    assert_eq!(
+        collect.0[0].column(1).unwrap(),
+        &[Value::Text("alice".into()), Value::Text("bob".into())]
+    );
 }
 
 #[test]

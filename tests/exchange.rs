@@ -1,4 +1,5 @@
 use dendro_ir::arrow_chunk::ArrowChunk;
+use dendro_ir::fault::RetryPolicy;
 use dendro_ir::exchange::{
     ExchangeClient, ExchangeHub, ExchangeKey, ExchangeTransport, TcpExchangeServer,
     TcpExchangeTransport,
@@ -98,6 +99,31 @@ fn client_retries_and_cancels() {
     client.cancel();
     assert!(client.is_cancelled());
     assert!(client.send(hub_key, &arrow).is_err());
+}
+
+#[test]
+fn client_honors_the_shared_retry_policy() {
+    let arrow = ArrowChunk::from_value_chunk(&chunk(7)).unwrap();
+    let mut too_few = ExchangeClient::new(
+        FlakyTransport {
+            hub: ExchangeHub::new(),
+            failures: 2,
+        },
+        1,
+    )
+    .with_retry_policy(RetryPolicy::new(2, 0));
+    let error = too_few.send(key(), &arrow).expect_err("budget exhausted");
+    assert!(error.contains("transient"), "{error}");
+
+    let mut enough = ExchangeClient::new(
+        FlakyTransport {
+            hub: ExchangeHub::new(),
+            failures: 2,
+        },
+        1,
+    )
+    .with_retry_policy(RetryPolicy::new(3, 0));
+    assert!(enough.send(key(), &arrow).is_ok());
 }
 
 #[test]

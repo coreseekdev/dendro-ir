@@ -45,13 +45,18 @@ impl ExecutionProfile {
                 bytes: 0,
             }]
         } else {
+            let last = stats.operator_elapsed_us.len().saturating_sub(1);
             stats
                 .operator_elapsed_us
                 .iter()
-                .map(|(operator, elapsed_us)| OperatorStats {
+                .enumerate()
+                .map(|(index, (operator, elapsed_us))| OperatorStats {
                     fragment: 0,
                     operator: *operator,
-                    rows: 0,
+                    // The VM counts rows for the run, not per operator; attach
+                    // the total to the last (sink-adjacent) operator so the
+                    // profile still sums to the real row count.
+                    rows: if index == last { stats.rows as u64 } else { 0 },
                     elapsed_us: *elapsed_us,
                     bytes: 0,
                 })
@@ -61,6 +66,65 @@ impl ExecutionProfile {
             operators,
             plan_hash: None,
             trace_id: None,
+        }
+    }
+
+    /// Export a finished profile to the telemetry contract: one metric per
+    /// operator and a span tree rooted at the execution.
+    pub fn export(
+        &self,
+        metrics: &mut crate::telemetry::Metrics,
+        trace: &mut crate::telemetry::Trace,
+    ) {
+        use crate::telemetry::{MetricKind, Span};
+
+        metrics.record(
+            "rows",
+            MetricKind::Counter,
+            self.total_rows() as f64,
+            Vec::<(String, String)>::new(),
+        );
+        metrics.record(
+            "elapsed_us",
+            MetricKind::Gauge,
+            self.total_elapsed_us() as f64,
+            Vec::<(String, String)>::new(),
+        );
+        for stats in &self.operators {
+            let labels = [
+                ("operator", stats.operator.to_string()),
+                ("fragment", stats.fragment.to_string()),
+            ];
+            metrics.record(
+                "operator_elapsed_us",
+                MetricKind::Histogram,
+                stats.elapsed_us as f64,
+                labels.clone(),
+            );
+            metrics.record(
+                "operator_rows",
+                MetricKind::Counter,
+                stats.rows as f64,
+                labels,
+            );
+        }
+        if let Some(trace_id) = &self.trace_id {
+            trace.push(Span {
+                trace_id: trace_id.clone(),
+                span_id: 0,
+                parent: None,
+                name: "execution".to_string(),
+                elapsed_us: self.total_elapsed_us(),
+            });
+            for stats in &self.operators {
+                trace.push(Span {
+                    trace_id: trace_id.clone(),
+                    span_id: stats.operator as u64 + 1,
+                    parent: Some(0),
+                    name: format!("operator-{}", stats.operator),
+                    elapsed_us: stats.elapsed_us,
+                });
+            }
         }
     }
 

@@ -341,7 +341,8 @@ cascades_rules 覆盖计划形状。
 验收：`tests/mvcc.rs`（快照可见性、写写/读写/谓词冲突、abort、GC 边界）。
 
 状态（2026-12-04，完成）：`src/mvcc.rs` 实现 `MvccTxn::read/read_range/write/delete/commit/abort`，
-`MemoryStorage` 增加 `row_at/changed_between/table_changed_between/gc`；测试 7 例。
+`MemoryStorage` 增加 `row_at/changed_between/table_changed_between/gc`；
+`commit_to_graph` 把已提交事务转成 `CommitGraph` 的行级 patch；测试 8 例。
 
 ### H16 存储生命周期
 
@@ -367,7 +368,9 @@ cascades_rules 覆盖计划形状。
 
 验收：`tests/typesys.rs`（提升、比较、转换、NULL/collation）。
 
-状态（2026-12-04，完成）：`src/typesys.rs` + logical spec；测试 5 例。
+状态（2026-12-04，完成）：`src/typesys.rs` + logical spec；verifier 的
+`std.function` 参数检查改用 `typesys::cast`（i32→i64 隐式接受，i64→i32 拒绝）；
+测试 5 例 + functions 1 例。
 
 ### H18 分布式容错
 
@@ -379,7 +382,8 @@ cascades_rules 覆盖计划形状。
 
 验收：`tests/fault_tolerance.rs`（重试耗尽、信用窗口、配额、故障重分配）。
 
-状态（2026-12-04，完成）：`src/fault.rs` + `Schedule::reassign`；测试 5 例。
+状态（2026-12-04，完成）：`src/fault.rs` + `Schedule::reassign`；
+`ExchangeClient`、`FlowRunner` 均接入 `RetryPolicy`；测试 5 例 + exchange/flow 各 1 例。
 
 ### H19 流式 exactly-once
 
@@ -403,7 +407,9 @@ cascades_rules 覆盖计划形状。
 
 验收：`tests/security.rs`、`tests/telemetry.rs`、`tests/bitcode_limits.rs` 的版本用例。
 
-状态（2026-12-04，完成）：`src/security.rs`、`src/telemetry.rs`、bitcode 版本窗口；测试 7 例。
+状态（2026-12-04，完成）：`src/security.rs`、`src/telemetry.rs`、bitcode 版本窗口；
+`Chunk::mask` + `MaskedSink` 把列掩码接到 sink 路径，`ExecutionProfile::export`
+把真实 profile 转成 metrics/span；测试 8 例。
 
 ### 阶段依赖
 

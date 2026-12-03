@@ -111,7 +111,13 @@ pub fn cast(from: &SqlType, to: &SqlType) -> CastKind {
         return CastKind::Exact;
     }
     match (from, to) {
-        (Int { .. }, Int { .. }) => CastKind::Implicit,
+        (Int { bits: from_bits, .. }, Int { bits: to_bits, .. }) => {
+            if to_bits >= from_bits {
+                CastKind::Implicit
+            } else {
+                CastKind::Explicit
+            }
+        }
         (Int { .. }, Decimal { .. }) | (Int { .. }, Float { .. }) => CastKind::Implicit,
         (Float { .. }, Float { .. }) => CastKind::Implicit,
         (Decimal { .. }, Decimal { .. }) => CastKind::Implicit,
@@ -130,6 +136,8 @@ pub fn cast(from: &SqlType, to: &SqlType) -> CastKind {
         | (Timestamp { .. }, Text { .. })
         | (Uuid, Text { .. }) => CastKind::Implicit,
         (Bool, Text { .. }) | (Text { .. }, Bool) => CastKind::Explicit,
+        (Text { .. }, Text { .. }) | (Bytes { .. }, Bytes { .. }) => CastKind::Implicit,
+        (Timestamp { .. }, Timestamp { .. }) | (Time { .. }, Time { .. }) => CastKind::Implicit,
         (Date, Timestamp { .. }) => CastKind::Implicit,
         (Timestamp { .. }, Date) => CastKind::Explicit,
         _ => CastKind::Forbidden,

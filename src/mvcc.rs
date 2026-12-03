@@ -18,6 +18,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use crate::scalar::Value;
 use crate::storage::MemoryStorage;
+use crate::txn::{Change, CommitGraph, CommitId};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum IsolationLevel {
@@ -250,6 +251,44 @@ impl MvccTxn {
             self.state = State::Aborted;
         }
     }
+
+    /// Row-level changes this transaction applied, as a branch patch.  Call
+    /// after `commit`; before-images come from the transaction snapshot.
+    pub fn changes(&self, store: &MemoryStorage) -> Vec<Change> {
+        self.writes
+            .iter()
+            .filter_map(|((table, key), write)| {
+                let before = store.row_at(*table, *key, self.snapshot.commit);
+                match (write, before) {
+                    (Write::Put(row), Some(before)) => {
+                        Some(Change::update(*table, *key, before, row.clone()))
+                    }
+                    (Write::Put(row), None) => Some(Change::insert(*table, *key, row.clone())),
+                    (Write::Delete, Some(before)) => Some(Change::delete(*table, *key, before)),
+                    (Write::Delete, None) => None,
+                }
+            })
+            .collect()
+    }
+}
+
+/// Record a committed MVCC transaction as a branch commit.  This is the bridge
+/// between snapshot-validated row writes and the git-like CommitGraph.
+pub fn commit_to_graph(
+    graph: &mut CommitGraph,
+    branch: &str,
+    parents: Vec<CommitId>,
+    message: impl Into<String>,
+    txn: &MvccTxn,
+    store: &MemoryStorage,
+    at_ms: u64,
+) -> Result<CommitId, String> {
+    if txn.state() != "committed" {
+        return Err(format!("mvcc: transaction is {}, not committed", txn.state()));
+    }
+    graph
+        .commit_changes_on_at(branch, parents, message, txn.changes(store), at_ms)
+        .map_err(|error| format!("{error:?}"))
 }
 
 /// Oldest snapshot a GC pass must keep.  A store may drop versions strictly

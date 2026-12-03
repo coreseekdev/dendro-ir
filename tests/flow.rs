@@ -3,6 +3,7 @@ use dendro_ir::exec_plan::{
     ExchangeKind, ExchangeSpec, ExecOp, ExecutionPlan, Fragment, FragmentId, OperatorId, PortRef,
     SinkKind, SourceKind,
 };
+use dendro_ir::fault::RetryPolicy;
 use dendro_ir::flow::{plan_flows, plan_flows_with_schedule, FlowRouter, FlowRunner, FlowStream};
 use dendro_ir::schedule::Schedule;
 use dendro_ir::scalar::Value;
@@ -185,6 +186,26 @@ fn runner_checkpoint_records_epoch_and_completed_fragments() {
     assert_eq!(runner.epoch(), 2);
 }
 
+
+#[test]
+fn runner_retries_a_failed_fragment_with_the_shared_policy() {
+    let plan = chain_plan();
+    let mut runner = FlowRunner::new().with_retry(RetryPolicy::new(2, 0));
+    let mut attempts = 0usize;
+    let outputs = runner
+        .run(&plan, None, |fragment, _inputs| {
+            if fragment == FragmentId(1) {
+                attempts += 1;
+                if attempts == 1 {
+                    return Err("transient failure".to_string());
+                }
+            }
+            Ok(vec![number_chunk(vec![fragment.0 as i64])])
+        })
+        .expect("retry succeeds");
+    assert_eq!(attempts, 2);
+    assert_eq!(outputs.len(), 2);
+}
 
 #[test]
 fn a_failed_fragment_can_be_retried_without_replaying_completed_ones() {
