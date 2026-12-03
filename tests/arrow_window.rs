@@ -287,6 +287,24 @@ fn framed_aggregate_parity() {
 }
 
 #[test]
+fn frame_exclusion_parity() {
+    let values = chunk(vec![
+        vec![Value::Int(1); 4],
+        vec![
+            Value::Int(10),
+            Value::Int(10),
+            Value::Int(20),
+            Value::Int(30),
+        ],
+    ]);
+    for exclude in 0..=3u32 {
+        let mut payload = framed(&[0], &[(1, true)], 7, (1, 0, 0, 4, 0), 1, 1);
+        payload.push(exclude);
+        assert_parity(payload, vec![values.clone()]);
+    }
+}
+
+#[test]
 fn ntile_lag_lead_parity() {
     let values = chunk(vec![
         vec![Value::Int(1); 5],

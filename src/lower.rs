@@ -743,9 +743,31 @@ impl Lowerer<'_> {
                 attr: "offset".to_string(),
             });
         }
+        let exclude = match op.attrs.get("exclude") {
+            None => 0,
+            Some(Attr::Str(value)) => match value.trim().to_ascii_lowercase().replace(' ', "_").as_str() {
+                "no_others" | "" => 0,
+                "current_row" => 1,
+                "group" => 2,
+                "ties" => 3,
+                _ => {
+                    return Err(LowerError::BadAttr {
+                        op: op.name.clone(),
+                        attr: "exclude".to_string(),
+                    });
+                }
+            },
+            Some(_) => {
+                return Err(LowerError::BadAttr {
+                    op: op.name.clone(),
+                    attr: "exclude".to_string(),
+                });
+            }
+        };
         payload.extend([mode, start_kind, start_n, end_kind, end_n]);
         payload.push(arg.unwrap_or(crate::window::NO_ARG));
         payload.push(offset);
+        payload.push(exclude);
         let id = self.add(ExecOp::Window, vec![input], Vec::new());
         self.fragment.operator_mut(id).payload = payload;
         self.bind(op, id);

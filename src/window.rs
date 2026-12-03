@@ -53,12 +53,23 @@ pub struct FrameSpec {
     pub end: Bound,
 }
 
+/// Rows removed from the frame after its bounds are resolved.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum FrameExclusion {
+    #[default]
+    NoOthers,
+    CurrentRow,
+    Group,
+    Ties,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct WindowSpec {
     pub partitions: Vec<usize>,
     pub order: Vec<(usize, bool)>,
     pub function: u32,
     pub frame: FrameSpec,
+    pub exclude: FrameExclusion,
     pub arg: Option<usize>,
     pub offset: u32,
 }
@@ -102,7 +113,7 @@ impl WindowSpec {
         if function > FN_LAST {
             return Err(format!("vm: unknown window function {function}"));
         }
-        let (frame, arg, offset) = match payload.get(index + 1..) {
+        let (frame, exclude, arg, offset) = match payload.get(index + 1..) {
             None | Some([]) => {
                 let end = if order.is_empty() {
                     Bound::UnboundedFollowing
@@ -115,6 +126,7 @@ impl WindowSpec {
                         start: Bound::UnboundedPreceding,
                         end,
                     },
+                    FrameExclusion::NoOthers,
                     None,
                     1,
                 )
@@ -140,7 +152,16 @@ impl WindowSpec {
                 } else {
                     Some(tail[5] as usize)
                 };
-                (frame, arg, tail[6])
+                let exclude = match tail.get(7) {
+                    None | Some(0) => FrameExclusion::NoOthers,
+                    Some(1) => FrameExclusion::CurrentRow,
+                    Some(2) => FrameExclusion::Group,
+                    Some(3) => FrameExclusion::Ties,
+                    Some(other) => {
+                        return Err(format!("vm: unknown window frame exclusion {other}"));
+                    }
+                };
+                (frame, exclude, arg, tail[6])
             }
         };
         if matches!(function, FN_NTILE) && offset == 0 {
@@ -151,6 +172,7 @@ impl WindowSpec {
             order,
             function,
             frame,
+            exclude,
             arg,
             offset,
         })
@@ -297,7 +319,7 @@ pub fn compute(rows: Vec<Vec<Value>>, spec: &WindowSpec) -> Result<Vec<Vec<Value
                 }
                 _ => {
                     let (lo, hi) = frame_bounds(&sorted, position, spec.frame)?;
-                    aggregate(&sorted, lo, hi, spec)?
+                    aggregate(&sorted, lo, hi, position, spec)?
                 }
             };
             values.push(value);
@@ -484,13 +506,36 @@ fn group_range(rows: &[SortedRow], group: usize) -> (usize, usize) {
     (start, end)
 }
 
+/// Rows removed by `EXCLUDE` after the frame bounds are known.
+fn is_excluded(
+    rows: &[SortedRow],
+    index: usize,
+    position: usize,
+    exclude: FrameExclusion,
+) -> bool {
+    let current = &rows[position];
+    let peer = index >= current.peer_start && index < current.peer_end;
+    match exclude {
+        FrameExclusion::NoOthers => false,
+        FrameExclusion::CurrentRow => index == position,
+        FrameExclusion::Group => peer,
+        FrameExclusion::Ties => peer && index != position,
+    }
+}
+
 fn aggregate(
     rows: &[SortedRow],
     lo: usize,
     hi: usize,
+    position: usize,
     spec: &WindowSpec,
 ) -> Result<Value, String> {
-    let frame = &rows[lo..hi];
+    let frame: Vec<&SortedRow> = rows[lo..hi]
+        .iter()
+        .enumerate()
+        .filter(|(offset, _)| !is_excluded(rows, lo + offset, position, spec.exclude))
+        .map(|(_, row)| row)
+        .collect();
     match spec.function {
         FN_COUNT => {
             let count = match spec.arg {

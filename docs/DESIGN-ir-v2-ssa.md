@@ -218,10 +218,10 @@ source span，迁移报告和错误消息据此定位，不丢来源。
 | 形态 | 例子 | 归类 |
 |---|---|---|
 | 标准核心 | `SELECT/FROM/WHERE/GROUP BY/HAVING/ORDER BY`、`INNER/LEFT JOIN`、`CASE`、`CAST` | `std` |
-| 标准可选/常见 | `WITH`、窗口函数、`MERGE`、`FETCH FIRST` | `std`/`Portable` |
+| 标准可选/常见 | `WITH`、窗口函数（含 ROWS/RANGE/GROUPS frame 与 `EXCLUDE`）、`MERGE`、`FETCH FIRST` | `std`/`Portable` |
 | 方言语法 | `LIMIT`（非标准但常见）、`DISTINCT ON`（PG）、`ON DUPLICATE KEY`（MySQL）、`INDEXED BY`（SQLite） | `Portable`/`Dialect` |
 | 元数据/提示 | `ENGINE=InnoDB`、`ALGORITHM=INPLACE`、`INDEX USING BTREE`、optimizer hint、`COMMENT` | `Droppable(MetadataOnly/PerformanceOnly)`；hint 走独立“尽可能保留”路径 |
-| 纯方言语义 | `RETURNING`（MySQL 无）、窗口 frame `EXCLUDE`（MySQL 8 无）、PG 数组/range、`COPY` | `Dialect`，通常 `Unsupported` 或 `Lossy` |
+| 纯方言语义 | `RETURNING`（MySQL 无）、PG 数组/range、`COPY` | `Dialect`，通常 `Unsupported` 或 `Lossy` |
 
 原则：**能进 `std` 的绝不留在方言 Op；只有语义确实依赖方言的才保留。** `std` 也要版本化
 （`std@1`），标准可选特性由 target 能力表决定。

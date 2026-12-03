@@ -192,7 +192,8 @@ G1 至此完成：单一 std 源 + 单一解析路径。后续若要彻底删除
 - **Allium spec 同步**：新增 Branch/Commit/Change/TxnContext、Flow、TableStats、PlanKey 实体；
   PlanNode.kind 增加 semi_join/window/setop/distinct；ExecutionPlan 增加 flows/txn；
   新增 6 条规则 + 5 条不变式（提交归属分支、flow 端点、统计有序、PlanKey 完整、屏障位于 scan 之上）；
-  已解决的历史 open question 删除（窗口 frame 已在 §12 解决），保留 3 条真实的未决问题（合并策略、编码阈值、stats 版本）。
+  已解决的历史 open question 删除（窗口 frame 已在 §12 解决），保留 4 条真实的未决问题
+  （合并策略、编码阈值、stats 版本、写-only/tombstone）。
   `tests/spec.rs` 在 allium 可用时断言零 error/warning 与零 analyse findings。
 
 ## 11. 会话级 plan cache + Arrow exchange/window 向量化（2026-12-03）
@@ -203,10 +204,9 @@ G1 至此完成：单一 std 源 + 单一解析路径。后续若要彻底删除
 - **Arrow Hash exchange**：DAG 路径按 payload `[桶数, 键列..]` 在 Arrow 数组上取键值，用与 Value VM 完全相同的
   seed（`Value` 的 Debug 形式 + FNV-1a）算桶号，因此同一键在两个 VM 中必进同一桶；每桶用 `take` 内核收集行，
   多输入用 `concat_batches` 合并。测试 `tests/arrow_exchange.rs`（4 例，逐桶与 Value VM 对比）。
-- **Arrow window 向量化**：`ArrowChunk::window` 解析同一 payload，按原始值分组（NULL 同组、`-0.0`/`0.0` 同组、
-  NaN 行独立成组以匹配 `Value` 等值语义），组内用类型化比较排序（PG NULL 位置、浮点 total order、布尔视为 peer），
-  peer 判定按浮点位模式，最后用 `take` 重排并追加 Int64 排名列。payload 不合法时返回 `None` 回退 runtime hook，
-  因此“无 hook 必须失败”的既有约束保留。测试 `tests/arrow_window.rs`（8 例，与 Value VM 逐行对比）。
+- **Arrow window**：`ArrowChunk::window` 解析同一 payload 后交给 `src/window.rs` 计算（物化行 →
+  统一语义 → 转回 `RecordBatch`），与 Value VM 逐行一致；payload 不合法时返回 `None` 回退 runtime hook，
+  因此“无 hook 必须失败”的既有约束保留。测试 `tests/arrow_window.rs`（11 例，与 Value VM 逐行对比）。
 - **范围说明**：线性 Arrow VM 仍不支持 Window（保持显式报错）；两个 VM 的窗口语义已统一到 `src/window.rs`（见 §12）。
 
 ## 12. 窗口 frame / NTILE / LAG / LEAD + git 式分支语法（2026-12-03）
@@ -224,13 +224,17 @@ G1 至此完成：单一 std 源 + 单一解析路径。后续若要彻底删除
 - frame：ROWS 全部边界组合；GROUPS 按 peer 组计数；RANGE 支持
   UNBOUNDED PRECEDING / CURRENT ROW / UNBOUNDED FOLLOWING，**数值偏移的 RANGE 显式拒绝**
   （前端改用 ROWS/GROUPS，不能静默近似）。空帧：count=0，其余为 NULL。
+- frame 排除（EXCLUDE）：尾段第 8 个字 `exclude`（0 no_others / 1 current_row / 2 group / 3 ties，缺省 0）。
+  在帧边界确定后逐行剔除：current_row 去掉当前行；group 去掉当前行及其全部 peer；
+  ties 去掉 peer 但保留当前行。count(*) 与其他聚合同样遵守。
+  降界属性 `exclude`（`no others` / `current row` / `group` / `ties`，下划线与空格均可）。
 - 语义细节：分区键用原始 `Value` 比较（NULL 同组、NaN 行各自成组以匹配 `Value` 等值语义）；
   排序用 PG NULL 位置（ASC 置后、DESC 置前）；peer 判定按浮点位模式；布尔按 false<true 排序。
 - 降界：`std.window` 新增可选属性 `frame`（rows/range/groups）、`frame_start`/`frame_end`
   （`unbounded_preceding` / `N preceding` / `current_row` / `N following` / `unbounded_following`）、
   `arg`（expr 下标，lag/lead/聚合必填）、`offset`（ntile 必填且非 0，lag/lead 默认 1）。
-- 测试：`tests/vm_window.rs` 16 例、`tests/arrow_window.rs` 10 例（逐行对比）、
-  `tests/lower_ops.rs` 新增 frame 编码/默认帧/lag 缺参/range 偏移拒绝 3 例。
+- 测试：`tests/vm_window.rs` 18 例、`tests/arrow_window.rs` 11 例（逐行对比）、
+  `tests/lower_ops.rs` 新增 frame 编码/默认帧/lag 缺参/range 偏移与非法 exclude 拒绝 4 例。
 
 ### 12.2 git 式分支语句
 

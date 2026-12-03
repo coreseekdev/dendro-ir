@@ -289,7 +289,7 @@ fn window_lowering_encodes_frame_and_argument() {
 
     let plan = lower(&module, &options()).expect("lower window");
     let payload = &find_window(plan.fragment(FragmentId(0))).payload;
-    assert_eq!(&payload[5..], &[7, 1, 1, 1, 2, 0, 1, 1]);
+    assert_eq!(&payload[5..], &[7, 1, 1, 1, 2, 0, 1, 1, 0]);
 
     let chunk = Chunk::new(vec![
         vec![Value::Int(1), Value::Int(1), Value::Int(1)],
@@ -380,5 +380,9 @@ fn window_lowering_requires_lag_argument_and_rejects_range_offsets() {
     ])
     .expect_err("start after end");
     assert!(matches!(&error, LowerError::BadAttr { attr, .. } if attr == "frame"), "{error:?}");
+
+    let error = build(&[("arg", Attr::Int(0)), ("exclude", Attr::Str("bogus".to_string()))])
+        .expect_err("unknown exclusion");
+    assert!(matches!(&error, LowerError::BadAttr { attr, .. } if attr == "exclude"), "{error:?}");
 }
 

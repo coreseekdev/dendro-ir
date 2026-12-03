@@ -215,6 +215,20 @@ fn window_spec(
     payload
 }
 
+fn window_spec_ex(
+    partition: &[u32],
+    order: &[(u32, bool)],
+    function: u32,
+    frame: (u32, u32, u32, u32, u32),
+    arg: u32,
+    offset: u32,
+    exclude: u32,
+) -> Vec<u32> {
+    let mut payload = window_spec(partition, order, function, frame, arg, offset);
+    payload.push(exclude);
+    payload
+}
+
 fn ints(values: &[i64]) -> Chunk {
     Chunk::new(vec![values.iter().map(|v| Value::Int(*v)).collect()]).unwrap()
 }
@@ -336,6 +350,48 @@ fn count_skips_nulls_and_empty_frames_yield_null() {
     let empty = window_spec(&[0], &[(1, true)], 7, (ROWS, FOLLOWING, 1, FOLLOWING, 1), 1, 1);
     let rows = run(empty, two_columns(&vec![Value::Int(1); 2], &[Value::Int(10), Value::Int(20)]));
     assert_eq!(rows[1][2], Value::Null);
+}
+
+#[test]
+fn exclude_removes_rows_from_the_frame() {
+    let chunk = two_columns(
+        &vec![Value::Int(1); 4],
+        &[Value::Int(10), Value::Int(10), Value::Int(20), Value::Int(30)],
+    );
+    let whole = (ROWS, 0, 0, 4, 0);
+    let order = [(1u32, true)];
+
+    let sums = |exclude: u32| -> Vec<Value> {
+        let payload = window_spec_ex(&[0], &order, 7, whole, 1, 1, exclude);
+        run(payload, chunk.clone()).into_iter().map(|row| row[2].clone()).collect()
+    };
+
+    assert_eq!(
+        sums(0),
+        vec![Value::Int(70), Value::Int(70), Value::Int(70), Value::Int(70)]
+    );
+    assert_eq!(
+        sums(1),
+        vec![Value::Int(60), Value::Int(60), Value::Int(50), Value::Int(40)],
+        "EXCLUDE CURRENT ROW drops one row per frame"
+    );
+    assert_eq!(
+        sums(2),
+        vec![Value::Int(50), Value::Int(50), Value::Int(50), Value::Int(40)],
+        "EXCLUDE GROUP drops the current row and its peers"
+    );
+    assert_eq!(
+        sums(3),
+        vec![Value::Int(60), Value::Int(60), Value::Int(70), Value::Int(70)],
+        "EXCLUDE TIES keeps the current row but drops its peers"
+    );
+
+    let count = window_spec_ex(&[0], &order, 6, whole, NO_ARG, 1, 1);
+    let counts: Vec<Value> = run(count, chunk)
+        .into_iter()
+        .map(|row| row[2].clone())
+        .collect();
+    assert_eq!(counts, vec![Value::Int(3); 4], "count(*) also respects exclusion");
 }
 
 #[test]

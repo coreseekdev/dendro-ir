@@ -366,5 +366,7 @@ dendro.bc = LLVM bitstream 编码的 Dendro operator program；不是 LLVM IR。
 非目标（v1 及以后的设计选择，不属于当前 backlog）：
 
 - 以 Arrow 执行器替换 Value VM 的默认路径；
-- partial2 之后的 streaming shuffle 与真实跨节点数据面调度（当前 TCP RPC 为参考实现）；
-- 基于统计信息的代价模型（当前仍用 cardinality 与固定系数）。
+- partial2 之后的 streaming shuffle 与真实跨节点数据面调度（当前 TCP RPC 为参考实现）。
+
+（统计信息驱动的代价模型已在 G4/G13 落地：`cost.rs` 读 `TableStats`/直方图，
+见 `docs/ALIGNMENT-gap-closure.md`。）

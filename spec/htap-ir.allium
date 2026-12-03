@@ -37,6 +37,7 @@ value WindowFrame {
     mode: rows | range | groups
     start: unbounded_preceding | preceding | current_row | following | unbounded_following
     end: unbounded_preceding | preceding | current_row | following | unbounded_following
+    exclude: no_others | current_row | group | ties
 }
 
 ------------------------------------------------------------
