@@ -101,6 +101,12 @@ pub struct ScanSpec {
     pub coverage: Option<(i64, i64)>,
     /// Placement hint: the node that owns the range.
     pub locality: Option<u32>,
+    /// Deletion-vector version the scan must apply (columnar engines).
+    pub deletion_vector: Option<u64>,
+    /// Oldest snapshot this scan may read; earlier snapshots are expired.
+    pub retention_start: Option<i64>,
+    /// Commit at which the scanned rows were tombstoned, when pinned.
+    pub tombstone_at: Option<i64>,
 }
 
 const NO_INDEX: u32 = u32::MAX;
@@ -159,6 +165,21 @@ impl ScanSpec {
         self
     }
 
+    pub fn with_deletion_vector(mut self, id: u64) -> Self {
+        self.deletion_vector = Some(id);
+        self
+    }
+
+    pub fn with_retention_start(mut self, start: i64) -> Self {
+        self.retention_start = Some(start);
+        self
+    }
+
+    pub fn with_tombstone_at(mut self, commit: i64) -> Self {
+        self.tombstone_at = Some(commit);
+        self
+    }
+
     pub fn encode(&self) -> Vec<u32> {
         let mut out = vec![self.table, self.index.unwrap_or(NO_INDEX)];
         out.push(self.keys.len() as u32);
@@ -193,6 +214,19 @@ impl ScanSpec {
         out.push((end as u64 >> 32) as u32);
         out.push(self.locality.map_or(0, |_| 1));
         out.push(self.locality.unwrap_or(0));
+        // 0.2 tail: deletion vector / retention / tombstone.
+        out.push(self.deletion_vector.map_or(0, |_| 1));
+        let dv = self.deletion_vector.unwrap_or(0);
+        out.push(dv as u32);
+        out.push((dv >> 32) as u32);
+        out.push(self.retention_start.map_or(0, |_| 1));
+        let retention = self.retention_start.unwrap_or(0) as u64;
+        out.push(retention as u32);
+        out.push((retention >> 32) as u32);
+        out.push(self.tombstone_at.map_or(0, |_| 1));
+        let tombstone = self.tombstone_at.unwrap_or(0) as u64;
+        out.push(tombstone as u32);
+        out.push((tombstone >> 32) as u32);
         out
     }
 
@@ -298,6 +332,30 @@ impl ScanSpec {
             }
             cursor += 7;
         }
+        let mut deletion_vector = None;
+        let mut retention_start = None;
+        let mut tombstone_at = None;
+        if cursor < payload.len() {
+            if cursor + 9 > payload.len() {
+                return Err("payload: scan retention tail truncated".to_string());
+            }
+            if payload[cursor] != 0 {
+                deletion_vector = Some(
+                    ((payload[cursor + 2] as u64) << 32) | payload[cursor + 1] as u64,
+                );
+            }
+            if payload[cursor + 3] != 0 {
+                retention_start = Some(
+                    (((payload[cursor + 5] as u64) << 32) | payload[cursor + 4] as u64) as i64,
+                );
+            }
+            if payload[cursor + 6] != 0 {
+                tombstone_at = Some(
+                    (((payload[cursor + 8] as u64) << 32) | payload[cursor + 7] as u64) as i64,
+                );
+            }
+            cursor += 9;
+        }
         if cursor != payload.len() {
             return Err("payload: scan spec has trailing words".to_string());
         }
@@ -313,6 +371,9 @@ impl ScanSpec {
             encoding,
             coverage,
             locality,
+            deletion_vector,
+            retention_start,
+            tombstone_at,
         })
     }
 }

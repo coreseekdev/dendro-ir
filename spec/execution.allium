@@ -53,6 +53,14 @@ value RowImage {
     columns: List<String>
 }
 
+value DeletionVector {
+    id: Integer
+}
+
+value Retention {
+    start: Integer
+}
+
 ------------------------------------------------------------
 -- Plan / operators
 ------------------------------------------------------------
@@ -67,6 +75,9 @@ entity ScanSpec {
     encoding: String?
     as_of: Integer?
     branch: Integer?
+    deletion_vector: DeletionVector?
+    retention_start: Integer?
+    tombstone_at: Integer?
 }
 
 entity DmlSpec {
@@ -145,6 +156,17 @@ entity FlowSpec {
 ------------------------------------------------------------
 -- Serialization and runtime chunks
 ------------------------------------------------------------
+
+entity SnapshotRequest {
+    table: Integer
+    as_of: Integer?
+    retention: Retention?
+    deletion_vector: DeletionVector?
+}
+
+entity StorageError {
+    kind: snapshot_expired | unknown_table | unsupported
+}
 
 entity BitcodeProgram {
     format_version: Integer
@@ -323,6 +345,8 @@ entity Contract {
     bitcodes: List<BitcodeProgram>
     chunks: List<Chunk>
     arrow_chunks: List<ArrowChunk>
+    requests: List<SnapshotRequest>
+    storage_errors: List<StorageError>
 }
 
 rule ContractIsConsistent {

@@ -60,6 +60,17 @@ bitcode 往返保留类型；禁止 `Operator.output == None` 的新计划（leg
 验收：`tests/storage_contract.rs` 覆盖 as-of 边界、删除向量可见性、GC 拒绝；
 `spec/execution.allium` 增加 `DeletionVector`、`Retention` 实体。
 
+状态（2026-12-03，已完成）：
+
+- `ScanSpec` 增加 `deletion_vector` / `retention_start` / `tombstone_at`，
+  payload 尾部向后兼容（旧 payload 解码为默认值）；
+- `src/storage.rs`：`StorageProvider` trait（scan/gc_horizon/checkpoint）+
+  `MemoryStorage` 参考实现（提交版本、tombstone、删除向量、retention 检查）；
+- 快照过期返回 `StorageError::SnapshotExpired`，未知表/checkpoint 回退有显式错误；
+- `tests/storage_contract.rs` 6 例；spec 增加 `SnapshotRequest`/`StorageError` 等实体。
+- 缓存关系：`PlanKey.snapshot` 已是快照钉点；存储层在读取时再次校验 retention，
+  所以过期快照即使命中缓存也会被拒绝。
+
 ### H3 DDL / catalog IR
 
 范围：
