@@ -116,10 +116,24 @@ entity Commit {
     message: String
 }
 
+value RowImage {
+    columns: List<String>
+}
+
 entity Change {
     table_id: Integer
     key: Integer
     op: insert | update | delete
+    before: RowImage?
+    after: RowImage?
+}
+
+entity MergeConflict {
+    table_id: Integer
+    key: Integer
+    base: RowImage?
+    ours: RowImage?
+    theirs: RowImage?
 }
 
 entity TxnContext {
@@ -244,6 +258,11 @@ rule BranchStatementsNameABranch {
     when: stmt: BranchStatement.created
     requires: stmt.kind != show
     ensures: stmt.name != ""
+}
+
+rule MergeConflictsNameARow {
+    when: conflict: MergeConflict.created
+    ensures: conflict.table_id >= 0 and conflict.key >= 0
 }
 
 rule DmlStaysLogical {

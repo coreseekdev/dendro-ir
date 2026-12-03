@@ -2,7 +2,8 @@ use dendro_ir::branch::{
     execute, parse, rewrite_time_travel, BranchError, BranchOutcome, BranchStatement,
 };
 use dendro_ir::session::Session;
-use dendro_ir::txn::{Change, ChangeOp, CommitGraph, TxnError};
+use dendro_ir::scalar::Value;
+use dendro_ir::txn::{Change, CommitGraph, TxnError};
 
 fn session(branch: &str) -> Session {
     Session::new("catalog-1", branch, 4)
@@ -193,20 +194,12 @@ fn merge_fast_forwards_or_creates_a_merge_commit() {
 
     // Diverged: both sides commit, the result is a two-parent merge.
     execute(&mut graph, &mut session, &parse_ok("USE BRANCH main")).unwrap();
-    let main_change = Change {
-        table: 1,
-        key: 1,
-        op: ChangeOp::Insert,
-    };
+    let main_change = Change::insert(1, 1, vec![Value::Int(1)]);
     let main_tip = graph
         .commit_changes_on("main", vec![graph.head("main").unwrap()], "main work", vec![main_change])
         .unwrap();
     execute(&mut graph, &mut session, &parse_ok("USE BRANCH feature")).unwrap();
-    let feature_change = Change {
-        table: 1,
-        key: 2,
-        op: ChangeOp::Insert,
-    };
+    let feature_change = Change::insert(1, 2, vec![Value::Int(2)]);
     let feature_tip = graph
         .commit_changes_on(
             "feature",
@@ -238,14 +231,33 @@ fn merge_reports_row_conflicts() {
     execute(&mut graph, &mut session, &parse_ok("CREATE BRANCH feature")).unwrap();
     let base = graph.head("main").unwrap();
     graph
-        .commit_changes_on("main", vec![base], "a", vec![Change { table: 1, key: 7, op: ChangeOp::Update }])
+        .commit_changes_on(
+            "main",
+            vec![base],
+            "a",
+            vec![Change::update(1, 7, vec![Value::Int(0)], vec![Value::Int(1)])],
+        )
         .unwrap();
     graph
-        .commit_changes_on("feature", vec![base], "b", vec![Change { table: 1, key: 7, op: ChangeOp::Delete }])
+        .commit_changes_on(
+            "feature",
+            vec![base],
+            "b",
+            vec![Change::delete(1, 7, vec![Value::Int(0)])],
+        )
         .unwrap();
     let error = execute(&mut graph, &mut session, &parse_ok("MERGE BRANCH main INTO feature"))
         .expect_err("same row, different op");
-    assert!(matches!(error, TxnError::Conflict { table: 1, key: 7 }));
+    match error {
+        TxnError::Conflicts(conflicts) => {
+            assert_eq!(conflicts.len(), 1);
+            assert_eq!((conflicts[0].table, conflicts[0].key), (1, 7));
+            // MERGE main INTO feature: ours is feature's delete, theirs main's update.
+            assert_eq!(conflicts[0].ours, None);
+            assert_eq!(conflicts[0].theirs, Some(vec![Value::Int(1)]));
+        }
+        other => panic!("unexpected error: {other:?}"),
+    }
 }
 
 #[test]

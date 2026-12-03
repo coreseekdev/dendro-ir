@@ -254,7 +254,7 @@ REOPEN BRANCH <name>
 - `src/branch.rs::parse` 识别上述语句（大小写不敏感、允许结尾分号、标识符可用引号/反引号），
   未命中返回 `Ok(None)` 交回 SQL 解析器；`execute` 在 `CommitGraph` 上执行并驱动 `Session`。
 - 合并：祖先关系决定 up-to-date / fast-forward（移动引用，不造提交）/ 双父合并提交；
-  同行不同操作返回 `TxnError::Conflict`。`main` 不允许 DROP（`ProtectedBranch`）。
+  行级合并是值感知的三方合并（见 §12.3）。`main` 不允许 DROP（`ProtectedBranch`）。
   `USE BRANCH` 切换会话并清空计划缓存，旧分支的计划不会泄漏。
   `REOPEN BRANCH` 只做存在性校验——本模型没有需要恢复的 fenced writer。
 - 时间旅行：`rewrite_time_travel` 从查询中剥离 `FOR SYSTEM_TIME AS OF '<...>'`，
@@ -265,6 +265,23 @@ REOPEN BRANCH <name>
   冲突、CHECKPOINT、AS OF 提交与时间戳、时间旅行子句剥离）。
 - spec：`WindowFrame`、`PlanNode.frame`、`BranchStatement` 实体与
   `BranchStatementsNameABranch` 规则已加入 `spec/htap-ir.allium`；窗口 frame 的 open question 关闭。
+
+### 12.3 值感知的三方合并（2026-12-03）
+
+- `Change` 现在携带 `before/after: Option<RowImage>`（`RowImage = Vec<Value>`），
+  构造器 `Change::insert/update/delete`；`op_only` 仍保留给没有行镜像的旧补丁，
+  合并时按保守规则处理（未知镜像的 insert/update 不视为相等）。
+- `merge_changes(ours, theirs)` 改为三方：`merge_base` → `diff_from(base, tip)`
+  （祖先闭包、父先子后折叠、同键后写覆盖）→ 按键归并。分叉前的变更不会重新进入合并。
+- 同键两边都改：op 相同且 `after` 镜像逐值相等 → 收敛；否则冲突。
+  冲突带 `base/ours/theirs` 镜像与两边 op，`TxnError::Conflicts(Vec<MergeConflict>)`
+  一次性返回全部冲突（不是第一条）。`Conflict` 变体被替换。
+- `merge_write_checked_with(txn, other, message, check)`：写提交前用 `MergeCheck` 校验合并后的
+  整批变更（可跨表）。返回 `TxnError::InvariantViolation` 则整个 merge 不落地。
+  这用于“外部实体依赖某行/某值存在”的全局不变式：行级无冲突不代表约束成立。
+  `merge_write_checked` 等价于传入 `AcceptAll`。
+- 测试：`tests/txn_merge.rs` 8 例（不相交合并、改 vs 删、同值收敛、同 op 不同值冲突、
+  双删收敛、分叉前变更不重放、全量冲突返回、校验器拒绝跨表不变式）。
 
 ## 13. 统计版本 / 统计驱动编码 / 线性 Arrow Window / RANGE 偏移（2026-12-03）
 

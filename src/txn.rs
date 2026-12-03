@@ -5,15 +5,24 @@
 //! parent is that base.  A commit is accepted only when the branch head is still
 //! the base (fast-forward); otherwise the caller must merge, exactly like a
 //! non-fast-forward push.  Reads are snapshots and never block writers.
+//!
+//! Merging is a three-way diff from the merge base: a key changed on both sides
+//! conflicts unless both sides produced the same row image.  Conflicts carry the
+//! base/ours/theirs images, and a [`MergeCheck`] can reject a merge that would
+//! break invariants spanning tables.
 
 use std::collections::BTreeMap;
 
 use crate::plan_key::fnv1a64;
+use crate::scalar::Value;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct CommitId(pub u64);
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// A row image: the values of the row's columns in schema order.
+pub type RowImage = Vec<Value>;
+
+#[derive(Clone, Debug, PartialEq)]
 pub struct Commit {
     pub id: CommitId,
     pub parents: Vec<CommitId>,
@@ -33,12 +42,64 @@ pub enum ChangeOp {
     Delete,
 }
 
-/// One row-level change: `(table, key)` plus the operation.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// One row-level change: `(table, key)`, the operation, and the row image
+/// before and after it.
+#[derive(Clone, Debug, PartialEq)]
 pub struct Change {
     pub table: u32,
     pub key: i64,
     pub op: ChangeOp,
+    /// Row before the change; `None` for an insert or when the writer did not
+    /// record it.
+    pub before: Option<RowImage>,
+    /// Row after the change; `None` for a delete or when the writer did not
+    /// record it.
+    pub after: Option<RowImage>,
+}
+
+impl Change {
+    pub fn insert(table: u32, key: i64, row: RowImage) -> Self {
+        Self {
+            table,
+            key,
+            op: ChangeOp::Insert,
+            before: None,
+            after: Some(row),
+        }
+    }
+
+    pub fn update(table: u32, key: i64, before: RowImage, after: RowImage) -> Self {
+        Self {
+            table,
+            key,
+            op: ChangeOp::Update,
+            before: Some(before),
+            after: Some(after),
+        }
+    }
+
+    pub fn delete(table: u32, key: i64, before: RowImage) -> Self {
+        Self {
+            table,
+            key,
+            op: ChangeOp::Delete,
+            before: Some(before),
+            after: None,
+        }
+    }
+
+    /// An operation-only change (no row images).  A merge treats these
+    /// conservatively: two unknown updates or inserts on the same key conflict,
+    /// because equality cannot be proven.
+    pub fn op_only(table: u32, key: i64, op: ChangeOp) -> Self {
+        Self {
+            table,
+            key,
+            op,
+            before: None,
+            after: None,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -64,7 +125,7 @@ pub struct WriteTxn {
     pub isolation: Isolation,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum TxnError {
     UnknownBranch(String),
     UnknownCommit(CommitId),
@@ -77,8 +138,12 @@ pub enum TxnError {
     },
     /// A commit must reference at least one parent that exists.
     DanglingParent(CommitId),
-    /// Two branches changed the same row differently.
-    Conflict { table: u32, key: i64 },
+    /// Two branches changed the same row differently.  Every conflict is
+    /// returned with the merge base and both sides' row images.
+    Conflicts(Vec<MergeConflict>),
+    /// A merge validator rejected the merged change set (invariant across
+    /// tables, e.g. an entity whose parent row disappeared).
+    InvariantViolation(String),
     /// `main` cannot be dropped: it is the root of every branch.
     ProtectedBranch(String),
     /// An `AS OF` literal that is neither a commit id nor a timestamp.
@@ -97,8 +162,18 @@ impl std::fmt::Display for TxnError {
                 "branch moved: expected head {expected:?}, found {actual:?}"
             ),
             TxnError::DanglingParent(id) => write!(f, "parent {id:?} does not exist"),
-            TxnError::Conflict { table, key } => {
-                write!(f, "merge conflict on table {table} key {key}")
+            TxnError::Conflicts(conflicts) => match conflicts.first() {
+                Some(first) => write!(
+                    f,
+                    "merge conflicts on {} row(s); first: table {} key {}",
+                    conflicts.len(),
+                    first.table,
+                    first.key
+                ),
+                None => write!(f, "merge conflicts"),
+            },
+            TxnError::InvariantViolation(message) => {
+                write!(f, "merge would break an invariant: {message}")
             }
             TxnError::ProtectedBranch(name) => write!(f, "cannot drop branch `{name}`"),
             TxnError::BadAsOf(raw) => write!(
@@ -111,14 +186,66 @@ impl std::fmt::Display for TxnError {
 
 impl std::error::Error for TxnError {}
 
-/// Outcome of merging two change sets.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct MergeResult {
-    pub changes: Vec<Change>,
-    pub conflicts: Vec<(u32, i64)>,
+/// One row that both sides changed differently.
+#[derive(Clone, Debug, PartialEq)]
+pub struct MergeConflict {
+    pub table: u32,
+    pub key: i64,
+    /// Row at the merge base, when the history still knows it.
+    pub base: Option<RowImage>,
+    pub ours: Option<RowImage>,
+    pub theirs: Option<RowImage>,
+    pub ours_op: ChangeOp,
+    pub theirs_op: ChangeOp,
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+/// Outcome of merging two change sets.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct MergeResult {
+    pub changes: Vec<Change>,
+    pub conflicts: Vec<MergeConflict>,
+}
+
+/// Pre-commit validator for a merge.
+///
+/// It sees the whole merge diff across tables, which is where cross-table
+/// invariants can be checked; returning an error aborts the merge.
+pub trait MergeCheck {
+    fn check(&self, graph: &CommitGraph, merged: &[Change]) -> Result<(), TxnError>;
+}
+
+impl<F> MergeCheck for F
+where
+    F: Fn(&CommitGraph, &[Change]) -> Result<(), TxnError>,
+{
+    fn check(&self, graph: &CommitGraph, merged: &[Change]) -> Result<(), TxnError> {
+        self(graph, merged)
+    }
+}
+
+/// Default validator: every conflict-free merge is accepted.
+pub struct AcceptAll;
+
+impl MergeCheck for AcceptAll {
+    fn check(&self, _graph: &CommitGraph, _merged: &[Change]) -> Result<(), TxnError> {
+        Ok(())
+    }
+}
+
+/// Two changes converge only when they have the same effect.  Operation-only
+/// changes have no row image, so only deletes can be proven equal.
+fn same_effect(left: &Change, right: &Change) -> bool {
+    if left.op != right.op {
+        return false;
+    }
+    match (&left.after, &right.after) {
+        (Some(left), Some(right)) => left == right,
+        (None, None) => left.op == ChangeOp::Delete,
+        _ => false,
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct CommitGraph {
     commits: BTreeMap<CommitId, Commit>,
     branches: BTreeMap<String, CommitId>,
@@ -275,23 +402,101 @@ impl CommitGraph {
             .unwrap_or(&[])
     }
 
-    /// Merge two commits change sets; same row with a different op conflicts.
+    /// Three-way merge: diff `ours` and `theirs` against their merge base and
+    /// union the two change sets.  A key changed on both sides is a conflict
+    /// unless both sides produced exactly the same row image.
     pub fn merge_changes(&self, ours: CommitId, theirs: CommitId) -> MergeResult {
+        let base = self.merge_base(ours, theirs);
+        let left = self.diff_from(base, ours);
+        let right = self.diff_from(base, theirs);
+        let keys: std::collections::BTreeSet<(u32, i64)> =
+            left.keys().chain(right.keys()).copied().collect();
+        let mut changes = Vec::new();
         let mut conflicts = Vec::new();
-        let mut changes: Vec<Change> = self.changes_of(ours).to_vec();
-        for change in self.changes_of(theirs) {
-            match changes
-                .iter()
-                .find(|existing| existing.table == change.table && existing.key == change.key)
-            {
-                Some(existing) if existing.op != change.op => {
-                    conflicts.push((change.table, change.key));
+        for key in keys {
+            match (left.get(&key), right.get(&key)) {
+                (Some(left), None) => changes.push(left.clone()),
+                (None, Some(right)) => changes.push(right.clone()),
+                (Some(left), Some(right)) => {
+                    if same_effect(left, right) {
+                        changes.push(left.clone());
+                    } else {
+                        conflicts.push(MergeConflict {
+                            table: key.0,
+                            key: key.1,
+                            base: base.and_then(|base| self.row_at(base, key.0, key.1)),
+                            ours: left.after.clone(),
+                            theirs: right.after.clone(),
+                            ours_op: left.op,
+                            theirs_op: right.op,
+                        });
+                    }
                 }
-                Some(_) => {}
-                None => changes.push(*change),
+                (None, None) => {}
             }
         }
         MergeResult { changes, conflicts }
+    }
+
+    /// Net changes of `tip` relative to `base` (or to the root when `base` is
+    /// `None`).  Later commits win for the same key.
+    fn diff_from(
+        &self,
+        base: Option<CommitId>,
+        tip: CommitId,
+    ) -> BTreeMap<(u32, i64), Change> {
+        let mut out = BTreeMap::new();
+        for commit in self.history_since(base, tip) {
+            for change in self.changes_of(commit) {
+                out.insert((change.table, change.key), change.clone());
+            }
+        }
+        out
+    }
+
+    /// Commits reachable from `tip` but not from `base`, parents first.
+    fn history_since(&self, base: Option<CommitId>, tip: CommitId) -> Vec<CommitId> {
+        let excluded = base.map(|id| self.ancestors(id)).unwrap_or_default();
+        let mut seen = std::collections::BTreeSet::new();
+        let mut order = Vec::new();
+        self.collect_history(tip, &excluded, &mut seen, &mut order);
+        order
+    }
+
+    fn collect_history(
+        &self,
+        id: CommitId,
+        excluded: &std::collections::BTreeSet<CommitId>,
+        seen: &mut std::collections::BTreeSet<CommitId>,
+        order: &mut Vec<CommitId>,
+    ) {
+        if excluded.contains(&id) || !seen.insert(id) {
+            return;
+        }
+        if let Some(commit) = self.commits.get(&id) {
+            for parent in &commit.parents {
+                self.collect_history(*parent, excluded, seen, order);
+            }
+        }
+        order.push(id);
+    }
+
+    /// Row image at `commit`, folding its ancestry.  `None` means the row does
+    /// not exist (or no image was recorded).
+    pub fn row_at(&self, commit: CommitId, table: u32, key: i64) -> Option<RowImage> {
+        let mut row = None;
+        for id in self.history_since(None, commit) {
+            for change in self.changes_of(id) {
+                if change.table == table && change.key == key {
+                    row = if change.op == ChangeOp::Delete {
+                        None
+                    } else {
+                        change.after.clone()
+                    };
+                }
+            }
+        }
+        row
     }
 
     /// Merge `other` into the branch, rejecting row-level conflicts.
@@ -300,6 +505,24 @@ impl CommitGraph {
         txn: &WriteTxn,
         other: CommitId,
         message: impl Into<String>,
+    ) -> Result<CommitId, TxnError> {
+        self.merge_write_checked_with(txn, other, message, &AcceptAll)
+    }
+
+    /// Same as [`Self::merge_write_checked`], but runs `check` on the merged
+    /// change set before the merge commit is written.
+    ///
+    /// A three-way merge only sees row-level changes.  Tables can depend on each
+    /// other (foreign keys, an entity whose existence depends on a value another
+    /// side changed), so an engine that keeps a materialized view should reject
+    /// merges that break such invariants here: returning an error aborts the
+    /// merge and no commit is created.
+    pub fn merge_write_checked_with(
+        &mut self,
+        txn: &WriteTxn,
+        other: CommitId,
+        message: impl Into<String>,
+        check: &dyn MergeCheck,
     ) -> Result<CommitId, TxnError> {
         let head = self
             .branches
@@ -313,14 +536,13 @@ impl CommitGraph {
             });
         }
         let merged = self.merge_changes(head, other);
-        if let Some((table, key)) = merged.conflicts.first() {
-            return Err(TxnError::Conflict {
-                table: *table,
-                key: *key,
-            });
+        if !merged.conflicts.is_empty() {
+            return Err(TxnError::Conflicts(merged.conflicts));
         }
+        check.check(self, &merged.changes)?;
         self.new_commit_with(vec![head, other], &txn.branch, &message.into(), merged.changes)
     }
+
     /// True when `ancestor` is reachable from `descendant` through parents.
     pub fn is_ancestor(&self, ancestor: CommitId, descendant: CommitId) -> bool {
         if ancestor == descendant {
