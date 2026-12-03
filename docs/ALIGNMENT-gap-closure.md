@@ -326,6 +326,29 @@ REOPEN BRANCH <name>
   默认 Abort、混合策略全量失败与切换、SET MERGE POLICY 解析、catalog 变更随 merge 传递、
   同值收敛、catalog 冲突中止、LWW 双向择新），`tests/txn_merge.rs` 8 例。
 
+### 12.5 合并/冲突测试矩阵（2026-12-03 核查）
+
+| 维度 | 用例 | 覆盖测试 |
+|---|---|---|
+| 行三方合并 | 不相交、同值收敛、同 op 不同值、op 不同、双删、分叉前变更不重放 | `tests/txn_merge.rs` 1–6 |
+| 冲突返回 | 一次返回全部冲突 | `every_conflict_is_reported` |
+| 不变式钩子 | checked 路径拒绝、recorded 路径同样校验且不写提交 | `merge_validator_can_reject_cross_table_invariant_breaks`、`recorded_merge_runs_the_invariant_check` |
+| 写入模式 | checked 无视 Record（仍 abort）、recorded 无视 Abort（仍记录）、默认 Abort | `checked_merge_aborts_even_when_the_table_records_conflicts`、`recorded_merge_ignores_the_abort_policy`、`merge_policy_defaults_to_abort` |
+| 落表与查询 | MERGE 记录冲突、SHOW CONFLICTS（含 base/ours/theirs 镜像） | `merge_reports_row_conflicts`、`show_conflicts_includes_the_base_image` |
+| RESOLVE | OURS、THEIRS（更新）、THEIRS（删除）、DELETE、行字面量、未知冲突、部分解决 | `resolve_*`、`resolving_one_conflict_leaves_the_others_active` |
+| 按表策略 | 混合 Abort/Record 全量失败、策略切换、分支隔离 | `per_table_policy_mixes_abort_and_record`、`set_merge_policy_parses_and_applies` |
+| LWW | 时间缺失、时间并列、时间优先（id 顺序双向相反）、update vs delete（两向） | `lww_*` 4 例 + `lww_resolves_delete_versus_update` |
+| catalog 合并 | 源侧变更传递、同值收敛、冲突中止、ours 保留、不相交并集、安装 base+delta、合并后影响后续 merge | `catalog_*` 7 例 |
+| 持久化 | 策略变更是 catalog 提交、serde 往返、install 幂等 | `merge_policy_is_a_versioned_catalog_commit`、`catalog_snapshot_roundtrips_through_serde`、`installed_base_catalog_composes_with_branch_deltas` |
+
+已知未覆盖（非本轮范围）：
+
+- LWW 的 insert-vs-insert / insert-vs-delete（新键）语义；
+- catalog 冲突目前只能 abort，没有 catalog 级 RESOLVE；
+- 同一键“解决后再次被合并冲突”的重复冲突序列；
+- 多冲突 SHOW 的行顺序（当前由 BTreeMap 按 table/key 决定）未显式断言；
+- 合并策略/冲突与 AS OF 快照读的组合。
+
 ## 13. 统计版本 / 统计驱动编码 / 线性 Arrow Window / RANGE 偏移（2026-12-03）
 
 ### 13.1 统计可更新，版本进计划键
