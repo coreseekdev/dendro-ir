@@ -44,9 +44,12 @@ bitcode 往返保留类型；禁止 `Operator.output == None` 的新计划（leg
 - `LowerOptions` 增加 `column_types`/`table_columns`，scan/filter/project/join/sort/limit/
   distinct/semi/setop/window/aggregate 都会写 `Operator.output`（values 源没有类型信息，保持 None）；
 - `meta::TableConstraints`（unique/foreign_keys/checks）进入 `TableDef`，serde 可持久化；
-- 测试：`tests/typecheck.rs`（7 例）覆盖谓词类型、schema 传播、约束往返、
+- 测试：`tests/typecheck.rs`（8 例）覆盖谓词类型、schema 传播、约束往返、
   aggregate/window 参数类型（sum/avg 需数值、min/max/lag/lead 需可比、索引越界）；
-- 剩余：values 源的类型推断（该源没有列类型信息）。
+- `std.values` 增加可选 `types` 属性（`i64,i32,bool,text,float,decimal`），
+  降界按它建立 schema；没有该属性时保持 unknown。**不做字面量推断**：
+  `"1"` 既可能是 int 也可能是 text，`NULL`/decimal 也无从判断，
+  类型必须由 binder 提供（这是 H1 的边界，不是遗漏）。
 
 ### H2 存储/快照契约
 

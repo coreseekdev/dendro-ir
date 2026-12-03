@@ -167,6 +167,22 @@ impl Lowerer<'_> {
         match op.name.as_str() {
             "std.values" => {
                 let id = self.add(ExecOp::Source(SourceKind::Values), Vec::new(), Vec::new());
+                // The frontend supplies `types` (comma separated); the IR never
+                // guesses a type from a literal row.
+                if let Some(Attr::Str(spec)) = op.attrs.get("types") {
+                    let columns = spec
+                        .split(',')
+                        .filter(|part| !part.trim().is_empty())
+                        .enumerate()
+                        .map(|(index, token)| ColumnType {
+                            id: None,
+                            name: format!("c{index}"),
+                            ty: type_from_token(token.trim()),
+                            nullable: true,
+                        })
+                        .collect::<Vec<_>>();
+                    self.fragment.operator_mut(id).output = Some(RelType::new(columns));
+                }
                 self.bind(op, id);
             }
             "std.scan" => {
@@ -1086,6 +1102,21 @@ impl Lowerer<'_> {
                 .collect(),
             _ => Vec::new(),
         }
+    }
+}
+
+fn type_from_token(token: &str) -> Type {
+    match token.to_ascii_lowercase().as_str() {
+        "i64" | "int" | "bigint" => Type::I64,
+        "i32" | "integer" => Type::I32,
+        "bool" | "boolean" => Type::Bool,
+        "text" | "string" | "varchar" => Type::Text,
+        "float" | "f64" | "double" => Type::Other("float".to_string()),
+        "decimal" | "numeric" => Type::Decimal {
+            precision: None,
+            scale: None,
+        },
+        other => Type::Other(other.to_string()),
     }
 }
 

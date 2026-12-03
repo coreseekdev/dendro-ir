@@ -42,7 +42,9 @@ def TableSymbol : Std_Op<"table", [Pure, Symbol]> {
 }
 
 def Values : Std_RelOp<"values"> {
-  let arguments = (ins ListAttr<StrAttr>:$rows);
+  // `types` is optional: "i64,i32,bool,text,float,decimal" in column order.
+  // The frontend supplies it; the IR never guesses a type from a literal.
+  let arguments = (ins ListAttr<StrAttr>:$rows, OptionalAttr<StrAttr>:$types);
   let assemblyFormat = "attr-dict `:` type($result)";
 }
 
