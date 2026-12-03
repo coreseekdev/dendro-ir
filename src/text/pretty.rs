@@ -448,7 +448,12 @@ impl Parser {
                     } else {
                         false
                     };
-                    columns.push(ColumnType { name, ty, nullable });
+                    columns.push(ColumnType {
+                    id: None,
+                    name,
+                    ty,
+                    nullable,
+                });
                     if matches!(self.peek(), Some(Tok::Comma)) {
                         self.pos += 1;
                     }

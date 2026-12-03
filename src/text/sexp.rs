@@ -400,7 +400,12 @@ fn parse_type(node: &Node) -> Result<Type, String> {
                 let name = atom(col.first()).ok_or("column name missing")?.to_string();
                 let ty = parse_type(col.get(1).ok_or("column type missing")?)?;
                 let nullable = matches!(col.get(2), Some(Node::Atom(s)) if s == "?");
-                columns.push(ColumnType { name, ty, nullable });
+                columns.push(ColumnType {
+                    id: None,
+                    name,
+                    ty,
+                    nullable,
+                });
             }
             Ok(Type::Rel(RelType { columns }))
         }

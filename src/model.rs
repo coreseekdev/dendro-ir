@@ -65,8 +65,39 @@ pub struct RelType {
     pub columns: Vec<ColumnType>,
 }
 
+/// Stable column identity.  Assigned once when a relation schema is bound and
+/// referenced by expressions, so renames, projections and pushdown cannot
+/// silently retarget a column.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct ColId(pub u32);
+
+/// Monotonic allocator for [`ColId`].  One registry per bind session.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ColumnRegistry {
+    next: u32,
+}
+
+impl ColumnRegistry {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn fresh(&mut self) -> ColId {
+        let id = ColId(self.next);
+        self.next += 1;
+        id
+    }
+
+    pub fn allocated(&self) -> u32 {
+        self.next
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct ColumnType {
+    /// `None` until the schema is bound; unbound columns keep the historical
+    /// name-based equality so existing modules stay comparable.
+    pub id: Option<ColId>,
     pub name: String,
     pub ty: Type,
     pub nullable: bool,
@@ -78,11 +109,37 @@ impl RelType {
             columns: columns.into_iter().collect(),
         }
     }
+
+    /// Assign ids to every unbound column, leaving already-bound ones intact.
+    pub fn bind_ids(&self, registry: &mut ColumnRegistry) -> Self {
+        Self {
+            columns: self
+                .columns
+                .iter()
+                .map(|column| {
+                    let mut column = column.clone();
+                    if column.id.is_none() {
+                        column.id = Some(registry.fresh());
+                    }
+                    column
+                })
+                .collect(),
+        }
+    }
+
+    pub fn column_by_id(&self, id: ColId) -> Option<&ColumnType> {
+        self.columns.iter().find(|column| column.id == Some(id))
+    }
+
+    pub fn bound(&self) -> bool {
+        self.columns.iter().all(|column| column.id.is_some())
+    }
 }
 
 impl ColumnType {
     pub fn required(name: impl Into<String>, ty: Type) -> Self {
         Self {
+            id: None,
             name: name.into(),
             ty,
             nullable: false,
@@ -91,10 +148,16 @@ impl ColumnType {
 
     pub fn nullable(name: impl Into<String>, ty: Type) -> Self {
         Self {
+            id: None,
             name: name.into(),
             ty,
             nullable: true,
         }
+    }
+
+    pub fn with_id(mut self, id: ColId) -> Self {
+        self.id = Some(id);
+        self
     }
 }
 

@@ -1,0 +1,59 @@
+# Gap 对齐：决策与落地顺序（2026-12-02）
+
+本文件记录与参考库（TiDB / CockroachDB / DuckDB / Turso / FDB Record Layer）对比后
+确认的 17 项 gap、已定决策，以及每项的验收标准。它是 `DESIGN-ir-cascades-bitcode-vm.md`
+§9 的上游：§9 记“做完了什么”，本文件记“还差什么、怎么补”。
+
+## 1. 已定决策
+
+| 决策 | 选择 | 理由 |
+|---|---|---|
+| D1 单一 std 源 | `tools/tblgen/std.td` 为唯一事实源；`ops/std.td` 的能力**逐项合并**进去后再退役，不盲目删除 | 与 LLVM 工具链同源；但两边各有对方没有的 op（见 §2），删除会丢能力 |
+| D2 列身份 | 全局 `ColId(u32)`（`model::ColId` + `ColumnRegistry`），表达式引用 id | 跨投影/下推/改名稳定；贴近 Cockroach `ColumnID` |
+| D3 表达式模型 | 采用 tblgen 侧细粒度 op（`field`/`compare`/`logic`/`arith`/`not`/`concat`），逐步替换 `std.binary`/`std.unary`/`std.column` | 规则匹配按 op 分派；两套并存只到迁移完成（P5 前收敛） |
+
+## 2. G1 合并基线（合并前的事实）
+
+两套定义各 35 个 `std.*` op，22 个同名，13 vs 13 各自独有：
+
+- 仅执行表（`ops/*.td` → `ops_gen`）：`binary br column cond_br const expr iterative_scan nested
+  semi_join subquery_scan unary unreachable upsert`
+- 仅 tblgen 表（`tools/tblgen/std.td` → `schema_std_gen`）：`arith bool_literal compare concat
+  delete field insert logic not recursive_cte subquery table update`
+- 形状差异：`std.cte` 执行表 2 个 operand（body 作 operand），tblgen 0 个（body 作 region）
+
+`tests/std_parity.rs` 把这三个差异锁成常量：任何一侧增删 op 而未更新锁文件都会失败，
+确保合并过程只做“搬移 + 对齐”，不做静默删除。
+
+## 3. 17 项 gap 与对齐方案
+
+| # | Gap | 对齐方案 | 验收 |
+|---|---|---|---|
+| G1 | 两套 std | 按 §2 逐项迁入 tblgen：先补控制流（br/cond_br/unreachable）、再补 relational（semi_join/upsert/subquery_scan/iterative_scan）、最后把 `std.cte` 统一为 region 形态；执行链改为读 `schema_std_gen` 后删除 `ops/std.td` | `std_parity` 两张清单清空、只剩 cte 一处形状差异并有迁移说明 |
+| G2 | 列身份 name-based | `ColId`/`ColumnRegistry`（已落地）；`std.field` 从 `index+name` 改为 `col_id`，scan 输出 schema 绑 id | 表达式不再按名字定位列；改名不影响引用 |
+| G3 | 无 plan hash/cache key | `plan_key::PlanKey{hash,params,catalog_version,branch,isa_version}`（已落地），hash 覆盖 canonical 编码 | 同 plan 同 key、catalog/branch 变化不复用 |
+| G4 | 统计未进代价 | `CostModel` 从 `meta::TableStats` 取行数/NDV；`Implement`/`IndexScan` 用选择性而非常数 | 同一 SQL 在统计变化后计划变化可解释 |
+| G5 | branch/snapshot 不在权威 IR | `std.scan` 增 `as_of`/`branch` 属性；`ScanSpec` 增 snapshot 字段；`Source` operator 携带 | bitcode 往返保留 branch |
+| G6 | 规则集窄 | 补 join 实现族（hash/merge/nested-loop 选择）、setop/distinct/window 规则 | 每类规则有单测 + 成本对比 |
+| G7 | 编码无 field-id | record 引入 field id 表，未知字段可跳过 | 旧版本文件可被新 reader 读（前向兼容用例） |
+| G8 | 无列裁剪/投影下推 | `PruneColumns`/`PushProjectIntoScan` 规则 + scan 输出列集 | TPC-H 类查询列数下降 |
+| G9 | DML 无 token/returning | DML token 与 returning 形状写进 exec_plan | INSERT..RETURNING 端到端 |
+| G10 | 引擎专属 payload | 按引擎扩 `ScanSpec` 变体（columnar/vector/FTS） | 变体不进通用路径 |
+| G11 | 无 golden 编码基线 | `tests/golden/*.bc` + diff 测试 | 编码变更需显式更新 golden |
+| G12 | 无 flow 级调度 | DistSQL 式 flow（router/stream）+ locality | 多节点计划可解释到 flow |
+| G13 | 无直方图/函数依赖 | 统计结构扩展 | — |
+| G14 | 无自适应 filter | 运行时重新优化钩子 | — |
+| G15 | 无编码选择 | 字典/bitpack 选择 | — |
+| G16 | 无 data skipping | min-max 裁剪 + late materialization | — |
+| G17 | 无表达式 JIT | 向量化表达式编译 | — |
+
+## 4. 落地顺序
+
+1. G1 合并（先补 op、再切消费方、最后删旧表），每步以 `std_parity` 收敛为准。
+2. G2 接线：`std.field` 用 `ColId`，scan schema 绑 id（依赖 G1 的 `field` 成为唯一实现）。
+3. G3 接线：`ExecutionPlan` 生成 `PlanKey`，写入 `BitcodeMetadata.plan_hash`。
+4. G4 代价模型接统计。
+5. G5 branch/snapshot 进 scan 与 bitcode。
+6. G6 规则集扩充；G8 列裁剪随之。
+7. G7/G11 编码演进与 golden。
+8. G9/G10/G12 按产品需要排期；G13–G17 为 v1 之后。
