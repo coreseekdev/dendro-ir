@@ -7,23 +7,13 @@ use std::collections::BTreeMap;
 
 use crate::scalar::Value;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct StreamingSpec {
     /// Allowed lateness; rows older than watermark - lag are late.
     pub watermark_lag_ms: u64,
     pub state_ttl_ms: Option<u64>,
     /// Whether the operator emits retractions for updated keys.
     pub retractions: bool,
-}
-
-impl Default for StreamingSpec {
-    fn default() -> Self {
-        Self {
-            watermark_lag_ms: 0,
-            state_ttl_ms: None,
-            retractions: false,
-        }
-    }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
