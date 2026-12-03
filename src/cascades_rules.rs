@@ -372,6 +372,162 @@ pub fn with_decorrelation() -> Cascades {
     cascades
 }
 
+/// Rewrite `Limit(Project(x))` into `Project(Limit(x))` so the limit can sit
+/// closer to the scan.
+pub struct LimitOverProject;
+
+impl Rule for LimitOverProject {
+    fn name(&self) -> &str {
+        "limit-over-project"
+    }
+
+    fn kind(&self) -> RuleKind {
+        RuleKind::Normalize
+    }
+
+    fn apply(&self, memo: &mut Memo, group: GroupId) -> Result<Vec<GroupId>, String> {
+        let limit = memo.group(group).exprs.iter().copied().find(|expr| {
+            let expression = memo.expr(*expr);
+            !expression.physical && expression.op == OpKind::Limit && expression.children.len() == 1
+        });
+        let Some(limit) = limit else {
+            return Ok(Vec::new());
+        };
+        let project_group = memo.expr(limit).children[0];
+        let project = memo.group(project_group).exprs.iter().copied().find(|expr| {
+            let expression = memo.expr(*expr);
+            !expression.physical && expression.op == OpKind::Project && expression.children.len() == 1
+        });
+        let Some(project) = project else {
+            return Ok(Vec::new());
+        };
+        let source = memo.expr(project).children[0];
+        let already = memo.group(group).exprs.iter().any(|expr| {
+            let expression = memo.expr(*expr);
+            expression.op == OpKind::Project && expression.children.len() == 1
+        });
+        if already {
+            return Ok(Vec::new());
+        }
+        let logical = memo.group(source).logical.clone();
+        let inner = memo.add_group(logical);
+        let mut lowered_limit = MemoExpr::logical(OpKind::Limit, vec![source]);
+        lowered_limit.payload = memo.expr(limit).payload.clone();
+        memo.add_expr(inner, lowered_limit);
+        let mut lifted = MemoExpr::logical(OpKind::Project, vec![inner]);
+        lifted.payload = memo.expr(project).payload.clone();
+        memo.add_expr(group, lifted);
+        Ok(vec![inner])
+    }
+}
+
+/// `Join(Join(x, y), z)` also gets the `Join(x, Join(y, z))` shape.
+pub struct JoinAssociate;
+
+impl Rule for JoinAssociate {
+    fn name(&self) -> &str {
+        "join-associate"
+    }
+
+    fn kind(&self) -> RuleKind {
+        RuleKind::Explore
+    }
+
+    fn apply(&self, memo: &mut Memo, group: GroupId) -> Result<Vec<GroupId>, String> {
+        let join = memo.group(group).exprs.iter().copied().find(|expr| {
+            let expression = memo.expr(*expr);
+            !expression.physical && expression.op == OpKind::Join && expression.children.len() == 2
+        });
+        let Some(join) = join else {
+            return Ok(Vec::new());
+        };
+        let children = memo.expr(join).children.clone();
+        let (left, right) = (children[0], children[1]);
+        let inner = memo.group(left).exprs.iter().copied().find(|expr| {
+            let expression = memo.expr(*expr);
+            !expression.physical && expression.op == OpKind::Join && expression.children.len() == 2
+        });
+        let Some(inner) = inner else {
+            return Ok(Vec::new());
+        };
+        let inner_children = memo.expr(inner).children.clone();
+        let (x, y) = (inner_children[0], inner_children[1]);
+        let already = memo.group(group).exprs.iter().any(|expr| {
+            let expression = memo.expr(*expr);
+            expression.op == OpKind::Join && expression.children.len() == 2 && expression.children[0] == x
+        });
+        if already {
+            return Ok(Vec::new());
+        }
+        let logical = memo.group(right).logical.clone();
+        let tail = memo.add_group(logical);
+        memo.add_expr(tail, MemoExpr::logical(OpKind::Join, vec![y, right]));
+        memo.add_expr(group, MemoExpr::logical(OpKind::Join, vec![x, tail]));
+        Ok(vec![tail])
+    }
+}
+
+/// Push a filter below an aggregate when the predicate only references group
+/// keys.  The filter carries `keys_only=1`, set by the binder once it has
+/// proven that property.
+pub struct AggregatePushdown;
+
+impl Rule for AggregatePushdown {
+    fn name(&self) -> &str {
+        "aggregate-pushdown"
+    }
+
+    fn kind(&self) -> RuleKind {
+        RuleKind::Normalize
+    }
+
+    fn apply(&self, memo: &mut Memo, group: GroupId) -> Result<Vec<GroupId>, String> {
+        let aggregate = memo.group(group).exprs.iter().copied().find(|expr| {
+            let expression = memo.expr(*expr);
+            !expression.physical && expression.op == OpKind::Aggregate && expression.children.len() == 1
+        });
+        let Some(aggregate) = aggregate else {
+            return Ok(Vec::new());
+        };
+        let filter_group = memo.expr(aggregate).children[0];
+        let filter = memo.group(filter_group).exprs.iter().copied().find(|expr| {
+            let expression = memo.expr(*expr);
+            !expression.physical
+                && expression.op == OpKind::Filter
+                && expression.children.len() == 1
+                && expression.payload.get("keys_only").map(String::as_str) == Some("1")
+        });
+        let Some(filter) = filter else {
+            return Ok(Vec::new());
+        };
+        if memo.group(group).exprs.iter().any(|expr| {
+            memo.expr(*expr).payload.get("pushed").map(String::as_str) == Some("1")
+        }) {
+            return Ok(Vec::new());
+        }
+        let source = memo.expr(filter).children[0];
+        let logical = memo.group(source).logical.clone();
+        let pushed_filter = memo.add_group(logical);
+        let mut filter_expr = MemoExpr::logical(OpKind::Filter, vec![source]);
+        filter_expr.payload = memo.expr(filter).payload.clone();
+        memo.add_expr(pushed_filter, filter_expr);
+        let mut pushed = MemoExpr::logical(OpKind::Aggregate, vec![pushed_filter]);
+        pushed.payload = memo.expr(aggregate).payload.clone();
+        pushed.payload.insert("pushed".to_string(), "1".to_string());
+        memo.add_expr(group, pushed);
+        Ok(vec![pushed_filter])
+    }
+}
+
+/// Default rules plus limit-over-project and join association.
+pub fn with_reorder_rules() -> Cascades {
+    let mut cascades = default_implementation_rules();
+    cascades.add_rule(LimitOverProject);
+    cascades.add_rule(JoinAssociate);
+    cascades.add_rule(AggregatePushdown);
+    cascades
+}
+
 /// Property-driven enforcer: if a group contains a requirement that no physical
 /// alternative satisfies, create a new group with a Sort/Exchange enforcer.
 pub struct EnforceProperties {

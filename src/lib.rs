@@ -31,6 +31,7 @@ pub mod pass;
 pub mod payload;
 pub mod plan_cache;
 pub mod plan_key;
+pub mod plan_passes;
 pub mod policy;
 pub mod rls;
 pub mod schema_gen;

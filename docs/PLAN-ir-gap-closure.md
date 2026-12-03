@@ -191,6 +191,9 @@ S10 placement/coverage 最后
 - `lower()` 只接受单 block，`subquery_scan/cte` 未映射；
 - lowering 未设置 `Operator.output`（S3 的 schema 字段目前要靠手搭计划才能验证）。
 
+- S8（完成）：`plan_passes::eliminate_redundant_sorts`（属性满足即删 Sort，消费者重连、算子重编号）；
+  `LimitOverProject`、`JoinAssociate`、`AggregatePushdown` 三条 Normalize/Explore 规则，
+  `with_reorder_rules()` 组合。测试 `tests/rules_extra.rs`（6 例）。
 - S7（完成）：`run` 支持多 block 顺序 lowering；`std.subquery_scan` 内联、`std.cte` body 内联；
   嵌套错误保留内层算子名。测试 `tests/lower_regions.rs`（4 例）。
 - S6（完成）：LIMIT 在 Value/Arrow 线性与 DAG 均生效（payload `[limit, offset]`）；
