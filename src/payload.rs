@@ -75,6 +75,10 @@ pub struct ScanSpec {
     pub engine_payload: Vec<u32>,
     /// Column encoding chosen by the planner.
     pub encoding: Option<ColumnEncoding>,
+    /// Coverage interval `[start, end]` of the scanned keyspace.
+    pub coverage: Option<(i64, i64)>,
+    /// Placement hint: the node that owns the range.
+    pub locality: Option<u32>,
 }
 
 const NO_INDEX: u32 = u32::MAX;
@@ -123,6 +127,16 @@ impl ScanSpec {
         self
     }
 
+    pub fn with_coverage(mut self, start: i64, end: i64) -> Self {
+        self.coverage = Some((start, end));
+        self
+    }
+
+    pub fn with_locality(mut self, node: u32) -> Self {
+        self.locality = Some(node);
+        self
+    }
+
     pub fn encode(&self) -> Vec<u32> {
         let mut out = vec![self.table, self.index.unwrap_or(NO_INDEX)];
         out.push(self.keys.len() as u32);
@@ -149,6 +163,14 @@ impl ScanSpec {
         out.extend(self.engine_payload.iter().copied());
         out.push(self.encoding.map_or(0, |_| 1));
         out.push(self.encoding.map_or(0, |encoding| encoding.as_u32()));
+        out.push(self.coverage.map_or(0, |_| 1));
+        let (start, end) = self.coverage.unwrap_or((0, 0));
+        out.push(start as u64 as u32);
+        out.push((start as u64 >> 32) as u32);
+        out.push(end as u64 as u32);
+        out.push((end as u64 >> 32) as u32);
+        out.push(self.locality.map_or(0, |_| 1));
+        out.push(self.locality.unwrap_or(0));
         out
     }
 
@@ -235,6 +257,25 @@ impl ScanSpec {
             }
             cursor += 2;
         }
+        let mut coverage = None;
+        let mut locality = None;
+        if cursor < payload.len() {
+            if cursor + 7 > payload.len() {
+                return Err("payload: scan placement truncated".to_string());
+            }
+            if payload[cursor] != 0 {
+                let start = ((payload[cursor + 2] as u64) << 32 | payload[cursor + 1] as u64) as i64;
+                let end = ((payload[cursor + 4] as u64) << 32 | payload[cursor + 3] as u64) as i64;
+                if start > end {
+                    return Err("payload: coverage start is after end".to_string());
+                }
+                coverage = Some((start, end));
+            }
+            if payload[cursor + 5] != 0 {
+                locality = Some(payload[cursor + 6]);
+            }
+            cursor += 7;
+        }
         if cursor != payload.len() {
             return Err("payload: scan spec has trailing words".to_string());
         }
@@ -248,6 +289,8 @@ impl ScanSpec {
             engine,
             engine_payload,
             encoding,
+            coverage,
+            locality,
         })
     }
 }

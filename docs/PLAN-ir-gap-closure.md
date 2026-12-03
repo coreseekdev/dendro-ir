@@ -169,7 +169,7 @@ S10 placement/coverage 最后
 
 ## 6. 执行记录
 
-状态：**S1–S5 全部完成**；下一阶段为 S6–S10（见下）。
+状态：**S1–S10 全部完成**。下一阶段待定（见 §7 风险与后续方向）。
 
 ### 6.1 下一阶段（S6–S10）的执行顺序与出口条件
 
@@ -191,6 +191,11 @@ S10 placement/coverage 最后
 - `lower()` 只接受单 block，`subquery_scan/cte` 未映射；
 - lowering 未设置 `Operator.output`（S3 的 schema 字段目前要靠手搭计划才能验证）。
 
+- S10（完成）：`ScanSpec` 增加 `coverage: Option<(i64,i64)>` 与 `locality: Option<u32>`，
+  编解码带区间校验（start > end 报错），旧 payload 缺尾部解码为 None。测试 `tests/placement.rs`（3 例）。
+- S9（完成）：`src/text/plan.rs` 的 `print`/`parse`（line-oriented）：含 txn 与 exchange 行，
+  print→parse 等价、再编码字节一致；标量程序体不入文本，parse 遇到 scalars 显式报错（代码以 bitcode 为准）。
+  测试 `tests/text_plan.rs`（5 例）。
 - S8（完成）：`plan_passes::eliminate_redundant_sorts`（属性满足即删 Sort，消费者重连、算子重编号）；
   `LimitOverProject`、`JoinAssociate`、`AggregatePushdown` 三条 Normalize/Explore 规则，
   `with_reorder_rules()` 组合。测试 `tests/rules_extra.rs`（6 例）。
