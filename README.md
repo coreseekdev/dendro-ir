@@ -1,6 +1,32 @@
 # dendro-ir
 
 Dendro IR v2: MLIR/LLVM-style SSA core for SQL（标准 SQL 核心方言 + 能力表）。
+
+## 快速上手
+
+```sh
+cargo test --workspace
+cargo clippy --all-targets
+allium check spec/logical.allium && allium check spec/execution.allium
+allium analyse spec/logical.allium && allium analyse spec/execution.allium
+
+# 重新生成 std dialect schema（llvm-tblgen 需在 PATH 中）
+cargo run -p dendro-tblgen -- --td tools/tblgen/std.td --out tools/tblgen/out/std.gen.rs
+cargo run -p dendro-tblgen -- --td tools/tblgen/std.td --target dendro-ir --out src/schema_std_gen.rs
+```
+
+内联 `VALUES` 的类型由前端 binder 显式提供，IR 不从字面量推断：
+
+```text
+// 两列 (i64, text)，两行
+%v = std.values {
+  rows = [["1", "alice"], ["2", "bob"]],
+  types = "i64,text"
+} : !rel<...>
+```
+
+降界后得到 `Source(Values)`，输出 schema 为 `c0: i64`、`c1: text`；没有 `types` 时
+schema 保持 unknown（详见 docs/DESIGN-ir-std.md §2.1.1）。
 设计文档见 docs/；仓库纪律与分层 dialect 架构见上游 [dendro](https://github.com/coreseekdev/dendro) 的 docs/DESIGN-catalog-statement-ir.md §8。
 表达方式与 TableGen 生成机制：docs/DESIGN-ir-expression.md；原型 schema 在 tools/tblgen/。
 TableGen 生成器最小闭环：`cargo run -p dendro-tblgen`（见 tools/tblgen/README.md）。
