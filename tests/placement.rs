@@ -18,12 +18,11 @@ fn inverted_coverage_is_rejected() {
 
 #[test]
 fn legacy_payload_without_placement_decodes() {
-    let spec = ScanSpec::new(1).with_keys([0]);
-    let mut payload = spec.encode();
-    let tail = payload.len() - 7;
-    payload.truncate(tail);
+    // Base + snapshot block + empty engine block + empty encoding block.
+    let payload = vec![1, u32::MAX, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
     let decoded = ScanSpec::decode(&payload).unwrap();
     assert_eq!(decoded.coverage, None);
     assert_eq!(decoded.locality, None);
     assert_eq!(decoded.keys, vec![0]);
+    assert_eq!(decoded.tombstone_at, None);
 }

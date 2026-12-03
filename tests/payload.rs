@@ -82,10 +82,8 @@ fn scan_spec_carries_snapshot_and_branch() {
 
 #[test]
 fn legacy_scan_payload_decodes_without_snapshot() {
-    let spec = ScanSpec::new(5).with_keys([0]);
-    let mut payload = spec.encode();
-    let tail = payload.len() - 17;
-    payload.truncate(tail);
+    // Old payloads end after the range block: table, index, keys, ranges.
+    let payload = vec![5, u32::MAX, 1, 0, 0];
     let decoded = ScanSpec::decode(&payload).unwrap();
     assert_eq!(decoded.as_of, None);
     assert_eq!(decoded.branch, None);
@@ -105,11 +103,11 @@ fn scan_spec_carries_engine_payload() {
 
 #[test]
 fn legacy_payload_without_engine_decodes() {
-    let spec = ScanSpec::new(9).with_keys([1]);
-    let mut payload = spec.encode();
-    let tail = payload.len() - 12;
-    payload.truncate(tail);
+    // Snapshot block (5 words) + empty engine block (3 words), no later tail.
+    let payload = vec![9, u32::MAX, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0];
     let decoded = ScanSpec::decode(&payload).unwrap();
     assert_eq!(decoded.engine, None);
     assert!(decoded.engine_payload.is_empty());
+    assert_eq!(decoded.deletion_vector, None);
+    assert_eq!(decoded.retention_start, None);
 }
