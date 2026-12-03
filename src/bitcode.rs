@@ -1197,6 +1197,7 @@ const STEP_OR: u32 = 15;
 const STEP_CAST: u32 = 16;
 const STEP_LIKE: u32 = 17;
 const STEP_SELECT: u32 = 18;
+const STEP_CALL: u32 = 19;
 
 fn encode_string(out: &mut Vec<u32>, value: &str) {
     out.push(value.len() as u32);
@@ -1292,6 +1293,12 @@ fn encode_scalar_program(program: &ScalarProgram) -> Vec<u32> {
                 out.push(escape.map_or(0, |ch| ch as u32));
             }
             ScalarStep::Select => out.push(STEP_SELECT),
+            ScalarStep::Call { name, argc } => {
+                out.push(STEP_CALL);
+                out.push(u32::from(*argc));
+                out.push(name.chars().count() as u32);
+                out.extend(name.chars().map(|ch| ch as u32));
+            }
             ScalarStep::Nop => out.push(STEP_NOP),
             ScalarStep::And => out.push(STEP_AND),
             ScalarStep::Or => out.push(STEP_OR),
@@ -1347,6 +1354,20 @@ fn decode_scalar_program(operands: &[u32]) -> Result<ScalarProgram, String> {
                 ScalarStep::Like { negated, escape }
             }
             STEP_SELECT => ScalarStep::Select,
+            STEP_CALL => {
+                let argc = cursor.next()?;
+                let len = cursor.next()? as usize;
+                let mut name = String::new();
+                for _ in 0..len {
+                    let ch = char::from_u32(cursor.next()?)
+                        .ok_or_else(|| "bitcode: invalid function name".to_string())?;
+                    name.push(ch);
+                }
+                ScalarStep::Call {
+                    name,
+                    argc: argc as u16,
+                }
+            }
             STEP_COLUMN => ScalarStep::Column(cursor.next()?),
             STEP_CONST_NULL => ScalarStep::Const(Value::Null),
             STEP_CONST_BOOL => ScalarStep::Const(Value::Bool(cursor.next()? != 0)),

@@ -221,3 +221,48 @@ fn case_becomes_nested_selects() {
     assert_eq!(case_value(false, true), Value::Int(20));
     assert_eq!(case_value(false, false), Value::Int(30));
 }
+
+#[test]
+fn function_call_lowers_and_evaluates_builtins() {
+    let mut module = Module::new();
+    let (_func, entry) = module.add_function("q", vec![], plan_type());
+    let (_values, values) = module.add_op(entry, "std.values", vec![], vec![plan_type()], BTreeMap::new(), vec![]);
+    let (_field, field) = module.add_op(
+        entry,
+        "std.field",
+        vec![values[0]],
+        vec![Type::Text],
+        attrs(&[("col_id", Attr::Int(0))]),
+        vec![],
+    );
+    let (_function, function) = module.add_op(
+        entry,
+        "std.function",
+        vec![field[0]],
+        vec![Type::Text],
+        attrs(&[("name", Attr::Str("lower".to_string()))]),
+        vec![],
+    );
+    let (_project, projected) = module.add_op(
+        entry,
+        "std.project",
+        vec![values[0], function[0]],
+        vec![plan_type()],
+        BTreeMap::new(),
+        vec![],
+    );
+    module.add_op(entry, "std.return", vec![projected[0]], vec![], BTreeMap::new(), vec![]);
+    let plan = lower(&module, &options()).expect("lower function");
+    let project = plan
+        .fragment(FragmentId(0))
+        .operators
+        .iter()
+        .find(|operator| matches!(operator.op, ExecOp::Project))
+        .expect("project");
+    let program = plan.scalar_programs[project.scalars[0] as usize].clone();
+    assert_eq!(
+        program.eval_row(&[Value::Text("ABC".to_string())], &[]).unwrap(),
+        Value::Text("abc".to_string())
+    );
+}
+

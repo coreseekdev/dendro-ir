@@ -80,9 +80,20 @@ entity ScanSpec {
     tombstone_at: Integer?
 }
 
+value ConstraintKind {
+    kind: unique | foreign_key | check
+    parent: Integer?
+}
+
+entity ConstraintRef {
+    kind: ConstraintKind
+    columns: List<Integer>
+}
+
 entity DmlSpec {
     token: Integer
     returning: List<Integer>
+    checks: List<ConstraintRef>
 }
 
 entity Operator {

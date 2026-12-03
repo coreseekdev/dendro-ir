@@ -410,7 +410,7 @@ impl Lowerer<'_> {
             // relational operator references them.
             "std.table" | "std.field" | "std.literal" | "std.compare" | "std.logic"
             | "std.arith" | "std.not" | "std.between" | "std.in_list" | "std.like"
-            | "std.case" => {}
+            | "std.case" | "std.function" => {}
             "std.return" | "std.yield" => {
                 let input = self.operand(op, 0)?;
                 // A DML token is already the plan's sink: do not wrap it in a
@@ -733,6 +733,18 @@ impl Lowerer<'_> {
                 let mut steps = self.expr_steps(self.operand_value(op, 0)?)?;
                 steps.extend(self.expr_steps(self.operand_value(op, 1)?)?);
                 steps.push(ScalarStep::Arith(self.arith(op)?));
+                Ok(steps)
+            }
+            "std.function" => {
+                let name = self.string_attr(op, "name")?.to_string();
+                let mut steps = Vec::new();
+                for operand in &op.operands {
+                    steps.extend(self.expr_steps(*operand)?);
+                }
+                steps.push(ScalarStep::Call {
+                    name,
+                    argc: op.operands.len() as u16,
+                });
                 Ok(steps)
             }
             "std.between" => {

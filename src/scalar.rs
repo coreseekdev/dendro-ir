@@ -78,6 +78,8 @@ pub enum ScalarStep {
     Like { negated: bool, escape: Option<char> },
     /// Three-way select: `cond ? then : else` (NULL is false).
     Select,
+    /// Builtin scalar function call (see [`apply_builtin`]).
+    Call { name: String, argc: u16 },
     /// No-op; used when linking programs so jump offsets stay valid.
     Nop,
     JumpIfNotTrue(u32),
@@ -265,6 +267,15 @@ impl ScalarProgram {
                     stack.push(result);
                     pc += 1;
                 }
+                ScalarStep::Call { name, argc } => {
+                    let count = *argc as usize;
+                    if stack.len() < count {
+                        return Err(format!("scalar: {name} needs {count} arguments"));
+                    }
+                    let args: Vec<Value> = stack.split_off(stack.len() - count);
+                    stack.push(apply_builtin(name, &args)?);
+                    pc += 1;
+                }
                 ScalarStep::Select => {
                     let otherwise = pop(&mut stack)?;
                     let then = pop(&mut stack)?;
@@ -447,6 +458,38 @@ impl CompiledFilter {
             return false;
         };
         matches!(compare(self.op, value, &self.constant), Value::Bool(true))
+    }
+}
+
+/// Builtin scalar functions the reference VM understands.
+pub fn apply_builtin(name: &str, args: &[Value]) -> Result<Value, String> {
+    match name {
+        "lower" | "upper" => match args {
+            [Value::Null] => Ok(Value::Null),
+            [Value::Text(text)] => Ok(Value::Text(if name == "lower" {
+                text.to_lowercase()
+            } else {
+                text.to_uppercase()
+            })),
+            _ => Err(format!("scalar: {name} expects text")),
+        },
+        "length" => match args {
+            [Value::Null] => Ok(Value::Null),
+            [Value::Text(text)] => Ok(Value::Int(text.chars().count() as i64)),
+            _ => Err("scalar: length expects text".to_string()),
+        },
+        "abs" => match args {
+            [Value::Null] => Ok(Value::Null),
+            [Value::Int(value)] => Ok(Value::Int(value.abs())),
+            [Value::Float(value)] => Ok(Value::Float(value.abs())),
+            _ => Err("scalar: abs expects a number".to_string()),
+        },
+        "coalesce" => args
+            .iter()
+            .find(|value| !value.is_null())
+            .cloned()
+            .ok_or_else(|| "scalar: coalesce needs a non-null argument".to_string()),
+        other => Err(format!("scalar: unsupported function \"{other}\"")),
     }
 }
 

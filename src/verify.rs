@@ -19,6 +19,7 @@ use crate::model::{
     is_terminator_name, Attr, BlockId, FuncId, Module, OpId, Operation, RegionId, RelType, Type,
     ValueDef, ValueId,
 };
+use crate::meta::{FunctionRegistry, SqlType};
 use crate::ops::{lookup_op, OpInfo, Port};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -35,12 +36,28 @@ impl VerifyError {
 }
 
 pub fn verify(module: &Module) -> Result<(), Vec<VerifyError>> {
+    verify_inner(module, None)
+}
+
+/// Verification with a function registry: `std.function` names/arities/types
+/// must match the registered signature.
+pub fn verify_with_functions(
+    module: &Module,
+    functions: &FunctionRegistry,
+) -> Result<(), Vec<VerifyError>> {
+    verify_inner(module, Some(functions))
+}
+
+fn verify_inner(
+    module: &Module,
+    functions: Option<&FunctionRegistry>,
+) -> Result<(), Vec<VerifyError>> {
     let mut errors = Vec::new();
 
     check_functions(module, &mut errors);
     check_values(module, &mut errors);
     check_blocks(module, &mut errors);
-    check_ops(module, &mut errors);
+    check_ops(module, functions, &mut errors);
     check_dominance(module, &mut errors);
     check_function_terminators(module, &mut errors);
 
@@ -216,7 +233,11 @@ fn check_blocks(module: &Module, errors: &mut Vec<VerifyError>) {
     }
 }
 
-fn check_ops(module: &Module, errors: &mut Vec<VerifyError>) {
+fn check_ops(
+    module: &Module,
+    functions: Option<&FunctionRegistry>,
+    errors: &mut Vec<VerifyError>,
+) {
     for (i, op) in module.ops.iter().enumerate() {
         for (operand_index, &operand) in op.operands.iter().enumerate() {
             if (operand.0 as usize) >= module.values.len() {
@@ -266,7 +287,66 @@ fn check_ops(module: &Module, errors: &mut Vec<VerifyError>) {
         if let Err(message) = check_typing(module, i, op) {
             errors.push(VerifyError::new(message));
         }
+        if let Some(functions) = functions {
+            if let Err(message) = check_function(module, i, op, functions) {
+                errors.push(VerifyError::new(message));
+            }
+        }
     }
+}
+
+fn check_function(
+    module: &Module,
+    index: usize,
+    op: &Operation,
+    functions: &FunctionRegistry,
+) -> Result<(), String> {
+    if op.name != "std.function" {
+        return Ok(());
+    }
+    let fail = |message: String| Err(format!("op {index} ({}): {message}", op.name));
+    let Some(Attr::Str(name)) = op.attrs.get("name") else {
+        return fail("std.function needs a name".to_string());
+    };
+    let Some(signature) = functions.lookup(name) else {
+        return fail(format!("unknown function \"{name}\""));
+    };
+    if op.operands.len() != signature.args.len() {
+        return fail(format!(
+            "function \"{name}\" takes {} arguments, got {}",
+            signature.args.len(),
+            op.operands.len()
+        ));
+    }
+    for (position, (operand, expected)) in op.operands.iter().zip(&signature.args).enumerate() {
+        let actual = module.value_type(*operand);
+        if !matches!(actual, Type::Other(_)) && !sql_type_matches(actual, expected) {
+            return fail(format!(
+                "function \"{name}\" argument {position} expects {expected:?}, got {actual:?}"
+            ));
+        }
+    }
+    if let Some(result) = op.results.first() {
+        let actual = module.value_type(*result);
+        if !matches!(actual, Type::Other(_)) && !sql_type_matches(actual, &signature.result) {
+            return fail(format!(
+                "function \"{name}\" returns {actual:?}, signature says {:?}",
+                signature.result
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn sql_type_matches(ir: &Type, sql: &SqlType) -> bool {
+    matches!(
+        (ir, sql),
+        (Type::I64, SqlType::Int { bits: 64, .. })
+            | (Type::I32, SqlType::Int { bits: 32, .. })
+            | (Type::Bool, SqlType::Bool)
+            | (Type::Text, SqlType::Text { .. })
+            | (Type::Decimal { .. }, SqlType::Decimal { .. })
+    )
 }
 
 /// Column/argument type rules for aggregate and window calls (H1).

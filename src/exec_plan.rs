@@ -676,10 +676,36 @@ impl ExecutionPlan {
 /// DML statement identity plus the RETURNING column list.  Both are carried in
 /// the operator payload so a cached plan can be re-executed with the same token
 /// and the executor knows which columns to emit.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ConstraintKind {
+    Unique,
+    ForeignKey { parent: u32 },
+    Check,
+}
+
+/// A constraint the DML must validate before committing.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ConstraintRef {
+    pub kind: ConstraintKind,
+    /// Column ordinals in the written row.
+    pub columns: Vec<u32>,
+}
+
+/// Host hook for constraint validation (UNIQUE/FK/CHECK).
+pub trait ConstraintValidator {
+    fn validate(
+        &self,
+        table: u32,
+        check: &ConstraintRef,
+        rows: &[Vec<crate::scalar::Value>],
+    ) -> Result<(), String>;
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct DmlSpec {
     pub token: u32,
     pub returning: Vec<u32>,
+    pub checks: Vec<ConstraintRef>,
 }
 
 impl DmlSpec {
@@ -687,7 +713,25 @@ impl DmlSpec {
         Self {
             token,
             returning: Vec::new(),
+            checks: Vec::new(),
         }
+    }
+
+    pub fn with_check(mut self, check: ConstraintRef) -> Self {
+        self.checks.push(check);
+        self
+    }
+
+    /// Run every referenced constraint through the host validator.
+    pub fn validate_rows(
+        &self,
+        rows: &[Vec<crate::scalar::Value>],
+        validator: &dyn ConstraintValidator,
+    ) -> Result<(), String> {
+        for check in &self.checks {
+            validator.validate(self.token, check, rows)?;
+        }
+        Ok(())
     }
 
     pub fn returning(mut self, columns: impl IntoIterator<Item = u32>) -> Self {
@@ -698,6 +742,18 @@ impl DmlSpec {
     pub fn encode(&self) -> Vec<u32> {
         let mut out = vec![self.token, self.returning.len() as u32];
         out.extend(self.returning.iter().copied());
+        out.push(self.checks.len() as u32);
+        for check in &self.checks {
+            let (kind, parent) = match check.kind {
+                ConstraintKind::Unique => (0, u32::MAX),
+                ConstraintKind::ForeignKey { parent } => (1, parent),
+                ConstraintKind::Check => (2, u32::MAX),
+            };
+            out.push(kind);
+            out.push(parent);
+            out.push(check.columns.len() as u32);
+            out.extend(check.columns.iter().copied());
+        }
         out
     }
 
@@ -709,12 +765,45 @@ impl DmlSpec {
         if rest.len() < len {
             return Err("payload: dml returning truncated".to_string());
         }
-        if rest.len() != len {
+        let returning = rest[..len].to_vec();
+        let mut cursor = len;
+        let mut checks = Vec::new();
+        if cursor < rest.len() {
+            let count = rest[cursor] as usize;
+            cursor += 1;
+            for _ in 0..count {
+                if cursor + 3 > rest.len() {
+                    return Err("payload: dml constraint truncated".to_string());
+                }
+                let kind = match rest[cursor] {
+                    0 => ConstraintKind::Unique,
+                    1 => ConstraintKind::ForeignKey {
+                        parent: rest[cursor + 1],
+                    },
+                    2 => ConstraintKind::Check,
+                    other => {
+                        return Err(format!("payload: unknown constraint kind {other}"));
+                    }
+                };
+                let columns_len = rest[cursor + 2] as usize;
+                cursor += 3;
+                if cursor + columns_len > rest.len() {
+                    return Err("payload: dml constraint columns truncated".to_string());
+                }
+                checks.push(ConstraintRef {
+                    kind,
+                    columns: rest[cursor..cursor + columns_len].to_vec(),
+                });
+                cursor += columns_len;
+            }
+        }
+        if cursor != rest.len() {
             return Err("payload: dml spec has trailing words".to_string());
         }
         Ok(Self {
             token: *token,
-            returning: rest.to_vec(),
+            returning,
+            checks,
         })
     }
 }

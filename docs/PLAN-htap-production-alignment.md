@@ -193,7 +193,8 @@ H1–H6 的“契约层”已完成（见各阶段状态段）；下面把仍然
 `ExecOp::Dml`（Merge/Upsert 用 `table` 属性），DML token 直接作为 sink；bitcode
 新增 Dml opcode（56–61）保证种类往返。`between/in_list/like/case` 已展开为标量
 步骤（Like/Select 为新步骤），`tests/lower_dml.rs` 3 例、`tests/lower_scalar_ops.rs`
-4 例。剩余：`std.function` 需要函数注册表（放到 H8）。
+4 例。`std.function` 已降为 `ScalarStep::Call`（内置 lower/upper/length/abs/coalesce），
+H7 完成。
 
 ### H8 约束执行与函数注册表接入
 
@@ -206,6 +207,12 @@ H1–H6 的“契约层”已完成（见各阶段状态段）；下面把仍然
 
 验收：`tests/constraints.rs`（UNIQUE/FK/CHECK 违规、级联合并）、`tests/functions.rs`
 （未知函数/错误签名被拒绝）。
+
+状态（2026-12-03，契约层完成）：`DmlSpec.checks` + `ConstraintValidator` 钩子
+（payload 向后兼容，旧 DML spec 解码为无约束）；`verify_with_functions` 按
+`FunctionRegistry` 校验函数名/参数/返回类型；`std.function` 降为 `ScalarStep::Call`
+并在 VM 评估内置函数。测试：constraints 3 例、functions 2 例、scalar function 1 例。
+剩余：把 `validate_rows` 接到真实 DML 执行路径（VM 目前不执行 Dml）。
 
 ### H9 DDL 提交与索引生命周期
 
