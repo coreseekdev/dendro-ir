@@ -16,7 +16,8 @@
 use std::collections::BTreeMap;
 
 use crate::model::{
-    is_terminator_name, Attr, BlockId, FuncId, Module, OpId, Operation, RegionId, ValueDef, ValueId,
+    is_terminator_name, Attr, BlockId, FuncId, Module, OpId, Operation, RegionId, RelType, Type,
+    ValueDef, ValueId,
 };
 use crate::ops::{lookup_op, OpInfo, Port};
 
@@ -259,12 +260,124 @@ fn check_ops(module: &Module, errors: &mut Vec<VerifyError>) {
             errors,
         );
         check_ports(module, i, op, info.results, &op.results, "result", errors);
+        if let Err(message) = check_schema(module, i, op) {
+            errors.push(VerifyError::new(message));
+        }
     }
 }
 
 /// Check one operand/result list against its declared ports: arity first, then
 /// each value's type against the port constraint.  Ports whose values are out
 /// of range are skipped (the range check above already reported them).
+/// Operator-local schema rules.  Only applies when the values carry `!rel`
+/// types; the transitional `!plan` (Type::Other) path is skipped so existing
+/// modules keep verifying.
+fn check_schema(module: &Module, index: usize, op: &Operation) -> Result<(), String> {
+    let input = |position: usize| -> Option<usize> {
+        op.operands
+            .get(position)
+            .and_then(|value| rel_type(module, *value))
+            .map(|rel| rel.columns.len())
+    };
+    let output = || -> Option<usize> {
+        rel_type(module, *op.results.first()?).map(|rel| rel.columns.len())
+    };
+    let fail = |message: String| Err(format!("op {index} ({}): {message}", op.name));
+
+    match op.name.as_str() {
+        "std.filter" | "std.distinct" => {
+            let (Some(input), Some(output)) = (input(0), output()) else {
+                return Ok(());
+            };
+            if input != output {
+                return fail(format!(
+                    "output schema has {output} columns, input has {input}"
+                ));
+            }
+        }
+        "std.semi_join" => {
+            let (Some(input), Some(output)) = (input(0), output()) else {
+                return Ok(());
+            };
+            if input != output {
+                return fail(format!(
+                    "semi join output has {output} columns, input has {input}"
+                ));
+            }
+        }
+        "std.project" => {
+            let Some(output) = output() else {
+                return Ok(());
+            };
+            let expressions = op.operands.len().saturating_sub(1);
+            if output != expressions {
+                return fail(format!(
+                    "project output has {output} columns, but {expressions} expressions"
+                ));
+            }
+        }
+        "std.join" => {
+            let (Some(left), Some(right), Some(output)) = (input(0), input(1), output()) else {
+                return Ok(());
+            };
+            if output != left + right {
+                return fail(format!(
+                    "join output has {output} columns, left+right is {}",
+                    left + right
+                ));
+            }
+        }
+        "std.setop" => {
+            let (Some(left), Some(right), Some(output)) = (input(0), input(1), output()) else {
+                return Ok(());
+            };
+            if left != right {
+                return fail(format!(
+                    "set operation inputs have {left} and {right} columns"
+                ));
+            }
+            if output != left {
+                return fail(format!(
+                    "set operation output has {output} columns, inputs have {left}"
+                ));
+            }
+        }
+        "std.window" => {
+            let (Some(input), Some(output)) = (input(0), output()) else {
+                return Ok(());
+            };
+            if output != input + 1 {
+                return fail(format!(
+                    "window output has {output} columns, input has {input} (expected +1 for the rank column)"
+                ));
+            }
+        }
+        "std.aggregate" => {
+            let Some(output) = output() else {
+                return Ok(());
+            };
+            let keys = match op.attrs.get("keys_len") {
+                Some(crate::model::Attr::Int(value)) if *value >= 0 => *value as usize,
+                _ => 0,
+            };
+            if output < keys {
+                return fail(format!(
+                    "aggregate output has {output} columns, fewer than the {keys} group keys"
+                ));
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+fn rel_type(module: &Module, value: ValueId) -> Option<&RelType> {
+    match &module.values.get(value.0 as usize)?.ty {
+        Type::Rel(rel) => Some(rel),
+        _ => None,
+    }
+}
+
 fn check_ports(
     module: &Module,
     op_index: usize,

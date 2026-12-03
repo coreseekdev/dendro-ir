@@ -128,6 +128,9 @@ S7 最后
 
 ## 6. 执行记录
 
+- S4（完成）：`verify::check_schema` 按算子校验 schema（filter/semi/distinct 保持列数、project 列数=表达式数、
+  join=左+右、setop 左右相等、window=输入+1、aggregate≥group keys）；`!plan` 迁移期跳过。
+  测试 `tests/verify_schema.rs`（5 例）。
 - S3（完成）：`REC_COLUMNS` + `Type` codec（I64/I32/Bool/Text/Decimal/Other/Tuple/Rel），
   `Operator.output: Option<RelType>`；桥接层编解码列 schema，旧文件（无 REC_COLUMNS）解码为 None。
   测试 `tests/bitcode_types.rs`（3 例）。
