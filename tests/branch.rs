@@ -4,7 +4,7 @@ use dendro_ir::branch::{
 };
 use dendro_ir::session::Session;
 use dendro_ir::scalar::Value;
-use dendro_ir::txn::{Change, CommitGraph, MergePolicy, TxnError};
+use dendro_ir::txn::{Change, CommitGraph, CommitId, MergePolicy, TxnError};
 
 fn session(branch: &str) -> Session {
     Session::new("catalog-1", branch, 4)
@@ -853,5 +853,113 @@ fn lww_falls_back_to_commit_id_when_timestamps_are_missing_or_tied() {
             "policy is still the one configured"
         );
     }
+}
+
+
+/// Commit the same change until its commit id satisfies the predicate.  Used to
+/// set up cases where the timestamp ordering and the id tie-break disagree.
+fn commit_with_id_where(
+    graph: &mut CommitGraph,
+    branch: &str,
+    mut head: CommitId,
+    at_ms: u64,
+    change: Change,
+    accept: impl Fn(CommitId) -> bool,
+) -> CommitId {
+    for attempt in 0..512 {
+        let id = graph
+            .commit_changes_on_at(
+                branch,
+                vec![head],
+                format!("{branch}-{at_ms}-{attempt}"),
+                vec![change.clone()],
+                at_ms,
+            )
+            .unwrap();
+        head = id;
+        if accept(id) {
+            return id;
+        }
+    }
+    panic!("could not find a commit id satisfying the precondition");
+}
+
+#[test]
+fn lww_prefers_the_newer_timestamp_even_with_a_smaller_commit_id() {
+    let mut graph = CommitGraph::new();
+    let mut session = session("main");
+    execute(&mut graph, &mut session, &parse_ok("CREATE BRANCH feature")).unwrap();
+    let root = graph.head("main").unwrap();
+    let main_commit = graph
+        .commit_changes_on_at(
+            "main",
+            vec![root],
+            "older main",
+            vec![Change::update(1, 1, vec![Value::Int(0)], vec![Value::Int(1)])],
+            100,
+        )
+        .unwrap();
+    // Feature is newer in time but must have the smaller id, so an id-only
+    // comparison would pick the wrong side.
+    let feature_commit = commit_with_id_where(
+        &mut graph,
+        "feature",
+        root,
+        200,
+        Change::update(1, 1, vec![Value::Int(0)], vec![Value::Int(2)]),
+        |id| id < main_commit,
+    );
+    assert!(feature_commit < main_commit, "precondition: id order is reversed");
+    graph
+        .set_merge_policy("feature", 1, MergePolicy::LastWriterWins)
+        .unwrap();
+
+    execute(&mut graph, &mut session, &parse_ok("MERGE BRANCH main INTO feature")).unwrap();
+    let head = graph.head("feature").unwrap();
+    assert_eq!(
+        graph.row_at(head, 1, 1),
+        Some(vec![Value::Int(2)]),
+        "the later timestamp wins despite the smaller id"
+    );
+    assert!(graph.conflicts("feature").is_empty());
+}
+
+#[test]
+fn lww_prefers_the_newer_timestamp_even_with_a_larger_commit_id() {
+    let mut graph = CommitGraph::new();
+    let mut session = session("main");
+    execute(&mut graph, &mut session, &parse_ok("CREATE BRANCH feature")).unwrap();
+    let root = graph.head("main").unwrap();
+    let main_commit = graph
+        .commit_changes_on_at(
+            "main",
+            vec![root],
+            "newer main",
+            vec![Change::update(1, 1, vec![Value::Int(0)], vec![Value::Int(1)])],
+            300,
+        )
+        .unwrap();
+    // Ours (feature) is older but has the larger id: theirs (main) must win.
+    let feature_commit = commit_with_id_where(
+        &mut graph,
+        "feature",
+        root,
+        100,
+        Change::update(1, 1, vec![Value::Int(0)], vec![Value::Int(2)]),
+        |id| id > main_commit,
+    );
+    assert!(feature_commit > main_commit, "precondition: id order favors ours");
+    graph
+        .set_merge_policy("feature", 1, MergePolicy::LastWriterWins)
+        .unwrap();
+
+    execute(&mut graph, &mut session, &parse_ok("MERGE BRANCH main INTO feature")).unwrap();
+    let head = graph.head("feature").unwrap();
+    assert_eq!(
+        graph.row_at(head, 1, 1),
+        Some(vec![Value::Int(1)]),
+        "the newer timestamp wins even though ours has the larger id"
+    );
+    assert!(graph.conflicts("feature").is_empty());
 }
 
