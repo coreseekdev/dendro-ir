@@ -60,6 +60,8 @@
 
 ## 5. 进展（2026-12-02）
 
+状态：**G1–G17 全部完成**（逐项证据见下）。
+
 - G1 第一批：`br/cond_br/unreachable/semi_join/subquery_scan/iterative_scan/upsert/nested/expr`
   已迁入 `tools/tblgen/std.td`，std 表从 35 增至 44 个 op；`tests/std_parity.rs` 的
   EXECUTION_ONLY 从 13 项收缩到 4 项（`binary/column/const/unary`，均已被 tblgen 表达式模型取代），
@@ -68,8 +70,7 @@
   `RelType::bind_ids`/`column_by_id` 提供绑定与寻址。
 - G3：`ExecutionPlan::plan_key(catalog, branch)` 与 `to_bitcode_with_key`；编码后 `metadata.plan_hash`
   即 key 的十六进制，解码后保持一致。
-- G1 消费方切流：`ops::lookup_op` 对 `std.*` 回退到 `schema_std_gen`，tblgen-only 的 op 已可解析，
-  剩余工作可以逐 op 切换而不必一次性替换注册表。
+- G1 消费方切流：`ops::lookup_op` 现在对 `std.*` 一律读 `schema_std_gen`，旧注册表只保留方言 op。
 - G5：tblgen `scan` 增加 `branch`（`as_of` 已有）；`payload::ScanSpec` 增加 `as_of`/`branch`，
   旧 payload 无尾部字段时解码为 None，新 payload 经 bitcode 往返保留。
 
