@@ -658,3 +658,144 @@ fn catalog_snapshot_roundtrips_through_serde() {
     assert_eq!(fresh.merge_policy("feature", 9), MergePolicy::Abort, "default");
 }
 
+
+#[test]
+fn catalog_changes_transfer_on_merge() {
+    let mut graph = CommitGraph::new();
+    let mut session = session("main");
+    execute(&mut graph, &mut session, &parse_ok("CREATE BRANCH feature")).unwrap();
+    let root = graph.head("main").unwrap();
+    graph
+        .commit_changes_on(
+            "main",
+            vec![root],
+            "main row",
+            vec![Change::update(9, 1, vec![Value::Int(0)], vec![Value::Int(1)])],
+        )
+        .unwrap();
+    graph.set_merge_policy("feature", 1, MergePolicy::Record).unwrap();
+
+    execute(&mut graph, &mut session, &parse_ok("MERGE BRANCH feature INTO main")).unwrap();
+    assert_eq!(
+        graph.merge_policy("main", 1),
+        MergePolicy::Record,
+        "the source branch's catalog change rides the merge"
+    );
+    let head = graph.head("main").unwrap();
+    assert!(graph
+        .commit(head)
+        .unwrap()
+        .catalog
+        .contains(&dendro_ir::txn::CatalogChange::SetMergePolicy {
+            table: 1,
+            policy: MergePolicy::Record,
+        }));
+}
+
+#[test]
+fn same_catalog_change_converges() {
+    let mut graph = CommitGraph::new();
+    let mut session = session("main");
+    execute(&mut graph, &mut session, &parse_ok("CREATE BRANCH feature")).unwrap();
+    graph.set_merge_policy("main", 1, MergePolicy::Record).unwrap();
+    graph.set_merge_policy("feature", 1, MergePolicy::Record).unwrap();
+
+    let outcome = execute(&mut graph, &mut session, &parse_ok("MERGE BRANCH feature INTO main"))
+        .expect("identical catalog entries converge");
+    assert_eq!(
+        outcome,
+        BranchOutcome::Command {
+            tag: "MERGE BRANCH".to_string(),
+            affected: 0
+        }
+    );
+    assert_eq!(graph.merge_policy("main", 1), MergePolicy::Record);
+    let head = graph.head("main").unwrap();
+    assert_eq!(graph.commit(head).unwrap().catalog.len(), 1);
+}
+
+#[test]
+fn conflicting_catalog_changes_abort_merge() {
+    let mut graph = CommitGraph::new();
+    let mut session = session("main");
+    execute(&mut graph, &mut session, &parse_ok("CREATE BRANCH feature")).unwrap();
+    graph.set_merge_policy("main", 1, MergePolicy::Record).unwrap();
+    graph
+        .set_merge_policy("feature", 1, MergePolicy::LastWriterWins)
+        .unwrap();
+
+    let before = graph.head("main").unwrap();
+    let error = execute(&mut graph, &mut session, &parse_ok("MERGE BRANCH feature INTO main"))
+        .expect_err("different catalog entries conflict");
+    match error {
+        TxnError::CatalogConflicts(conflicts) => {
+            assert_eq!(conflicts.len(), 1);
+            assert_eq!(conflicts[0].table, 1);
+            assert_eq!(conflicts[0].base, MergePolicy::Abort);
+            assert_eq!(conflicts[0].ours, MergePolicy::Record);
+            assert_eq!(conflicts[0].theirs, MergePolicy::LastWriterWins);
+        }
+        other => panic!("unexpected error: {other:?}"),
+    }
+    assert_eq!(graph.head("main"), Some(before), "nothing was committed");
+}
+
+#[test]
+fn last_writer_wins_resolves_row_conflicts() {
+    let mut graph = CommitGraph::new();
+    let mut session = session("main");
+    execute(&mut graph, &mut session, &parse_ok("CREATE BRANCH feature")).unwrap();
+    let root = graph.head("main").unwrap();
+    graph
+        .commit_changes_on_at(
+            "main",
+            vec![root],
+            "older",
+            vec![Change::update(1, 1, vec![Value::Int(0)], vec![Value::Int(1)])],
+            100,
+        )
+        .unwrap();
+    graph
+        .commit_changes_on_at(
+            "feature",
+            vec![root],
+            "newer",
+            vec![Change::update(1, 1, vec![Value::Int(0)], vec![Value::Int(2)])],
+            200,
+        )
+        .unwrap();
+    graph
+        .set_merge_policy("feature", 1, MergePolicy::LastWriterWins)
+        .unwrap();
+
+    // Merge into feature: feature's change is newer, so ours wins.
+    execute(&mut graph, &mut session, &parse_ok("MERGE BRANCH main INTO feature")).unwrap();
+    assert!(graph.conflicts("feature").is_empty(), "LWW records no conflict");
+    let head = graph.head("feature").unwrap();
+    assert_eq!(graph.row_at(head, 1, 1), Some(vec![Value::Int(2)]));
+
+    // Merge the other way with the same policy: main's older value loses.
+    graph
+        .set_merge_policy("main", 1, MergePolicy::LastWriterWins)
+        .unwrap();
+    execute(&mut graph, &mut session, &parse_ok("MERGE BRANCH feature INTO main")).unwrap();
+    let head = graph.head("main").unwrap();
+    assert_eq!(
+        graph.row_at(head, 1, 1),
+        Some(vec![Value::Int(2)]),
+        "newer feature value wins on main too"
+    );
+    assert!(graph.conflicts("main").is_empty());
+}
+
+#[test]
+fn set_merge_policy_accepts_lww() {
+    assert_eq!(
+        parse_ok("SET MERGE POLICY 3 LWW"),
+        BranchStatement::SetMergePolicy {
+            table: 3,
+            policy: MergePolicy::LastWriterWins,
+        }
+    );
+}
+

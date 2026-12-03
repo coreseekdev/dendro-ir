@@ -295,8 +295,15 @@ REOPEN BRANCH <name>
 - **持久化与恢复**：`CommitGraph::catalog_at(branch)` = 已安装的 base catalog +
   该分支第一父链上的 catalog 变更，即引擎应持久化的快照；`install_catalog(snapshot)`
   在启动时装载，分支提交再叠加（重复安装幂等）。策略按分支生效：
-  在 feature 上 `SET MERGE POLICY` 不影响 main。源分支的策略变更不会随 merge 自动带入，
-  需要目标分支显式设置（catalog 合并策略留待后续）。
+  在 feature 上 `SET MERGE POLICY` 不影响 main。
+- **catalog 三方合并**：合并时对 `catalog_at(base/ours/theirs)` 做值级三方比较：
+  只有一侧改变 → 取该侧；两侧改成同值 → 收敛为一条；两侧改成不同值 →
+  `TxnError::CatalogConflicts(Vec<CatalogConflict>{table,base,ours,theirs})`，整个 merge 不落地。
+  合并后的 catalog 变更写入 merge 提交（`Commit.catalog`），所以源分支的策略会随 merge
+  进入目标分支，并在后续 `catalog_at` 中生效。
+- **LAST_WRITER_WINS**：新增第三档策略，按**产生该行变更的提交**的 `(at_ms, commit id)`
+  确定性择一（不是按分支 tip，避免策略提交把时间戳带偏），冲突直接转成赢家的
+  `Change`、不落冲突表。它是有意的丢写语义，只应在可接受覆盖的表上显式开启。
 - **落表**：`BranchStatement::Merge` 改走 `CommitGraph::merge_write_policy`——`Record` 表的冲突
   写进合并提交的 `conflicts` 字段；冲突键保留目标分支（ours）的行，非冲突键正常应用。
   合并提交 + 冲突列表就是“冲突表”的版本化来源，不需要额外物理表。
@@ -312,8 +319,9 @@ REOPEN BRANCH <name>
   行字面量支持 `NULL`、`true/false`、整数、浮点、单/双引号字符串（`''` 转义）。
 - **语义细节**：折叠历史时，未解决的冲突会“钉住” ours（`conflict_pin`），防止第二父链的
   变更在 `row_at`/`diff_from` 中覆盖目标分支；解决提交在其后应用，因此最终值正确。
-- 测试：`tests/branch.rs` 14 例（含落表 + SHOW、THEIRS/OURS 解决、行字面量与未知冲突、
-  默认 Abort、混合策略全量失败与切换、SET MERGE POLICY 解析），`tests/txn_merge.rs` 8 例。
+- 测试：`tests/branch.rs` 21 例（含落表 + SHOW、THEIRS/OURS 解决、行字面量与未知冲突、
+  默认 Abort、混合策略全量失败与切换、SET MERGE POLICY 解析、catalog 变更随 merge 传递、
+  同值收敛、catalog 冲突中止、LWW 双向择新），`tests/txn_merge.rs` 8 例。
 
 ## 13. 统计版本 / 统计驱动编码 / 线性 Arrow Window / RANGE 偏移（2026-12-03）
 

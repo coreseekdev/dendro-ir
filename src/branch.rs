@@ -198,6 +198,7 @@ pub fn parse(sql: &str) -> Result<Option<BranchStatement>, BranchError> {
         let policy = match policy.to_ascii_uppercase().as_str() {
             "ABORT" => MergePolicy::Abort,
             "RECORD" => MergePolicy::Record,
+            "LAST_WRITER_WINS" | "LWW" => MergePolicy::LastWriterWins,
             _ => {
                 return Err(BranchError::Syntax(
                     "merge policy must be ABORT or RECORD".to_string(),

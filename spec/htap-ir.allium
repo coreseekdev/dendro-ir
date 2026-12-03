@@ -144,7 +144,14 @@ entity Resolution {
 
 entity TableMergePolicy {
     table_id: Integer
-    policy: abort | record
+    policy: abort | record | last_writer_wins
+}
+
+entity CatalogConflict {
+    table_id: Integer
+    base: String
+    ours: String
+    theirs: String
 }
 
 entity TxnContext {
@@ -269,6 +276,11 @@ rule BranchStatementsNameABranch {
     when: stmt: BranchStatement.created
     requires: stmt.kind != show
     ensures: stmt.name != ""
+}
+
+rule CatalogConflictsNameATable {
+    when: conflict: CatalogConflict.created
+    ensures: conflict.table_id >= 0
 }
 
 rule MergePoliciesNameATable {

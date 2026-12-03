@@ -538,6 +538,9 @@ pub enum MergePolicy {
     Abort,
     /// Keep the target branch's row and record the conflict for `RESOLVE`.
     Record,
+    /// Deterministically take the side whose tip commit is newer
+    /// (`(at_ms, commit id)`); no conflict is recorded.
+    LastWriterWins,
 }
 
 /// Persisted per-table merge policy.  An engine stores this alongside the rest
