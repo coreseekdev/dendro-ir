@@ -19,6 +19,23 @@ pub struct Commit {
     pub parents: Vec<CommitId>,
     pub branch: String,
     pub message: String,
+    /// Row-level changes carried by this commit (git-like patch).
+    pub changes: Vec<Change>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ChangeOp {
+    Insert,
+    Update,
+    Delete,
+}
+
+/// One row-level change: `(table, key)` plus the operation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Change {
+    pub table: u32,
+    pub key: i64,
+    pub op: ChangeOp,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -57,6 +74,8 @@ pub enum TxnError {
     },
     /// A commit must reference at least one parent that exists.
     DanglingParent(CommitId),
+    /// Two branches changed the same row differently.
+    Conflict { table: u32, key: i64 },
 }
 
 impl std::fmt::Display for TxnError {
@@ -71,11 +90,21 @@ impl std::fmt::Display for TxnError {
                 "branch moved: expected head {expected:?}, found {actual:?}"
             ),
             TxnError::DanglingParent(id) => write!(f, "parent {id:?} does not exist"),
+            TxnError::Conflict { table, key } => {
+                write!(f, "merge conflict on table {table} key {key}")
+            }
         }
     }
 }
 
 impl std::error::Error for TxnError {}
+
+/// Outcome of merging two change sets.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct MergeResult {
+    pub changes: Vec<Change>,
+    pub conflicts: Vec<(u32, i64)>,
+}
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct CommitGraph {
@@ -151,6 +180,16 @@ impl CommitGraph {
         branch: &str,
         message: &str,
     ) -> Result<CommitId, TxnError> {
+        self.new_commit_with(parents, branch, message, Vec::new())
+    }
+
+    fn new_commit_with(
+        &mut self,
+        parents: Vec<CommitId>,
+        branch: &str,
+        message: &str,
+        changes: Vec<Change>,
+    ) -> Result<CommitId, TxnError> {
         if !parents.is_empty() {
             for parent in &parents {
                 if !self.commits.contains_key(parent) {
@@ -176,12 +215,88 @@ impl CommitGraph {
             parents,
             branch: branch.to_string(),
             message: message.to_string(),
+            changes,
         };
         self.commits.insert(id, commit);
         self.branches.insert(branch.to_string(), id);
         Ok(id)
     }
 
+    /// Commit with row-level changes attached (a patch).
+    pub fn commit_changes_on(
+        &mut self,
+        branch: &str,
+        parents: Vec<CommitId>,
+        message: impl Into<String>,
+        changes: Vec<Change>,
+    ) -> Result<CommitId, TxnError> {
+        let head = self
+            .branches
+            .get(branch)
+            .copied()
+            .ok_or_else(|| TxnError::UnknownBranch(branch.to_string()))?;
+        if !parents.contains(&head) {
+            return Err(TxnError::NonFastForward {
+                expected: head,
+                actual: parents.first().copied().unwrap_or(head),
+            });
+        }
+        self.new_commit_with(parents, branch, &message.into(), changes)
+    }
+
+    pub fn changes_of(&self, commit: CommitId) -> &[Change] {
+        self.commits
+            .get(&commit)
+            .map(|commit| commit.changes.as_slice())
+            .unwrap_or(&[])
+    }
+
+    /// Merge two commits change sets; same row with a different op conflicts.
+    pub fn merge_changes(&self, ours: CommitId, theirs: CommitId) -> MergeResult {
+        let mut conflicts = Vec::new();
+        let mut changes: Vec<Change> = self.changes_of(ours).to_vec();
+        for change in self.changes_of(theirs) {
+            match changes
+                .iter()
+                .find(|existing| existing.table == change.table && existing.key == change.key)
+            {
+                Some(existing) if existing.op != change.op => {
+                    conflicts.push((change.table, change.key));
+                }
+                Some(_) => {}
+                None => changes.push(*change),
+            }
+        }
+        MergeResult { changes, conflicts }
+    }
+
+    /// Merge `other` into the branch, rejecting row-level conflicts.
+    pub fn merge_write_checked(
+        &mut self,
+        txn: &WriteTxn,
+        other: CommitId,
+        message: impl Into<String>,
+    ) -> Result<CommitId, TxnError> {
+        let head = self
+            .branches
+            .get(&txn.branch)
+            .copied()
+            .ok_or_else(|| TxnError::UnknownBranch(txn.branch.clone()))?;
+        if head != txn.expected_head {
+            return Err(TxnError::NonFastForward {
+                expected: txn.expected_head,
+                actual: head,
+            });
+        }
+        let merged = self.merge_changes(head, other);
+        if let Some((table, key)) = merged.conflicts.first() {
+            return Err(TxnError::Conflict {
+                table: *table,
+                key: *key,
+            });
+        }
+        self.new_commit_with(vec![head, other], &txn.branch, &message.into(), merged.changes)
+    }
     /// True when `ancestor` is reachable from `descendant` through parents.
     pub fn is_ancestor(&self, ancestor: CommitId, descendant: CommitId) -> bool {
         if ancestor == descendant {

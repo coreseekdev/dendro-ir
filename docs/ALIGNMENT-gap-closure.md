@@ -161,3 +161,9 @@ G1 至此完成：单一 std 源 + 单一解析路径。后续若要彻底删除
 - VM `builtin_window`：按分区键分组（保留首次出现顺序）、组内按排序列排序、追加一列排名；
   分区内 peer 判定用排序列值，rank 跳号、dense_rank 不跳号。
 - 测试：`tests/vm_window.rs`（2 例）。
+
+### 7.1 行级补丁与合并冲突
+
+提交携带 `Change{table,key,op}` 列表（git 式 patch）。`merge_write_checked` 合并两个分支时：
+同一 `(table,key)` 且操作不同 → `TxnError::Conflict`；相同操作或不相交键 → 合并为双父提交。
+测试：`tests/txn_merge.rs`（3 例：互斥键合并、同行冲突、相同操作不冲突）。
