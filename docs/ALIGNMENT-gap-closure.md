@@ -121,3 +121,18 @@ P2 测试：`tests/p2_stats.rs`（6 例）。
 
 G1 至此完成：单一 std 源 + 单一解析路径。后续若要彻底删除 legacy 表达式 op，只需等
 `dendro-sql` 的 bridge 停止发射它们。
+
+## 6. 执行/运维面补齐（2026-12-03，G 表之外）
+
+- **plan cache 本体**（对应差距 4）：`src/plan_cache.rs` 提供 LRU 有界缓存，
+  按 `PlanKey::matches` 命中（hash/params/catalog/branch/isa 全等），支持容量 0、
+  淘汰计数与 `clear()`；测试 `tests/plan_cache.rs`（5 例）。
+- **统计采集**（对应差距 3）：`src/analyze.rs::analyze_rows` 从物化行计算 rows、NDV、
+  min/max 与等宽直方图，产出可直接喂给 `CostModel` 的 `TableStats`；
+  测试 `tests/analyze.rs`（3 例），并验证采集结果能驱动区间选择性。
+- **列式谓词执行**（对应差距 2 的第一段）：`ArrowChunk::filter_program` 对
+  Int64/Float64/Utf8/Bool 的简单比较直接在 Arrow 数组上求值，经 `arrow-select` 的
+  filter kernel 产出新 batch；Arrow VM（线性与 DAG）优先走该路径，失败才回退 runtime。
+  测试 `tests/arrow_vectorized.rs`（2 例，runtime 的 filter 被设为必定失败以证明走列式路径）。
+
+仍未覆盖：Arrow 作为默认执行器、全算子向量化、按 flow 的分布式运行体。

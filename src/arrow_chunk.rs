@@ -12,9 +12,139 @@ use arrow_array::{
     Array, ArrayRef, BooleanArray, Float64Array, Int64Array, NullArray, RecordBatch, StringArray,
 };
 use arrow_schema::{DataType, Field, Schema};
+use arrow_select::filter::filter_record_batch;
 
-use crate::scalar::Value;
+use crate::scalar::{CompareOp, CompiledFilter, ScalarProgram, Value};
 use crate::vm::Chunk;
+
+impl ArrowChunk {
+    /// Columnar filter fast path: a simple `column <op> constant` predicate is
+    /// evaluated directly on the Arrow array, without materialising Values.
+    /// Returns `None` when the program is not that shape or the column type is
+    /// not supported, so callers can fall back to the runtime hook.
+    pub fn filter_program(&self, program: &ScalarProgram) -> Option<Result<Self, String>> {
+        let compiled = program.compile_filter()?;
+        Some(self.filter_compiled(&compiled))
+    }
+
+    fn filter_compiled(&self, filter: &CompiledFilter) -> Result<Self, String> {
+        let array = self.batch.column(filter.column).clone();
+        let mask = build_mask(&array, filter)?;
+        let mask = match self.selection() {
+            Some(selection) => {
+                let mut selected = vec![false; mask.len()];
+                for row in selection {
+                    if let Some(slot) = selected.get_mut(*row as usize) {
+                        *slot = true;
+                    }
+                }
+                let combined: Vec<Option<bool>> = (0..mask.len())
+                    .map(|index| Some(mask.value(index) && selected[index]))
+                    .collect();
+                BooleanArray::from(combined)
+            }
+            None => mask,
+        };
+        let batch = filter_record_batch(&self.batch, &mask)
+            .map_err(|error| format!("arrow chunk: filter: {error}"))?;
+        ArrowChunk::new(batch, None)
+    }
+}
+
+fn cmp_matches(ordering: std::cmp::Ordering, op: CompareOp) -> bool {
+    match op {
+        CompareOp::Eq => ordering == std::cmp::Ordering::Equal,
+        CompareOp::Ne => ordering != std::cmp::Ordering::Equal,
+        CompareOp::Lt => ordering == std::cmp::Ordering::Less,
+        CompareOp::Le => ordering != std::cmp::Ordering::Greater,
+        CompareOp::Gt => ordering == std::cmp::Ordering::Greater,
+        CompareOp::Ge => ordering != std::cmp::Ordering::Less,
+    }
+}
+
+fn build_mask(array: &ArrayRef, filter: &CompiledFilter) -> Result<BooleanArray, String> {
+    // NULL never satisfies a filter, matching SQL three-valued semantics.
+    if let (Some(values), Value::Int(constant)) = (
+        array.as_any().downcast_ref::<Int64Array>(),
+        &filter.constant,
+    ) {
+        let keep: Vec<Option<bool>> = (0..values.len())
+            .map(|index| {
+                Some(if values.is_null(index) {
+                    false
+                } else {
+                    cmp_matches(values.value(index).cmp(constant), filter.op)
+                })
+            })
+            .collect();
+        return Ok(BooleanArray::from(keep));
+    }
+
+    if let (Some(values), constant) = (
+        array.as_any().downcast_ref::<Float64Array>(),
+        &filter.constant,
+    ) {
+        let constant = match constant {
+            Value::Float(value) => *value,
+            Value::Int(value) => *value as f64,
+            _ => return Err("arrow chunk: filter constant type mismatch".to_string()),
+        };
+        let keep: Vec<Option<bool>> = (0..values.len())
+            .map(|index| {
+                Some(if values.is_null(index) {
+                    false
+                } else {
+                    cmp_matches(
+                        values
+                            .value(index)
+                            .partial_cmp(&constant)
+                            .unwrap_or(std::cmp::Ordering::Equal),
+                        filter.op,
+                    )
+                })
+            })
+            .collect();
+        return Ok(BooleanArray::from(keep));
+    }
+
+    if let (Some(values), Value::Text(constant)) = (
+        array.as_any().downcast_ref::<StringArray>(),
+        &filter.constant,
+    ) {
+        let keep: Vec<Option<bool>> = (0..values.len())
+            .map(|index| {
+                Some(if values.is_null(index) {
+                    false
+                } else {
+                    cmp_matches(values.value(index).cmp(constant.as_str()), filter.op)
+                })
+            })
+            .collect();
+        return Ok(BooleanArray::from(keep));
+    }
+
+    if let (Some(values), Value::Bool(constant)) = (
+        array.as_any().downcast_ref::<BooleanArray>(),
+        &filter.constant,
+    ) {
+        let keep: Vec<Option<bool>> = (0..values.len())
+            .map(|index| {
+                Some(if values.is_null(index) {
+                    false
+                } else {
+                    cmp_matches(values.value(index).cmp(constant), filter.op)
+                })
+            })
+            .collect();
+        return Ok(BooleanArray::from(keep));
+    }
+
+    Err(format!(
+        "arrow chunk: no columnar filter for {:?} against {:?}",
+        array.data_type(),
+        filter.constant
+    ))
+}
 
 #[derive(Clone, Debug)]
 pub struct ArrowChunk {

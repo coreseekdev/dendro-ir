@@ -191,6 +191,7 @@ dependencies = [
  "arrow-array",
  "arrow-ipc",
  "arrow-schema",
+ "arrow-select",
  "serde",
  "serde_json",
  "thiserror",

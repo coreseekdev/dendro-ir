@@ -7,6 +7,7 @@
 //! Design and migration plan: `docs/DESIGN-ir-v2-ssa.md`.
 
 pub mod adaptive;
+pub mod analyze;
 pub mod arrow_chunk;
 pub mod bitcode;
 pub mod caps;
@@ -27,6 +28,7 @@ pub mod ops;
 mod ops_gen;
 pub mod pass;
 pub mod payload;
+pub mod plan_cache;
 pub mod plan_key;
 pub mod policy;
 pub mod rls;

@@ -1484,7 +1484,16 @@ impl ArrowVm {
                 let operator = fragment.operator(*operator_id);
                 match &operator.op {
                     ExecOp::Filter | ExecOp::PolicyFilter(_) => {
-                        current = runtime.filter(operator, current)?;
+                        current = match operator.scalars.first() {
+                            Some(scalar) => match plan.scalar_programs.get(*scalar as usize) {
+                                Some(program) => match current.filter_program(program) {
+                                    Some(Ok(filtered)) => filtered,
+                                    _ => runtime.filter(operator, current)?,
+                                },
+                                None => runtime.filter(operator, current)?,
+                            },
+                            None => runtime.filter(operator, current)?,
+                        };
                     }
                     ExecOp::Project => {
                         current = runtime.project(operator, current)?;
@@ -1583,7 +1592,19 @@ fn eval_operator_arrow(
             let input = single_input_arrow(plan, fragment, operator, runtime, cache, max_batches)?;
             let mut out = Vec::new();
             for chunk in input {
-                out.push(runtime.filter(operator, chunk)?);
+                // Columnar fast path: a simple comparison runs on the Arrow
+                // array; anything else falls back to the runtime hook.
+                let filtered = match operator.scalars.first() {
+                    Some(scalar) => match plan.scalar_programs.get(*scalar as usize) {
+                        Some(program) => match chunk.filter_program(program) {
+                            Some(Ok(filtered)) => filtered,
+                            _ => runtime.filter(operator, chunk)?,
+                        },
+                        None => runtime.filter(operator, chunk)?,
+                    },
+                    None => runtime.filter(operator, chunk)?,
+                };
+                out.push(filtered);
             }
             out
         }
