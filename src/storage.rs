@@ -6,7 +6,9 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use crate::lifecycle::{CompactionJob, Encoding, Segment, SegmentKind, SegmentSet};
 use crate::payload::ScanSpec;
+use crate::plan_key::fnv1a64;
 use crate::scalar::Value;
 
 /// A deletion-vector version (columnar engines apply it per file).
@@ -75,6 +77,12 @@ pub struct MemoryStorage {
     deletion_vectors: BTreeMap<u64, BTreeSet<i64>>,
     retention_start: i64,
     checkpoint: i64,
+    /// Segment manifest maintained alongside the row versions.  GC compacts
+    /// stale deltas into a main segment, so plan-level and storage-level
+    /// lifecycle share one view.
+    manifest: SegmentSet,
+    next_segment: u64,
+    table_segment: BTreeMap<u32, u64>,
 }
 
 impl MemoryStorage {
@@ -92,14 +100,87 @@ impl MemoryStorage {
             deleted_at: None,
             row,
         });
+        self.record_write(table, key, commit);
     }
 
     pub fn delete(&mut self, table: u32, key: i64, commit: i64) {
+        let mut matched = false;
         if let Some(rows) = self.tables.get_mut(&table) {
             for row in rows.iter_mut().filter(|row| row.key == key) {
                 row.deleted_at = Some(commit);
+                matched = true;
             }
         }
+        if matched {
+            self.record_write(table, key, commit);
+        }
+    }
+
+    /// Segment manifest committed so far (updated by writes and GC compaction).
+    pub fn manifest(&self) -> &SegmentSet {
+        &self.manifest
+    }
+
+    fn record_write(&mut self, table: u32, key: i64, commit: i64) {
+        let id = match self.table_segment.get(&table) {
+            Some(id) => *id,
+            None => {
+                let id = self.next_segment;
+                self.next_segment += 1;
+                self.table_segment.insert(table, id);
+                id
+            }
+        };
+        let checksum = self
+            .manifest
+            .segment(id)
+            .map_or_else(|| fnv1a64(b"segment"), |segment| segment.checksum);
+        let mut material = checksum.to_le_bytes().to_vec();
+        material.extend(key.to_le_bytes());
+        material.extend(commit.to_le_bytes());
+        let checksum = fnv1a64(&material);
+        match self.manifest.segment_mut(id) {
+            Some(segment) => {
+                segment.rows += 1;
+                segment.min_commit = segment.min_commit.min(commit);
+                segment.max_commit = segment.max_commit.max(commit);
+                segment.checksum = checksum;
+            }
+            None => self.manifest.insert(Segment::new(
+                id,
+                SegmentKind::Delta,
+                1,
+                commit,
+                commit,
+                Encoding::Plain,
+                checksum,
+            )),
+        }
+    }
+
+    /// Fold deltas below the GC horizon into a main segment and drop the
+    /// metadata nothing can read anymore.
+    fn compact_manifest(&mut self, safe_point: i64) -> Result<(), String> {
+        let inputs: Vec<u64> = self
+            .manifest
+            .segments()
+            .filter(|segment| {
+                segment.kind == SegmentKind::Delta && segment.max_commit <= safe_point
+            })
+            .map(|segment| segment.id)
+            .collect();
+        if inputs.is_empty() {
+            return Ok(());
+        }
+        let output = self.next_segment;
+        self.next_segment += 1;
+        let mut job = CompactionJob::new(output, inputs, output);
+        job.merge(&self.manifest)?;
+        job.swap(&mut self.manifest)?;
+        job.finish();
+        self.table_segment.clear();
+        self.manifest.collect_garbage(safe_point);
+        Ok(())
     }
 
     /// Record a key in a deletion vector version.
@@ -218,6 +299,7 @@ impl MemoryStorage {
             });
             removed += before - rows.len();
         }
+        let _ = self.compact_manifest(safe_point);
         removed
     }
 }

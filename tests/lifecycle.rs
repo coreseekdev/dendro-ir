@@ -1,5 +1,7 @@
 //! H16: compaction state machine, GC horizon, checksums and encodings.
 
+use dendro_ir::scalar::Value;
+use dendro_ir::storage::MemoryStorage;
 use dendro_ir::lifecycle::{
     checksum, verify_checksum, CompactionJob, CompactionPhase, Encoding, Segment, SegmentKind,
     SegmentSet,
@@ -83,6 +85,51 @@ fn compaction_progress_survives_a_restart() {
     job.finish();
     assert!(job.is_done());
     assert!(set.segment(8).is_some());
+}
+
+#[test]
+fn storage_gc_compacts_its_manifest() {
+    let mut store = MemoryStorage::new(0);
+    store.insert(1, 1, 1, vec![Value::Int(1)]);
+    store.insert(1, 2, 2, vec![Value::Int(2)]);
+    store.insert(2, 1, 3, vec![Value::Int(3)]);
+    assert_eq!(store.manifest().len(), 2, "one delta per table");
+    let table_one = store
+        .manifest()
+        .segments()
+        .find(|segment| segment.rows == 2)
+        .expect("table 1 delta");
+    assert_eq!(table_one.kind, SegmentKind::Delta);
+    assert_eq!((table_one.min_commit, table_one.max_commit), (1, 2));
+
+    // The table-1 delta is below the horizon: GC folds it into a main segment.
+    assert_eq!(store.gc(2), 0, "no versions become unreadable");
+    let manifest = store.manifest();
+    assert!(
+        manifest
+            .segments()
+            .any(|segment| segment.kind == SegmentKind::Main
+                && segment.rows == 2
+                && segment.max_commit == 2),
+        "delta compacted into main: {manifest:?}"
+    );
+    assert!(
+        manifest
+            .segments()
+            .any(|segment| segment.kind == SegmentKind::Delta && segment.max_commit == 3),
+        "newer delta kept"
+    );
+
+    // Writes after compaction start a fresh delta rather than reviving the
+    // segment that was swapped out.
+    store.insert(1, 3, 4, vec![Value::Int(4)]);
+    assert_eq!(store.manifest().len(), 3);
+    assert!(
+        store
+            .manifest()
+            .segments()
+            .any(|segment| segment.kind == SegmentKind::Delta && segment.max_commit == 4)
+    );
 }
 
 #[test]

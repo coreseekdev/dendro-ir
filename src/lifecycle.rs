@@ -199,12 +199,20 @@ impl SegmentSet {
         self.segments.get(&id)
     }
 
+    pub fn segment_mut(&mut self, id: u64) -> Option<&mut Segment> {
+        self.segments.get_mut(&id)
+    }
+
     pub fn len(&self) -> usize {
         self.segments.len()
     }
 
     pub fn is_empty(&self) -> bool {
         self.segments.is_empty()
+    }
+
+    pub fn segments(&self) -> impl Iterator<Item = &Segment> {
+        self.segments.values()
     }
 
     /// Segments a snapshot at commit still needs.
