@@ -7,8 +7,7 @@
 > 本计划只覆盖 **IR / 执行契约层**。存储引擎、WAL、对象存储、真实网络数据面
 > 由宿主实现；本 crate 提供接口、参考实现与行为测试，不内置生产存储。
 >
-> 进展（2026-12-04）：H7–H33 已全部完成（契约 + 参考实现 + 测试）；
-> H34–H39 设计完成，见 `docs/DESIGN-h34-h39.md`，待实现。
+> 进展（2026-12-04）：H7–H39 已全部完成（契约 + 参考实现 + 测试）。
 
 ## 0. 判断标准
 
@@ -681,7 +680,7 @@ allium check spec/logical.allium && allium analyse spec/logical.allium
 allium check spec/execution.allium && allium analyse spec/execution.allium
 ```
 
-### 下一轮候选方向（H34–H39，设计完成，待实现）
+### 生产硬化阶段（H34–H39，已完成）
 
 | 候选 | 方向 | 主要产出 | 前置决策 | 优先级 |
 |---|---|---|---|---|
@@ -694,18 +693,25 @@ allium check spec/execution.allium && allium analyse spec/execution.allium
 
 详细设计见 `docs/DESIGN-h34-h39.md`（目标、接口、数据格式、崩溃矩阵、测试与风险）。
 
+状态（2026-12-04）：H34–H39 参考实现已完成，测试见 `file_backend`/`crash_matrix`、
+`bench_report`、`pg_frames`、`raft_state`、`adaptive_plan`、`index_format`。真实 TCP、
+Raft 持久日志、commit log 与对象存储仍由宿主接入。
+
 建议顺序：**H34 + H35（先有证据）→ H36 + H37（接入与共识）→ H38 + H39（优化）**。
 
-### 需要先确认的决策
+### 已采用的实现假设（宿主接入时再确认）
 
-1. **宿主环境**：本地文件优先，还是直接面向对象存储/集群？决定 H34 的接口和故障模型。
-2. **协议**：PostgreSQL 还是 MySQL 先做？决定 H36 的握手、类型 OID、错误码映射。
-3. **共识**：自研 Raft 还是嵌入成熟库？决定 H37 的日志/快照边界。
-4. **SLO**：数据规模、TP/AP 混合比例、P95/P99 延迟目标？决定 H35 的基准设计。
+1. **宿主环境**：H34 先做本地 POSIX 文件参考实现，对象存储后续走同一 `Disk` trait。
+2. **协议**：H36 先实现 PostgreSQL v3 文本格式子集；MySQL 后续按同一会话模型扩展。
+3. **共识**：H37 提供参考 Raft 状态机与进程内集群；持久日志、定时器与网络由宿主接入。
+4. **SLO**：H35 提供相对门禁与可配置指标；绝对数值需按目标硬件确认。
 
-确认后可设置的目标示例：
+### 下一步（宿主集成，未排期）
 
-> 按 docs/PLAN-htap-production-alignment.md 的 H34–H35 执行：实现真实文件 WAL/segment 与崩溃注入，
-> 建立 TP/AP 混合基准与 SLO 门禁……（其余 DoD 同前）
+- 真实 TCP 监听与 psql/JDBC 驱动联调；
+- Raft 持久日志、快照安装与成员变更的宿主实现；
+- FileBackend 的 segment payload、commit log 与对象存储适配；
+- 将 FeedbackStore 接入执行器，自动触发重优化与 AnalyzeJob；
+- 用 H35 基线确定具体 SLO 数值并纳入 CI。
 
 

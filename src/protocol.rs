@@ -54,9 +54,18 @@ impl ProtocolSession {
     pub fn prepare(&mut self, sql: impl Into<String>) -> PreparedStatement {
         self.next_id += 1;
         let sql = sql.into();
+        let param_count = if sql.contains('$') {
+            sql.split('$')
+                .skip(1)
+                .filter_map(|part| part.chars().take_while(char::is_ascii_digit).collect::<String>().parse::<usize>().ok())
+                .max()
+                .unwrap_or(0)
+        } else {
+            sql.matches('?').count()
+        };
         let statement = PreparedStatement {
             id: self.next_id,
-            param_count: sql.matches('?').count(),
+            param_count,
             sql,
         };
         self.prepared.insert(statement.id, statement.clone());

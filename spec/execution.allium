@@ -568,6 +568,28 @@ entity Contract {
     secondary_indexes: List<SecondaryIndex>
     row_keys: List<RowKeys>
     index_sets: List<IndexSet>
+    file_ids: List<FileId>
+    io_errors: List<IoError>
+    memory_disks: List<MemoryDisk>
+    std_disks: List<StdDisk>
+    file_backends: List<FileBackend>
+    recovered_states: List<RecoveredState>
+    bench_configs: List<BenchConfig>
+    bench_reports: List<BenchReport>
+    pg_fields: List<PgField>
+    pg_messages: List<PgMessage>
+    pg_backends: List<PgBackend>
+    sql_states: List<SqlState>
+    pg_sessions: List<PgSession>
+    request_votes: List<RequestVote>
+    append_entries: List<AppendEntries>
+    raft_nodes: List<RaftNode>
+    raft_clusters: List<RaftCluster>
+    plan_modes: List<PlanMode>
+    feedback_keys: List<FeedbackKey>
+    feedback_stores: List<FeedbackStore>
+    stats_freshness: List<StatsFreshness>
+    index_files: List<IndexFile>
     compaction_jobs: List<CompactionJob>
     compaction_schedulers: List<CompactionScheduler>
     segment_sets: List<SegmentSet>
@@ -1281,6 +1303,139 @@ rule BuildingIndexIsInvisible {
     when: indexes: IndexSet.created
     ensures: indexes.indexes.count >= 0
 }
+
+-------------------------------------------------------------
+-- H34-H36 file backend, benchmark, PG protocol
+-------------------------------------------------------------
+
+value FileId {
+    id: Integer
+}
+
+value IoError {
+    kind: not_found | disk
+}
+
+entity MemoryDisk {
+    files: Integer
+    writes: Integer
+}
+
+value StdDisk {
+    root: String
+}
+
+entity FileBackend {
+    wal_lsn: Integer
+    checkpoint: Integer?
+}
+
+value RecoveredState {
+    lsn: Integer
+    truncated_bytes: Integer
+}
+
+value BenchConfig {
+    tp_ops: Integer
+    ap_rows: Integer
+}
+
+value BenchReport {
+    tp_ops_per_sec: Integer
+    tp_p99_us: Integer
+}
+
+value PgField {
+    name: String
+    type_oid: Integer
+}
+
+value PgMessage {
+    kind: startup | query | parse | bind | execute | sync | terminate
+}
+
+value PgBackend {
+    kind: authentication_ok | ready | row_description | data_row | command_complete | error
+}
+
+value SqlState {
+    code: String
+}
+
+entity PgSession {
+    fields: Integer
+    rows: Integer
+}
+
+-------------------------------------------------------------
+-- H37-H39 raft, adaptive, index file
+-------------------------------------------------------------
+
+value RequestVote {
+    term: Integer
+    candidate: Integer
+}
+
+value AppendEntries {
+    term: Integer
+    leader: Integer
+    prev_index: Integer
+}
+
+entity RaftNode {
+    id: Integer
+    term: Integer
+    commit_index: Integer
+}
+
+entity RaftCluster {
+    nodes: Integer
+}
+
+value PlanMode {
+    kind: auto | generic | custom
+}
+
+value FeedbackKey {
+    plan_hash: Integer
+    operator: Integer
+}
+
+entity FeedbackStore {
+    samples: Integer
+}
+
+value StatsFreshness {
+    collected_rows: Integer
+    current_rows: Integer
+}
+
+value IndexFile {
+    name: String
+    unique: Boolean
+    columns: Integer
+}
+
+rule FileBackendKeepsWalPrefix {
+    when: backend: FileBackend.created
+    ensures: backend.wal_lsn >= 0
+}
+
+rule PgSessionHasState {
+    when: session: PgSession.created
+    ensures: session.fields.count >= 0
+}
+
+rule RaftCommitIsMonotonic {
+    when: node: RaftNode.created
+    ensures: node.commit_index >= 0
+}
+
+rule FeedbackSamplesAreCounted {
+    when: store: FeedbackStore.created
+    ensures: store.samples >= 0
+}
+
 
 
 

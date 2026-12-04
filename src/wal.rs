@@ -27,6 +27,128 @@ pub enum WalRecord {
     },
 }
 
+impl WalRecord {
+    pub fn encode(&self) -> Vec<u8> {
+        let mut out = Vec::new();
+        match self {
+            WalRecord::Insert {
+                table,
+                key,
+                commit,
+                row,
+            } => {
+                out.push(1);
+                out.extend(table.to_le_bytes());
+                out.extend(key.to_le_bytes());
+                out.extend(commit.to_le_bytes());
+                out.extend((row.len() as u32).to_le_bytes());
+                for value in row {
+                    encode_value(value, &mut out);
+                }
+            }
+            WalRecord::Delete { table, key, commit } => {
+                out.push(2);
+                out.extend(table.to_le_bytes());
+                out.extend(key.to_le_bytes());
+                out.extend(commit.to_le_bytes());
+            }
+            WalRecord::Commit { commit } => {
+                out.push(3);
+                out.extend(commit.to_le_bytes());
+            }
+        }
+        out
+    }
+
+    pub fn decode(bytes: &[u8]) -> Result<Self, String> {
+        let mut cursor = 0usize;
+        let tag = take(bytes, &mut cursor, 1)?[0];
+        match tag {
+            1 => {
+                let table = u32::from_le_bytes(take(bytes, &mut cursor, 4)?.try_into().map_err(|_| "table")?);
+                let key = i64::from_le_bytes(take(bytes, &mut cursor, 8)?.try_into().map_err(|_| "key")?);
+                let commit = i64::from_le_bytes(take(bytes, &mut cursor, 8)?.try_into().map_err(|_| "commit")?);
+                let count = u32::from_le_bytes(take(bytes, &mut cursor, 4)?.try_into().map_err(|_| "count")?) as usize;
+                let mut row = Vec::with_capacity(count);
+                for _ in 0..count {
+                    row.push(decode_value(bytes, &mut cursor)?);
+                }
+                Ok(WalRecord::Insert {
+                    table,
+                    key,
+                    commit,
+                    row,
+                })
+            }
+            2 => {
+                let table = u32::from_le_bytes(take(bytes, &mut cursor, 4)?.try_into().map_err(|_| "table")?);
+                let key = i64::from_le_bytes(take(bytes, &mut cursor, 8)?.try_into().map_err(|_| "key")?);
+                let commit = i64::from_le_bytes(take(bytes, &mut cursor, 8)?.try_into().map_err(|_| "commit")?);
+                Ok(WalRecord::Delete { table, key, commit })
+            }
+            3 => {
+                let commit = i64::from_le_bytes(take(bytes, &mut cursor, 8)?.try_into().map_err(|_| "commit")?);
+                Ok(WalRecord::Commit { commit })
+            }
+            other => Err(format!("wal: unknown record tag {other}")),
+        }
+    }
+}
+
+fn take<'a>(bytes: &'a [u8], cursor: &mut usize, size: usize) -> Result<&'a [u8], String> {
+    if *cursor + size > bytes.len() {
+        return Err("wal: truncated record".to_string());
+    }
+    let slice = &bytes[*cursor..*cursor + size];
+    *cursor += size;
+    Ok(slice)
+}
+
+fn encode_value(value: &Value, out: &mut Vec<u8>) {
+    match value {
+        Value::Null => out.push(0),
+        Value::Bool(value) => {
+            out.push(1);
+            out.push(u8::from(*value));
+        }
+        Value::Int(value) => {
+            out.push(2);
+            out.extend(value.to_le_bytes());
+        }
+        Value::Float(value) => {
+            out.push(3);
+            out.extend(value.to_le_bytes());
+        }
+        Value::Text(value) => {
+            out.push(4);
+            out.extend((value.len() as u32).to_le_bytes());
+            out.extend(value.as_bytes());
+        }
+    }
+}
+
+fn decode_value(bytes: &[u8], cursor: &mut usize) -> Result<Value, String> {
+    let tag = take(bytes, cursor, 1)?[0];
+    match tag {
+        0 => Ok(Value::Null),
+        1 => Ok(Value::Bool(take(bytes, cursor, 1)?[0] != 0)),
+        2 => Ok(Value::Int(i64::from_le_bytes(
+            take(bytes, cursor, 8)?.try_into().map_err(|_| "int")?,
+        ))),
+        3 => Ok(Value::Float(f64::from_le_bytes(
+            take(bytes, cursor, 8)?.try_into().map_err(|_| "float")?,
+        ))),
+        4 => {
+            let len = u32::from_le_bytes(take(bytes, cursor, 4)?.try_into().map_err(|_| "len")?) as usize;
+            let text = take(bytes, cursor, len)?;
+            String::from_utf8(text.to_vec())
+                .map(Value::Text)
+                .map_err(|_| "wal: invalid utf8".to_string())
+        }
+        other => Err(format!("wal: unknown value tag {other}")),
+    }
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct WriteAheadLog {
     records: Vec<WalRecord>,

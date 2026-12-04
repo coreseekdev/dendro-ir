@@ -1,0 +1,448 @@
+//! PostgreSQL v3 wire contract (H36): frontend codec and session state machine.
+//!
+//! Phase 1 supports startup, simple Query, extended Parse/Bind/Execute/Sync and
+//! text-format rows.  TCP/TLS and the planner binding remain host-owned.
+
+use std::collections::BTreeMap;
+
+use crate::protocol::ProtocolSession;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PgField {
+    pub name: String,
+    pub type_oid: u32,
+}
+
+impl PgField {
+    pub fn text(name: impl Into<String>) -> Self {
+        Self {
+            name: name.into(),
+            type_oid: 25,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PgMessage {
+    Startup {
+        user: String,
+        database: String,
+    },
+    Query(String),
+    Parse {
+        name: String,
+        sql: String,
+    },
+    Bind {
+        portal: String,
+        statement: String,
+        params: Vec<Option<String>>,
+    },
+    Execute {
+        portal: String,
+        max_rows: u32,
+    },
+    Sync,
+    Terminate,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PgBackend {
+    AuthenticationOk,
+    ParameterStatus {
+        key: String,
+        value: String,
+    },
+    ReadyForQuery(u8),
+    ParseComplete,
+    BindComplete,
+    RowDescription(Vec<PgField>),
+    DataRow(Vec<Option<String>>),
+    CommandComplete(String),
+    EmptyQuery,
+    Error {
+        code: String,
+        message: String,
+    },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SqlState {
+    Syntax,
+    UndefinedObject,
+    ProtocolViolation,
+    UniqueViolation,
+    SerializationFailure,
+    TooManyConnections,
+    Internal,
+}
+
+impl SqlState {
+    pub fn code(self) -> &'static str {
+        match self {
+            SqlState::Syntax => "42601",
+            SqlState::UndefinedObject => "42704",
+            SqlState::ProtocolViolation => "08P01",
+            SqlState::UniqueViolation => "23505",
+            SqlState::SerializationFailure => "40001",
+            SqlState::TooManyConnections => "53300",
+            SqlState::Internal => "XX000",
+        }
+    }
+
+    pub fn from_message(message: &str) -> Self {
+        let lower = message.to_ascii_lowercase();
+        if lower.contains("unique") {
+            SqlState::UniqueViolation
+        } else if lower.contains("conflict") || lower.contains("serializ") {
+            SqlState::SerializationFailure
+        } else if lower.contains("quota") || lower.contains("connection") {
+            SqlState::TooManyConnections
+        } else if lower.contains("unknown") || lower.contains("does not exist") {
+            SqlState::UndefinedObject
+        } else if lower.contains("parse") || lower.contains("syntax") {
+            SqlState::Syntax
+        } else {
+            SqlState::Internal
+        }
+    }
+}
+
+fn take<'a>(bytes: &'a [u8], cursor: &mut usize, size: usize) -> Result<&'a [u8], String> {
+    if *cursor + size > bytes.len() {
+        return Err("pg: truncated frame".to_string());
+    }
+    let slice = &bytes[*cursor..*cursor + size];
+    *cursor += size;
+    Ok(slice)
+}
+
+fn read_i16(bytes: &[u8], cursor: &mut usize) -> Result<i16, String> {
+    Ok(i16::from_be_bytes(take(bytes, cursor, 2)?.try_into().map_err(|_| "i16")?))
+}
+
+fn read_i32(bytes: &[u8], cursor: &mut usize) -> Result<i32, String> {
+    Ok(i32::from_be_bytes(take(bytes, cursor, 4)?.try_into().map_err(|_| "i32")?))
+}
+
+fn read_cstr(bytes: &[u8], cursor: &mut usize) -> Result<String, String> {
+    let start = *cursor;
+    while *cursor < bytes.len() && bytes[*cursor] != 0 {
+        *cursor += 1;
+    }
+    if *cursor >= bytes.len() {
+        return Err("pg: unterminated string".to_string());
+    }
+    let text = String::from_utf8(bytes[start..*cursor].to_vec())
+        .map_err(|_| "pg: invalid utf8".to_string())?;
+    *cursor += 1;
+    Ok(text)
+}
+
+/// Decode one frontend message; returns it and the consumed byte count.
+pub fn decode_frontend(bytes: &[u8]) -> Result<(PgMessage, usize), String> {
+    if bytes.len() < 4 {
+        return Err("pg: short message".to_string());
+    }
+    let length = u32::from_be_bytes(bytes[0..4].try_into().expect("length")) as usize;
+    if length >= 8 && bytes.get(4..8) == Some(&[0, 3, 0, 0]) {
+        let end = length;
+        let mut cursor = 8usize;
+        let mut user = String::new();
+        let mut database = String::new();
+        while cursor + 1 < end {
+            let key = read_cstr(&bytes[..end], &mut cursor)?;
+            if key.is_empty() {
+                break;
+            }
+            let value = read_cstr(&bytes[..end], &mut cursor)?;
+            if key == "user" {
+                user = value;
+            } else if key == "database" {
+                database = value;
+            }
+        }
+        return Ok((PgMessage::Startup { user, database }, end));
+    }
+    if bytes.len() < 5 {
+        return Err("pg: short tagged message".to_string());
+    }
+    let tag = bytes[0] as char;
+    let length = u32::from_be_bytes(bytes[1..5].try_into().expect("length")) as usize;
+    let end = 1 + length;
+    if end > bytes.len() || length < 4 {
+        return Err("pg: bad message length".to_string());
+    }
+    let payload = &bytes[5..end];
+    let mut cursor = 0usize;
+    let message = match tag {
+        'Q' => PgMessage::Query(read_cstr(payload, &mut cursor)?),
+        'P' => {
+            let name = read_cstr(payload, &mut cursor)?;
+            let sql = read_cstr(payload, &mut cursor)?;
+            let count = read_i16(payload, &mut cursor)?.max(0) as usize;
+            let _ = take(payload, &mut cursor, count * 4)?;
+            PgMessage::Parse { name, sql }
+        }
+        'B' => {
+            let portal = read_cstr(payload, &mut cursor)?;
+            let statement = read_cstr(payload, &mut cursor)?;
+            let formats = read_i16(payload, &mut cursor)?.max(0) as usize;
+            let _ = take(payload, &mut cursor, formats * 2)?;
+            let count = read_i16(payload, &mut cursor)?.max(0) as usize;
+            let mut params = Vec::with_capacity(count);
+            for _ in 0..count {
+                let len = read_i32(payload, &mut cursor)?;
+                if len < 0 {
+                    params.push(None);
+                } else {
+                    let text = take(payload, &mut cursor, len as usize)?;
+                    params.push(Some(String::from_utf8_lossy(text).into_owned()));
+                }
+            }
+            PgMessage::Bind {
+                portal,
+                statement,
+                params,
+            }
+        }
+        'E' => {
+            let portal = read_cstr(payload, &mut cursor)?;
+            let max_rows = read_i32(payload, &mut cursor)?.max(0) as u32;
+            PgMessage::Execute { portal, max_rows }
+        }
+        'S' => PgMessage::Sync,
+        'X' => PgMessage::Terminate,
+        other => return Err(format!("pg: unsupported tag {other}")),
+    };
+    Ok((message, end))
+}
+
+fn push_i32(out: &mut Vec<u8>, value: i32) {
+    out.extend(value.to_be_bytes());
+}
+
+fn push_i16(out: &mut Vec<u8>, value: i16) {
+    out.extend(value.to_be_bytes());
+}
+
+fn push_cstr(out: &mut Vec<u8>, value: &str) {
+    out.extend(value.as_bytes());
+    out.push(0);
+}
+
+fn tagged(tag: u8, payload: Vec<u8>) -> Vec<u8> {
+    let mut out = vec![tag];
+    push_i32(&mut out, (payload.len() + 4) as i32);
+    out.extend(payload);
+    out
+}
+
+pub fn encode_frontend(message: &PgMessage) -> Vec<u8> {
+    match message {
+        PgMessage::Startup { user, database } => {
+            let mut payload = Vec::new();
+            push_i32(&mut payload, 0x0003_0000);
+            push_cstr(&mut payload, "user");
+            push_cstr(&mut payload, user);
+            push_cstr(&mut payload, "database");
+            push_cstr(&mut payload, database);
+            payload.push(0);
+            let mut out = Vec::new();
+            push_i32(&mut out, (payload.len() + 4) as i32);
+            out.extend(payload);
+            out
+        }
+        PgMessage::Query(sql) => {
+            let mut payload = Vec::new();
+            push_cstr(&mut payload, sql);
+            tagged(b'Q', payload)
+        }
+        PgMessage::Parse { name, sql } => {
+            let mut payload = Vec::new();
+            push_cstr(&mut payload, name);
+            push_cstr(&mut payload, sql);
+            push_i16(&mut payload, 0);
+            tagged(b'P', payload)
+        }
+        PgMessage::Bind {
+            portal,
+            statement,
+            params,
+        } => {
+            let mut payload = Vec::new();
+            push_cstr(&mut payload, portal);
+            push_cstr(&mut payload, statement);
+            push_i16(&mut payload, 0);
+            push_i16(&mut payload, params.len() as i16);
+            for param in params {
+                match param {
+                    Some(value) => {
+                        push_i32(&mut payload, value.len() as i32);
+                        payload.extend(value.as_bytes());
+                    }
+                    None => push_i32(&mut payload, -1),
+                }
+            }
+            tagged(b'B', payload)
+        }
+        PgMessage::Execute { portal, max_rows } => {
+            let mut payload = Vec::new();
+            push_cstr(&mut payload, portal);
+            push_i32(&mut payload, *max_rows as i32);
+            tagged(b'E', payload)
+        }
+        PgMessage::Sync => tagged(b'S', Vec::new()),
+        PgMessage::Terminate => tagged(b'X', Vec::new()),
+    }
+}
+
+pub fn encode_backend(message: &PgBackend) -> Vec<u8> {
+    match message {
+        PgBackend::AuthenticationOk => tagged(b'R', 0i32.to_be_bytes().to_vec()),
+        PgBackend::ParameterStatus { key, value } => {
+            let mut payload = Vec::new();
+            push_cstr(&mut payload, key);
+            push_cstr(&mut payload, value);
+            tagged(b'S', payload)
+        }
+        PgBackend::ReadyForQuery(status) => tagged(b'Z', vec![*status]),
+        PgBackend::ParseComplete => tagged(b'1', Vec::new()),
+        PgBackend::BindComplete => tagged(b'2', Vec::new()),
+        PgBackend::EmptyQuery => tagged(b'I', Vec::new()),
+        PgBackend::RowDescription(fields) => {
+            let mut payload = Vec::new();
+            push_i16(&mut payload, fields.len() as i16);
+            for field in fields {
+                push_cstr(&mut payload, &field.name);
+                push_i32(&mut payload, 0);
+                push_i16(&mut payload, 0);
+                push_i32(&mut payload, field.type_oid as i32);
+                push_i16(&mut payload, -1);
+                push_i32(&mut payload, -1);
+                push_i16(&mut payload, 0);
+            }
+            tagged(b'T', payload)
+        }
+        PgBackend::DataRow(values) => {
+            let mut payload = Vec::new();
+            push_i16(&mut payload, values.len() as i16);
+            for value in values {
+                match value {
+                    Some(text) => {
+                        push_i32(&mut payload, text.len() as i32);
+                        payload.extend(text.as_bytes());
+                    }
+                    None => push_i32(&mut payload, -1),
+                }
+            }
+            tagged(b'D', payload)
+        }
+        PgBackend::CommandComplete(tag) => {
+            let mut payload = Vec::new();
+            push_cstr(&mut payload, tag);
+            tagged(b'C', payload)
+        }
+        PgBackend::Error { code, message } => {
+            let mut payload = Vec::new();
+            payload.push(b'S');
+            push_cstr(&mut payload, "ERROR");
+            payload.push(b'C');
+            push_cstr(&mut payload, code);
+            payload.push(b'M');
+            push_cstr(&mut payload, message);
+            payload.push(0);
+            tagged(b'E', payload)
+        }
+    }
+}
+
+/// Minimal session state machine; rows are supplied by the executor per query.
+#[derive(Clone, Debug, Default)]
+pub struct PgSession {
+    protocol: ProtocolSession,
+    portals: BTreeMap<String, u64>,
+    fields: Vec<PgField>,
+    rows: Vec<Vec<Option<String>>>,
+}
+
+impl PgSession {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Configure the result set returned by Query/Execute.
+    pub fn set_result(&mut self, fields: Vec<PgField>, rows: Vec<Vec<Option<String>>>) {
+        self.fields = fields;
+        self.rows = rows;
+    }
+
+    pub fn handle(&mut self, message: PgMessage) -> Vec<PgBackend> {
+        match message {
+            PgMessage::Startup { .. } => vec![
+                PgBackend::AuthenticationOk,
+                PgBackend::ParameterStatus {
+                    key: "server_version".into(),
+                    value: "16.0".into(),
+                },
+                PgBackend::ReadyForQuery(b'I'),
+            ],
+            PgMessage::Query(sql) if sql.trim().is_empty() => vec![PgBackend::EmptyQuery, PgBackend::ReadyForQuery(b'I')],
+            PgMessage::Query(_) => {
+                let mut out = vec![PgBackend::RowDescription(self.fields.clone())];
+                for row in &self.rows {
+                    out.push(PgBackend::DataRow(row.clone()));
+                }
+                out.push(PgBackend::CommandComplete(format!("SELECT {}", self.rows.len())));
+                out.push(PgBackend::ReadyForQuery(b'I'));
+                out
+            }
+            PgMessage::Parse { name, sql } => {
+                let statement = self.protocol.prepare(sql);
+                if !name.is_empty() {
+                    self.portals.insert(name, statement.id);
+                }
+                vec![PgBackend::ParseComplete]
+            }
+            PgMessage::Bind {
+                portal,
+                statement,
+                params,
+            } => {
+                let Some(id) = self.portals.get(&statement).copied() else {
+                    return vec![PgBackend::Error {
+                        code: SqlState::UndefinedObject.code().into(),
+                        message: format!("unknown statement {statement}"),
+                    }];
+                };
+                match self.protocol.execute(id, &params.iter().map(|_| crate::scalar::Value::Null).collect::<Vec<_>>(), Vec::new()) {
+                    Ok(_) => {
+                        self.portals.insert(portal, id);
+                        vec![PgBackend::BindComplete]
+                    }
+                    Err(error) => vec![PgBackend::Error {
+                        code: SqlState::ProtocolViolation.code().into(),
+                        message: error,
+                    }],
+                }
+            }
+            PgMessage::Execute { portal, .. } => {
+                if self.portals.contains_key(&portal) {
+                    let mut out = vec![PgBackend::RowDescription(self.fields.clone())];
+                    for row in &self.rows {
+                        out.push(PgBackend::DataRow(row.clone()));
+                    }
+                    out.push(PgBackend::CommandComplete(format!("SELECT {}", self.rows.len())));
+                    out
+                } else {
+                    vec![PgBackend::Error {
+                        code: SqlState::UndefinedObject.code().into(),
+                        message: format!("unknown portal {portal}"),
+                    }]
+                }
+            }
+            PgMessage::Sync => vec![PgBackend::ReadyForQuery(b'I')],
+            PgMessage::Terminate => Vec::new(),
+        }
+    }
+}
