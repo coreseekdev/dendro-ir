@@ -7,7 +7,8 @@
 > 本计划只覆盖 **IR / 执行契约层**。存储引擎、WAL、对象存储、真实网络数据面
 > 由宿主实现；本 crate 提供接口、参考实现与行为测试，不内置生产存储。
 >
-> 进展（2026-12-04）：H7–H33 已全部完成（契约 + 参考实现 + 测试）。
+> 进展（2026-12-04）：H7–H33 已全部完成（契约 + 参考实现 + 测试）；
+> H34–H39 设计完成，见 `docs/DESIGN-h34-h39.md`，待实现。
 
 ## 0. 判断标准
 
@@ -680,7 +681,7 @@ allium check spec/logical.allium && allium analyse spec/logical.allium
 allium check spec/execution.allium && allium analyse spec/execution.allium
 ```
 
-### 下一轮候选方向（H34–H39，未排期）
+### 下一轮候选方向（H34–H39，设计完成，待实现）
 
 | 候选 | 方向 | 主要产出 | 前置决策 | 优先级 |
 |---|---|---|---|---|
@@ -690,6 +691,8 @@ allium check spec/execution.allium && allium analyse spec/execution.allium
 | **H37** | 共识与成员变更 | Raft 日志/投票/快照/成员变更，接入 H24 2PC 与 H31 复制 | 自研还是嵌入现成库 | P1 |
 | **H38** | 自适应优化器与计划管理 | 运行时反馈、参数化计划、统计新鲜度、plan cache 淘汰策略 | 典型工作负载 | P2 |
 | **H39** | 索引文件格式与大规模构建 | on-disk 索引、压缩、并行 build、构建期 GC | 存储格式与压缩算法 | P2 |
+
+详细设计见 `docs/DESIGN-h34-h39.md`（目标、接口、数据格式、崩溃矩阵、测试与风险）。
 
 建议顺序：**H34 + H35（先有证据）→ H36 + H37（接入与共识）→ H38 + H39（优化）**。
 
