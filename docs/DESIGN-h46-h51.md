@@ -1,0 +1,230 @@
+# DESIGN: H46–H51 下一轮硬化
+
+> 状态：2026-12-04 设计完成，待实现。
+> 范围：驱动兼容、认证/TLS、多节点故障注入、对象存储、列式 segment、SLO 固化。
+> 生态连接器（H52）本轮不展开，保留为后续候选。
+
+## 0. 选择依据与假设
+
+H40–H45 已经给出 PG 编解码、单连接网关、Raft 参考状态机、FileBackend 数据面、
+base+delta 索引和 SLO 判定。下一轮优先补“能被真实客户端连上、能被故障打、能落到
+对象存储、能按列扫描、能持续度量”的闭环。
+
+| 编号 | 决策 |
+|---|---|
+| D6 | 驱动兼容以 PostgreSQL 协议一致性 + psql 脚本为主；JDBC 作为手工/夜间验收，不引入 Java 构建 |
+| D7 | TLS 通过可选 feature + `TlsProvider` 接入；阶段 1 支持 TLS 上的 cleartext/MD5，SCRAM 用测试向量验证 |
+| D8 | 对象存储按“一个 FileId 一个对象”映射，支持 multipart、ETag/checksum、重试与本地缓存；不绑定 S3 SDK |
+| D9 | 列式 segment v1 支持 plain/dictionary/RLE 与 null bitmap，不做块压缩；压缩留 v2 |
+| D10 | SLO 以固定 CI runner 类 + 相对基线门禁为主，绝对阈值可配置 |
+
+## 1. H46 驱动兼容与协议扩展
+
+### 目标
+
+让 psql 与至少一种 JDBC 驱动完成连接、简单查询、预处理语句、事务和取消；
+类型 OID、错误码、ReadyForQuery 状态与 PostgreSQL 行为一致。
+
+### 范围
+
+- 类型 OID 映射：bool(16)、int2(21)、int4(23)、int8(20)、text(25)、numeric(1700)、
+  timestamp(1114)、timestamptz(1184)、uuid(2950)；未映射类型回退 text；
+- text 格式优先；binary format 阶段 1 只接受并拒绝，阶段 2 再实现；
+- 扩展协议补齐 Describe/Close/Flush、命名 portal 挂起/继续、参数状态；
+- 连接参数：user/database/application_name/client_encoding/search_path；
+- 错误码表覆盖 H36 的 SqlState 并补 23505/40001/53300/57014（取消）。
+
+### 测试
+
+- `tests/pg_types.rs`：每种 OID 的 RowDescription 与文本编码；
+- `tests/pg_extended.rs`：Describe/Close/portal 挂起、参数绑定、错误后 Sync 恢复；
+- `tests/pg_jdbc_script.rs`：模拟 JDBC 常用消息序列；
+- 手工/夜间：真实 psql 与 JDBC 驱动连接 `pg_gateway`，执行 CRUD/事务/取消。
+
+### 非目标
+
+COPY、逻辑复制协议、完整 binary 类型矩阵。
+
+## 2. H47 认证、TLS 与审计落盘
+
+### 目标
+
+把 H28 的 RBAC/审计与 H40 网关接起来，支持 TLS 终止和可插拔认证。
+
+### 设计
+
+```rust
+pub trait TlsProvider {
+    fn accept(&mut self, stream: TcpStream) -> Result<Box<dyn ReadWrite>, String>;
+}
+pub trait Authenticator {
+    fn method(&self) -> AuthMethod; // Trust | Cleartext | Md5 | ScramSha256
+    fn verify(&mut self, user: &str, proof: &[u8]) -> Result<AuthContext, String>;
+}
+pub trait AuditSink { fn record(&mut self, event: &AuditEvent) -> Result<(), String>; }
+```
+
+- `AuthContext { user, roles }` 注入 `Session`/`Rbac`；
+- TLS 可选 feature `tls`（rustls 或宿主注入），无 TLS 时明确拒绝远程明文（可配置）；
+- SCRAM-SHA-256 用 RFC 测试向量，密码只存 verifier；
+- 审计 sink 支持 JSONL 文件与内存实现，失败不阻塞查询但计数。
+
+### 测试
+
+- `tests/auth_scram.rs`：RFC 向量、错误密码、未知用户；
+- `tests/tls_gateway.rs`：自签证书握手 + 查询（feature 开启时）；
+- `tests/audit_sink.rs`：允许/拒绝事件落盘、sink 失败计数；
+- RBAC 角色从认证上下文注入后，拒绝路径返回 42501。
+
+### 非目标
+
+证书轮换、KMS、OAuth/OIDC。
+
+## 3. H48 多节点故障注入与 Raft 联调
+
+### 目标
+
+在 H37/H41 之上加入确定性网络与节点故障模拟，验证选举、复制、快照安装、
+2PC 决议与客户端重试在分区/延迟/重启下的行为。
+
+### 设计
+
+- `NetworkSim { links: BTreeMap<(u32,u32), Link> }`，`Link { delay_ms, drop_rate, partition }`；
+- 确定性 RNG（种子）驱动丢包/延迟；消息队列按 `(deliver_at, seq)` 排序；
+- `RaftCluster` 增加 `step(network)`：投递消息、触发 tick、收集响应；
+- 节点重启从 `RaftSnapshot` + `MemoryRaftLog` 恢复；
+- 2PC 协调者决议丢失时从 Raft committed log 重放（复用 H41）。
+
+### 测试
+
+- `tests/raft_network.rs`：分区后不双 leader、恢复后追赶；
+- `tests/raft_snapshot_install.rs`：落后 follower 通过快照追上；
+- `tests/raft_soak.rs`：固定种子 1000 轮随机故障，状态机安全不变量；
+- `tests/two_phase_recovery.rs`：决议提交后协调者崩溃，重启恢复。
+
+### 非目标
+
+真实跨机房网络、动态成员联合共识（joint consensus）。
+
+## 4. H49 对象存储适配与恢复
+
+### 目标
+
+让 `Disk` trait 支持对象存储语义，并在 multipart/重试/缓存下保持与本地文件一致的恢复保证。
+
+### 设计
+
+```rust
+pub struct ObjectDisk<C: ObjectClient> { client: C, cache: Option<PathBuf>, prefix: String }
+pub trait ObjectClient {
+    fn put(&mut self, key: &str, bytes: &[u8]) -> Result<String, IoError>; // ETag
+    fn get(&self, key: &str) -> Result<Vec<u8>, IoError>;
+    fn delete(&mut self, key: &str) -> Result<(), IoError>;
+    fn list(&self, prefix: &str) -> Result<Vec<String>, IoError>;
+}
+```
+
+- FileId → `prefix/seg-<id>` / `wal-<id>` / `manifest-<gen>`；
+- 大 segment 用 multipart（part size 可配），完成后校验 ETag/checksum；
+- 重试带指数退避（复用 H18 RetryPolicy），幂等 key；
+- manifest 用“写新对象 + 原子指针对象”模拟 rename；
+- 本地缓存热 segment，缺失时回源；恢复流程与 H34 相同。
+
+### 测试
+
+- `tests/object_disk.rs`：MemoryObjectClient 的 put/get/delete/list、重试、校验失败；
+- `tests/object_recovery.rs`：multipart 中断、manifest 指针回退、缓存丢失；
+- 与 `FileBackend` 共用 crash 矩阵（注入对象存储错误）。
+
+### 非目标
+
+具体云厂商 SDK、跨区域复制、生命周期策略。
+
+## 5. H50 列式 segment 与扫描
+
+### 目标
+
+把 H42 的行式 `SegmentPayload` 升级为列式块，供分析扫描与索引构建共用，并保持
+与现有序存路径的兼容读取。
+
+### 格式 v1
+
+```text
+segment header: magic | version | rows | columns | schema | checksum
+column chunk:   type | encoding | null_bitmap | values | zone_map(min/max/null_count)
+block footer:   column offsets | row group index | block checksum
+```
+
+- 编码：plain / dictionary / RLE；null bitmap 单独存；
+- zone map 供 filter 跳过；block 级 checksum；
+- 旧行式 payload 通过 version 兼容读取（回退路径）；
+- `ColumnarScan` 输出 `Chunk`，与 H23 向量化算子对接。
+
+### 测试
+
+- `tests/columnar_format.rs`：三种编码往返、null bitmap、zone map；
+- `tests/columnar_scan.rs`：filter 跳过 block、结果与行式扫描一致；
+- `tests/columnar_backcompat.rs`：v1 行式 segment 仍可读；
+- 1e8 行构建内存/耗时纳入 H51 基准。
+
+### 非目标
+
+压缩算法（LZ4/Zstd）、SIMD 解码。
+
+## 6. H51 SLO 固化与持续基准
+
+### 目标
+
+把 H35/H45 的指标变成可执行的 CI 门禁与固定基线，覆盖 TP/AP/流式/恢复/压缩。
+
+### 设计
+
+- `bench/slo.json`：目标值、允许回归、数据集、机器类别；
+- `scripts/bench_ci.sh`：构建 → 运行 `htap-bench` 三次取中位数 → 比较基线 → 输出报告；
+- 基线文件按机器类别存放，缺失时只报告不失败；
+- 指标：TP p99、AP p95、恢复时间、compaction lag、内存峰值；
+- 失败输出可读 diff 与最近 10 次趋势。
+
+### 测试
+
+- `tests/slo_config.rs`：配置解析、缺失基线、阈值判定；
+- `tests/bench_trend.rs`：回归/改善/持平分类；
+- CI 脚本干跑（`--dry-run`）验证退出码。
+
+### 非目标
+
+云端弹性基准、跨机型绝对排名。
+
+## 7. 实施顺序
+
+```text
+H46 驱动兼容 ── H47 认证/TLS
+H48 故障注入（依赖 H41）
+H49 对象存储（依赖 H42）
+H50 列式 segment（依赖 H42/H39）
+H51 SLO 固化（依赖 H35/H45）
+```
+
+建议：先 H46 + H47（可连接、可认证），再 H48 + H49（可靠、可落对象存储），
+最后 H50 + H51（分析格式与持续度量）。
+
+## 8. 模块与文件落点
+
+| 阶段 | 新增 | 扩展 | 测试 |
+|---|---|---|---|
+| H46 | `src/pg/types.rs`、`src/pg/extended.rs` | `src/pg.rs` | `pg_types`、`pg_extended` |
+| H47 | `src/auth.rs`、`src/tls.rs`（feature） | `src/security.rs`、`src/pg.rs` | `auth_scram`、`tls_gateway`、`audit_sink` |
+| H48 | `src/net_sim.rs` | `src/raft.rs` | `raft_network`、`raft_snapshot_install`、`raft_soak` |
+| H49 | `src/object_disk.rs` | `src/disk.rs`、`src/file_backend.rs` | `object_disk`、`object_recovery` |
+| H50 | `src/columnar.rs` | `src/file_backend.rs`、`src/vector.rs` | `columnar_format`、`columnar_scan` |
+| H51 | `bench/slo.json`、`scripts/bench_ci.sh` | `src/bench.rs`、`src/slo.rs` | `slo_config`、`bench_trend` |
+
+## 9. 风险
+
+| 风险 | 缓解 |
+|---|---|
+| TLS/SCRAM 引入依赖与许可证审查 | 可选 feature + host provider；先测试向量 |
+| 对象存储延迟破坏恢复时间 | 本地缓存 + 并行 multipart + 恢复基准 |
+| 列式格式过早冻结 | v1 带 version/encoding，旧行式兼容读取 |
+| 故障注入测试不稳定 | 固定种子、确定性调度、只断言不变量 |
+| SLO 受机器噪声影响 | 固定 runner 类、三次中位数、相对基线 |

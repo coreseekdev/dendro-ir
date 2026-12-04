@@ -7,7 +7,8 @@
 > 本计划只覆盖 **IR / 执行契约层**。存储引擎、WAL、对象存储、真实网络数据面
 > 由宿主实现；本 crate 提供接口、参考实现与行为测试，不内置生产存储。
 >
-> 进展（2026-12-04）：H7–H45 已全部完成（契约 + 参考实现 + 测试）。
+> 进展（2026-12-04）：H7–H45 已全部完成（契约 + 参考实现 + 测试）；
+> H46–H51 已完成设计，见 `docs/DESIGN-h46-h51.md`，待实现。
 
 ## 0. 判断标准
 
@@ -731,17 +732,44 @@ Raft 持久日志、commit log 与对象存储仍由宿主接入。
 4. **对象存储**：H42 只覆盖本地 POSIX；对象存储通过同一 `Disk` trait 后续接入。
 5. **SLO 数值**：H45 提供判定与门禁逻辑，具体目标值需按目标硬件确认。
 
-### 下一轮候选（未编号，需先设计）
+### 下一轮已选方向（H46–H51，设计完成，待实现）
 
-- 真实驱动兼容：psql/JDBC/ODBC 连接、类型映射与错误码回归；
-- 多节点故障注入：分区、延迟、leader 切换、Raft 快照安装；
-- 对象存储一致性：缓存、校验、分段上传与恢复；
-- 列式 segment 格式与压缩：分析扫描与索引构建共用；
-- 安全接入：TLS、认证、RBAC 持久化与审计 sink；
-- SLO 固化：固定硬件基线、持续 benchmark 与告警；
-- 生态连接器：CDC sink/source、外部表 reader、数据湖格式。
+| 阶段 | 方向 | 主要产出 | 依赖 | 优先级 |
+|---|---|---|---|---|
+| **H46** | 驱动兼容与协议扩展 | 类型 OID、binary/text 边界、Describe/Close/Flush、命名 portal、JDBC/psql 验收 | H40/H36 | P0 |
+| **H47** | 认证、TLS 与审计落盘 | `Authenticator`、`TlsProvider`、SCRAM 向量、RBAC 注入、JSONL 审计 sink | H40/H28 | P0 |
+| **H48** | 多节点故障注入与 Raft 联调 | 确定性网络模拟、分区/延迟/丢包、快照安装、2PC 恢复、soak | H41/H37 | P1 |
+| **H49** | 对象存储适配与恢复 | `ObjectDisk`、multipart、ETag/checksum、重试、缓存、恢复 | H42/H34 | P1 |
+| **H50** | 列式 segment 与扫描 | plain/dict/RLE、null bitmap、zone map、columnar scan、行式兼容 | H42/H39 | P1 |
+| **H51** | SLO 固化与持续基准 | `bench/slo.json`、CI 门禁、趋势报告、固定基线 | H45/H35 | P2 |
 
-这些方向需要先给出目标环境与验收数值，再拆阶段和 DESIGN 文档。
+详细设计见 `docs/DESIGN-h46-h51.md`（目标、接口、格式、测试、模块落点与风险）。
+
+建议顺序：**H46 + H47（可连接、可认证）→ H48 + H49（可靠、可落对象存储）→ H50 + H51（分析格式与持续度量）**。
+
+### 暂缓候选
+
+- **H52 生态连接器**：CDC sink/source、外部表 reader、数据湖格式；依赖 H46 协议与 H49 对象存储稳定后再拆。
+
+### 已采用的实现假设（宿主接入时再确认）
+
+1. **驱动**：以 PostgreSQL 协议一致性 + psql 脚本为主，JDBC 作为手工/夜间验收。
+2. **TLS/认证**：TLS 通过可选 feature + `TlsProvider`；SCRAM 先用 RFC 测试向量，密码只存 verifier。
+3. **对象存储**：FileId → 对象 key，multipart + ETag/checksum + 本地缓存；不绑定云厂商 SDK。
+4. **列式格式**：v1 不做压缩，保留 encoding/version；旧行式 segment 可读。
+5. **SLO**：固定 CI runner 类 + 相对基线门禁；绝对阈值可配置。
+
+### 可直接设置的目标
+
+> 按 docs/PLAN-htap-production-alignment.md 依次完成 H46–H48：每个阶段实现代码 + 测试，
+> `cargo test --workspace` 全绿、`cargo clippy --all-targets` 零告警、两份 Allium spec
+> `check/analyse` 干净、`tests/spec_alignment.rs` 通过，更新文档并提交推送；遇到需要
+> 产品/协议决策的事项先停下问我，其余自主推进。
+
+> 按 docs/PLAN-htap-production-alignment.md 依次完成 H49–H51：同一个 DoD。
+
+> 一次性完成 H46–H51：同一个 DoD。
+
 
 
 
