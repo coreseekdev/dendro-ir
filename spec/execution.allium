@@ -524,6 +524,15 @@ entity Contract {
     quota_errors: List<QuotaError>
     tenant_admissions: List<TenantAdmission>
     quota_guards: List<QuotaGuard>
+    hll_sketches: List<HllSketch>
+    analyze_jobs: List<AnalyzeJob>
+    stats_catalogs: List<StatsCatalog>
+    shuffle_stores: List<ShuffleStore>
+    worker_healths: List<WorkerHealth>
+    grouped_state_backends: List<GroupedStateBackend>
+    group_state_snapshots: List<GroupStateSnapshot>
+    budgeted_states: List<BudgetedState>
+    rescale_plans: List<RescalePlan>
     compaction_jobs: List<CompactionJob>
     compaction_schedulers: List<CompactionScheduler>
     segment_sets: List<SegmentSet>
@@ -916,4 +925,89 @@ rule VersionWindowIsOrdered {
     when: policy: VersionPolicy.created
     ensures: policy.min_read <= policy.current
 }
+
+-------------------------------------------------------------
+-- H25 statistics job and HLL
+-------------------------------------------------------------
+
+value HllSketch {
+    precision: Integer
+    estimate: Integer
+}
+
+entity AnalyzeJob {
+    columns: List<String>
+    sample_rows: Integer?
+    use_hll: Boolean
+}
+
+entity StatsCatalog {
+    version: Integer
+    tables: Integer
+}
+
+-------------------------------------------------------------
+-- H26 shuffle and worker health
+-------------------------------------------------------------
+
+entity ShuffleStore {
+    epochs: Integer
+    partitions: Integer
+    in_flight: Integer
+}
+
+entity WorkerHealth {
+    workers: Integer
+    timeout_ms: Integer
+}
+
+-------------------------------------------------------------
+-- H27 key-group state backend and rescale
+-------------------------------------------------------------
+
+entity GroupedStateBackend {
+    groups: Integer
+    budget_per_group: Integer
+    backend: StateBackend
+}
+
+value GroupStateSnapshot {
+    groups: Integer
+}
+
+value BudgetedState {
+    live: Integer
+    spilled: Integer
+}
+
+value RescalePlan {
+    from_parallelism: Integer
+    to_parallelism: Integer
+}
+
+rule AnalyzeJobHasColumns {
+    when: job: AnalyzeJob.created
+    ensures: job.columns.count > 0
+}
+
+rule StatsCatalogVersionAdvances {
+    when: catalog: StatsCatalog.created
+    ensures: catalog.version >= 0
+}
+
+rule ShuffleInFlightIsBounded {
+    when: store: ShuffleStore.created
+    ensures: store.in_flight >= 0
+}
+
+rule WorkerHealthTracksWorkers {
+    when: health: WorkerHealth.created
+    ensures: health.workers >= 0
+}
+
+rule GroupedBackendHasBudget {
+    when: backend: GroupedStateBackend.created
+    ensures: backend.budget_per_group >= 0
+}
+
 

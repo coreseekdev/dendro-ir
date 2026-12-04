@@ -5,8 +5,9 @@ use std::collections::BTreeMap;
 
 use crate::streaming::{Retraction, RetractingSum, StateKey, Watermark};
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum StateBackend {
+    #[default]
     Memory,
     RocksDb,
     Remote,

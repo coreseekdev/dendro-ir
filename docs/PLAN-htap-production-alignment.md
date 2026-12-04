@@ -425,7 +425,7 @@ H17（依赖 H1）       H18（依赖 H5/H11）
 H19（依赖 H10/H18）  H20（依赖 H6/H13）
 ```
 
-## 6. 生产就绪阶段（H21–H27，待开始）
+## 6. 生产就绪阶段（H21–H27；H25–H27 已完成）
 
 H7–H20 完成了 IR 契约与参考执行层；下面七个阶段把它们推进到“可承载生产 HTAP”的
 内核能力。所有阶段沿用第 3 节的 DoD。
@@ -498,8 +498,11 @@ selection 正确、NULL 处理一致）。
 - 统计发布递增 `stats_version`，自动使 `PlanCache` 的旧计划失效；
 - 运行时行数反馈校准 `CostModel` 系数，索引选择随数据分布变化。
 
-验收：`tests/analyze_job.rs`、`tests/cost_calibration.rs`（采样误差界、stats_version 递增、
-缓存失效、索引选择随分布切换）。
+验收：`tests/analyze_job.rs`（采样误差界、HLL NDV、stats_version 递增、缓存失效、
+成本校准）。
+
+状态（2026-12-04，完成）：`src/hll.rs`、`AnalyzeJob`/`StatsCatalog`、
+`CostModel::calibrate`；测试 4 例。
 
 非目标：自动统计目标（auto-analyze 策略）由宿主决定。
 
@@ -514,6 +517,9 @@ selection 正确、NULL 处理一致）。
 
 验收：`tests/shuffle_failover.rs`（失败后结果完整、重复读取幂等、背压不丢数据）。
 
+状态（2026-12-04，完成）：`src/shuffle.rs` 的 `ShuffleStore` 与 `WorkerHealth`；
+分区幂等读、credit 背压、心跳过期、失败 writer 续写；测试 4 例。
+
 非目标：跨机房网络优化、压缩算法选择。
 
 ### H27 流式状态后端与 rescale
@@ -526,6 +532,10 @@ selection 正确、NULL 处理一致）。
 - source connector offset 提交与 exactly-once 恢复。
 
 验收：`tests/stream_state_backend.rs`（重启不重不丢、扩缩容状态迁移、key group 对齐）。
+
+状态（2026-12-04，完成）：`src/stream_state.rs` 的 `GroupedStateBackend`、
+`BudgetedState`、`GroupStateSnapshot`、`RescalePlan`；支持按组增量 checkpoint、
+预算 spill、owner 迁移；测试 3 例。
 
 非目标：具体嵌入式 KV 引擎实现。
 

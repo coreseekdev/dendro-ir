@@ -4,19 +4,28 @@
 //! the loop closes: sample the table, store the stats, and the next plan uses
 //! real row counts, NDV, min/max and histograms.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
+use crate::hll::HllSketch;
 use crate::meta::{ColumnStats, HistogramBucket, TableStats};
 use crate::scalar::Value;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct AnalyzeConfig {
     pub buckets: usize,
+    /// Deterministic strided sample size; None analyses every row.
+    pub sample_rows: Option<usize>,
+    /// Estimate NDV with HyperLogLog instead of an exact set.
+    pub use_hll: bool,
 }
 
 impl Default for AnalyzeConfig {
     fn default() -> Self {
-        Self { buckets: 10 }
+        Self {
+            buckets: 10,
+            sample_rows: None,
+            use_hll: false,
+        }
     }
 }
 
@@ -45,20 +54,25 @@ pub fn analyze_rows(
     let mut stats = TableStats::new(rows.len() as u64);
     for (index, column) in columns.iter().enumerate() {
         let mut distinct: BTreeSet<String> = BTreeSet::new();
+        let mut hll = HllSketch::new(12);
         let mut numbers: Vec<i64> = Vec::new();
         for row in rows {
             let value = row.get(index).unwrap_or(&Value::Null);
             if !value.is_null() {
                 distinct.insert(value_key(value));
+                hll.add(value);
                 if let Some(number) = as_number(value) {
                     numbers.push(number);
                 }
             }
         }
         if !distinct.is_empty() {
-            stats
-                .ndv
-                .insert((*column).to_string(), distinct.len() as u64);
+            let ndv = if config.use_hll {
+                hll.estimate()
+            } else {
+                distinct.len() as u64
+            };
+            stats.ndv.insert((*column).to_string(), ndv);
         }
         if numbers.is_empty() {
             continue;
@@ -102,4 +116,90 @@ pub fn analyze_rows(
         );
     }
     stats
+}
+
+/// A scheduled ANALYZE run over one table.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AnalyzeJob {
+    pub columns: Vec<String>,
+    pub config: AnalyzeConfig,
+}
+
+impl AnalyzeJob {
+    pub fn new(columns: impl IntoIterator<Item = impl Into<String>>) -> Self {
+        Self {
+            columns: columns.into_iter().map(Into::into).collect(),
+            config: AnalyzeConfig::default(),
+        }
+    }
+
+    pub fn with_sample(mut self, rows: usize) -> Self {
+        self.config.sample_rows = Some(rows);
+        self
+    }
+
+    pub fn with_hll(mut self) -> Self {
+        self.config.use_hll = true;
+        self
+    }
+
+    /// Run the job; `rows` is the materialised table (or a scan of it).
+    pub fn run(&self, rows: &[Vec<Value>]) -> TableStats {
+        let sample = sample_rows(rows, self.config.sample_rows);
+        let columns: Vec<&str> = self.columns.iter().map(String::as_str).collect();
+        let mut stats = analyze_rows(&columns, &sample, self.config);
+        stats.rows = rows.len() as u64;
+        stats
+    }
+}
+
+fn sample_rows(rows: &[Vec<Value>], budget: Option<usize>) -> Vec<Vec<Value>> {
+    let Some(budget) = budget else {
+        return rows.to_vec();
+    };
+    if budget == 0 || budget >= rows.len() {
+        return rows.to_vec();
+    }
+    // Deterministic hash-based sample: avoids aliasing with periodic data
+    // (e.g. a column that cycles every 10 rows) that a fixed stride would hit.
+    let mut scored: Vec<(u64, usize)> = rows
+        .iter()
+        .enumerate()
+        .map(|(index, _)| (crate::plan_key::fnv1a64(&index.to_le_bytes()), index))
+        .collect();
+    scored.sort_unstable();
+    scored.truncate(budget);
+    scored.sort_unstable_by_key(|(_, index)| *index);
+    scored
+        .into_iter()
+        .map(|(_, index)| rows[index].clone())
+        .collect()
+}
+
+/// Versioned statistics store: every publish bumps the version so sessions can
+/// invalidate cached plans bound to older statistics.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct StatsCatalog {
+    version: u64,
+    tables: BTreeMap<String, TableStats>,
+}
+
+impl StatsCatalog {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn publish(&mut self, table: impl Into<String>, stats: TableStats) -> u64 {
+        self.version += 1;
+        self.tables.insert(table.into(), stats);
+        self.version
+    }
+
+    pub fn version(&self) -> u64 {
+        self.version
+    }
+
+    pub fn table(&self, table: &str) -> Option<&TableStats> {
+        self.tables.get(table)
+    }
 }

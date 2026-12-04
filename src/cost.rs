@@ -162,6 +162,20 @@ impl CostModel {
         }
     }
 
+    /// Calibrate the per-row coefficients from observed vs estimated rows.
+    /// Returns the clamped factor actually applied.
+    pub fn calibrate(&mut self, estimated_rows: f64, actual_rows: f64) -> f64 {
+        if estimated_rows <= 0.0 || actual_rows < 0.0 {
+            return 1.0;
+        }
+        let factor = (actual_rows / estimated_rows).clamp(0.5, 2.0);
+        self.scan_cpu_per_row *= factor;
+        self.scan_io_per_row *= factor;
+        self.index_cpu_per_row *= factor;
+        self.index_io_per_row *= factor;
+        factor
+    }
+
     pub fn scan_cost(&self, rows: f64) -> Cost {
         Cost::new(rows, rows * self.scan_cpu_per_row, rows * self.scan_io_per_row, 0.0)
     }
