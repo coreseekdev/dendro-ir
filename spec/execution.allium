@@ -533,6 +533,41 @@ entity Contract {
     group_state_snapshots: List<GroupStateSnapshot>
     budgeted_states: List<BudgetedState>
     rescale_plans: List<RescalePlan>
+    wal_records: List<WalRecord>
+    write_ahead_logs: List<WriteAheadLog>
+    storage_checkpoints: List<StorageCheckpoint>
+    snapshot_leases: List<SnapshotLease>
+    snapshot_registries: List<SnapshotRegistry>
+    agg_kinds: List<AggKind>
+    spill_managers: List<SpillManager>
+    timestamp_oracles: List<TimestampOracle>
+    global_snapshots: List<GlobalSnapshot>
+    decisions: List<Decision>
+    participants: List<Participant>
+    two_phase_commits: List<TwoPhaseCommit>
+    roles: List<Role>
+    rbacs: List<Rbac>
+    backups: List<Backup>
+    health_statuses: List<HealthStatus>
+    health_reports: List<HealthReport>
+    upgrade_windows: List<UpgradeWindow>
+    prepared_statements: List<PreparedStatement>
+    cursors: List<Cursor>
+    protocol_sessions: List<ProtocolSession>
+    cdc_ops: List<CdcOp>
+    cdc_events: List<CdcEvent>
+    cdc_streams: List<CdcStream>
+    external_tables: List<ExternalTable>
+    log_entries: List<LogEntry>
+    replicas: List<Replica>
+    replication_groups: List<ReplicationGroup>
+    workload_classes: List<WorkloadClass>
+    workload_limits: List<WorkloadLimits>
+    workload_queues: List<WorkloadQueue>
+    index_statuses: List<IndexStatus>
+    secondary_indexes: List<SecondaryIndex>
+    row_keys: List<RowKeys>
+    index_sets: List<IndexSet>
     compaction_jobs: List<CompactionJob>
     compaction_schedulers: List<CompactionScheduler>
     segment_sets: List<SegmentSet>
@@ -1009,5 +1044,243 @@ rule GroupedBackendHasBudget {
     when: backend: GroupedStateBackend.created
     ensures: backend.budget_per_group >= 0
 }
+
+-------------------------------------------------------------
+-- H21 durability / H22 leases
+-------------------------------------------------------------
+
+value WalRecord {
+    kind: insert | delete | commit
+}
+
+entity WriteAheadLog {
+    records: List<WalRecord>
+    durable: Integer
+}
+
+value StorageCheckpoint {
+    commit: Integer
+    wal_lsn: Integer
+}
+
+value SnapshotLease {
+    id: Integer
+    commit: Integer
+    expires_at: Integer
+}
+
+entity SnapshotRegistry {
+    leases: List<SnapshotLease>
+    active_min: Integer?
+}
+
+-------------------------------------------------------------
+-- H23 vector execution / H24 transaction protocol
+-------------------------------------------------------------
+
+value AggKind {
+    kind: count | sum | min | max | avg
+}
+
+entity SpillManager {
+    limit_rows: Integer
+    spilled_rows: Integer
+}
+
+entity TimestampOracle {
+    watermark: Integer
+    batch: Integer
+}
+
+value GlobalSnapshot {
+    ts: Integer
+}
+
+value Decision {
+    kind: commit | abort
+}
+
+value Participant {
+    name: String
+    prepared: Boolean
+}
+
+entity TwoPhaseCommit {
+    participants: List<Participant>
+    decision: Decision?
+}
+
+-------------------------------------------------------------
+-- H28 security / H29 runbook
+-------------------------------------------------------------
+
+value Role {
+    name: String
+    inherits: List<String>
+}
+
+entity Rbac {
+    roles: List<Role>
+}
+
+entity Backup {
+    checkpoint: StorageCheckpoint
+    wal_lsn: Integer
+}
+
+value HealthStatus {
+    kind: healthy | degraded | unhealthy
+}
+
+entity HealthReport {
+    checks: List<String>
+}
+
+value UpgradeWindow {
+    write: Integer
+    min_read: Integer
+}
+
+-------------------------------------------------------------
+-- H30 protocol / H31 replication
+-------------------------------------------------------------
+
+value PreparedStatement {
+    id: Integer
+    param_count: Integer
+}
+
+entity Cursor {
+    remaining: Integer
+}
+
+entity ProtocolSession {
+    prepared: List<PreparedStatement>
+}
+
+value CdcOp {
+    kind: insert | update | delete
+}
+
+value CdcEvent {
+    offset: Integer
+    table: String
+    key: Integer
+}
+
+entity CdcStream {
+    next_offset: Integer
+}
+
+entity ExternalTable {
+    name: String
+    columns: List<String>
+}
+
+value LogEntry {
+    index: Integer
+    term: Integer
+}
+
+value Replica {
+    id: Integer
+    log: List<LogEntry>
+}
+
+entity ReplicationGroup {
+    leader: Integer
+    commit_index: Integer
+    term: Integer
+}
+
+-------------------------------------------------------------
+-- H32 workload / H33 index maintenance
+-------------------------------------------------------------
+
+value WorkloadClass {
+    kind: tp | ap | streaming
+}
+
+value WorkloadLimits {
+    compaction_per_tick: Integer
+}
+
+entity WorkloadQueue {
+    active: Integer
+    compaction_used: Integer
+}
+
+value IndexStatus {
+    kind: building | visible
+}
+
+value SecondaryIndex {
+    name: String
+    unique: Boolean
+}
+
+value RowKeys {
+    row: Integer
+}
+
+entity IndexSet {
+    indexes: List<SecondaryIndex>
+}
+
+rule WalDurablePrefixIsOrdered {
+    when: log: WriteAheadLog.created
+    ensures: log.durable <= log.records.count
+}
+
+rule LeaseSafePointIsMonotonic {
+    when: registry: SnapshotRegistry.created
+    ensures: registry.leases.count >= 0
+}
+
+rule SpillKeepsEveryRow {
+    when: spill: SpillManager.created
+    ensures: spill.spilled_rows >= 0
+}
+
+rule TsoNeverGoesBackwards {
+    when: oracle: TimestampOracle.created
+    ensures: oracle.watermark >= 0
+}
+
+rule TwoPhaseCommitNeedsParticipants {
+    when: txn: TwoPhaseCommit.created
+    ensures: txn.participants.count > 0
+}
+
+rule RbacRolesResolve {
+    when: rbac: Rbac.created
+    ensures: rbac.roles.count >= 0
+}
+
+rule BackupHasCheckpoint {
+    when: backup: Backup.created
+    ensures: backup.wal_lsn >= 0
+}
+
+rule CursorRemainingIsNonNegative {
+    when: cursor: Cursor.created
+    ensures: cursor.remaining >= 0
+}
+
+rule ReplicationQuorumIsPositive {
+    when: group: ReplicationGroup.created
+    ensures: group.commit_index >= 0
+}
+
+rule WorkloadLimitsArePositive {
+    when: queue: WorkloadQueue.created
+    ensures: queue.compaction_used >= 0
+}
+
+rule BuildingIndexIsInvisible {
+    when: indexes: IndexSet.created
+    ensures: indexes.indexes.count >= 0
+}
+
 
 

@@ -58,6 +58,10 @@ impl Metrics {
             .map(|sample| sample.value)
     }
 
+    pub fn samples(&self) -> &[MetricSample] {
+        &self.samples
+    }
+
     pub fn len(&self) -> usize {
         self.samples.len()
     }

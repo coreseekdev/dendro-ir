@@ -199,13 +199,13 @@ impl<'a> DmlSink<'a> {
 }
 
 /// Sink adapter that applies column masks before forwarding to another sink.
-pub struct MaskedSink<'a, S: Sink> {
+pub struct MaskedSink<'a, S: Sink + ?Sized> {
     inner: &'a mut S,
     masks: &'a [crate::security::ColumnMask],
     roles: &'a [String],
 }
 
-impl<'a, S: Sink> MaskedSink<'a, S> {
+impl<'a, S: Sink + ?Sized> MaskedSink<'a, S> {
     pub fn new(
         inner: &'a mut S,
         masks: &'a [crate::security::ColumnMask],
@@ -219,7 +219,7 @@ impl<'a, S: Sink> MaskedSink<'a, S> {
     }
 }
 
-impl<S: Sink> Sink for MaskedSink<'_, S> {
+impl<S: Sink + ?Sized> Sink for MaskedSink<'_, S> {
     fn push(&mut self, chunk: Chunk) -> Result<FlowControl, VmError> {
         self.inner.push(chunk.mask(self.masks, self.roles))
     }
@@ -430,6 +430,20 @@ impl Vm {
         }
         stats.elapsed_us = started.elapsed().as_micros() as u64;
         Ok(stats)
+    }
+
+    /// Execute with column masks applied at the sink boundary.
+    pub fn execute_masked(
+        &self,
+        plan: &ExecutionPlan,
+        fragment_id: FragmentId,
+        runtime: &mut dyn Runtime,
+        sink: &mut dyn Sink,
+        masks: &[crate::security::ColumnMask],
+        roles: &[String],
+    ) -> Result<VmStats, VmError> {
+        let mut masked = MaskedSink::new(sink, masks, roles);
+        self.execute(plan, fragment_id, runtime, &mut masked)
     }
 
     /// Execute a bitcode program: decode to ExecutionPlan, then run fragment 0.

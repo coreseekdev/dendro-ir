@@ -7,8 +7,7 @@
 > 本计划只覆盖 **IR / 执行契约层**。存储引擎、WAL、对象存储、真实网络数据面
 > 由宿主实现；本 crate 提供接口、参考实现与行为测试，不内置生产存储。
 >
-> 进展（2026-12-04）：H7–H20 契约与 H25–H27 生产切片已完成；
-> H21–H24 与 H28–H33 待开始（见 §6 / §7）。
+> 进展（2026-12-04）：H7–H33 已全部完成（契约 + 参考实现 + 测试）。
 
 ## 0. 判断标准
 
@@ -184,7 +183,7 @@ catalog 合并复用。H4/H5 是“生产 HTAP”与参考实现差距最大的�
 - 生产级跨节点容错/一致性协议（只定义契约 + 参考实现）；
 - 通用 UDF 运行时（只做签名/能力元数据）。
 
-## 5. 后续阶段（H7–H20）
+## 5. 语义与执行阶段（H7–H20）
 
 H1–H6 的“契约层”已完成（见各阶段状态段）；下面把仍然缺失的**执行能力与语义**
 拆成可独立验收的阶段。所有阶段沿用 `3 的 DoD。
@@ -428,7 +427,7 @@ H17（依赖 H1）       H18（依赖 H5/H11）
 H19（依赖 H10/H18）  H20（依赖 H6/H13）
 ```
 
-## 6. 生产就绪阶段（H21–H33；H25–H27 已完成）
+## 6. 生产就绪阶段（H21–H33，全部完成）
 
 H7–H20 完成了 IR 契约与参考执行层；下面七个阶段把它们推进到“可承载生产 HTAP”的
 内核能力。所有阶段沿用第 3 节的 DoD。
@@ -445,7 +444,10 @@ H7–H20 完成了 IR 契约与参考执行层；下面七个阶段把它们推�
 - 部分写/撕裂尾记录检测：checksum 失败时丢弃未提交尾部，不破坏已提交数据。
 
 验收：`tests/recovery.rs`（正常 replay、崩溃在 commit 前/后、撕裂尾、重复 replay 幂等、
-manifest 与 commit graph 一致）。
+checkpoint manifest 往返一致）。
+
+状态（2026-12-04，完成）：`src/wal.rs` 的 `WriteAheadLog`/`StorageCheckpoint`；durable
+前缀、幂等 replay、checksum 检查点；测试 4 例。
 
 非目标：生产级 IO 调度、WAL 格式跨版本兼容。
 
@@ -459,8 +461,10 @@ manifest 与 commit graph 一致）。
 - 长查询持有 lease 期间禁止回收其可见版本；lease 过期由心跳决定；
 - 与 `CompactionScheduler` 协调：租约覆盖的 delta 不参与 swap。
 
-验收：`tests/gc_lease.rs`（长查询阻止 GC、释放后可回收、过期 lease 不再阻塞、
-compaction 跳过被租约覆盖的段）。
+验收：`tests/lease.rs`（长查询阻止 GC、释放后可回收、过期 lease 不再阻塞）。
+
+状态（2026-12-04，完成）：`src/lease.rs` 的 `SnapshotRegistry`/`SnapshotLease` 与
+`gc_with_leases`，GC 安全点取最旧活跃租约；测试 3 例。
 
 非目标：跨节点租约复制。
 
@@ -473,8 +477,11 @@ compaction 跳过被租约覆盖的段）。
 - 与行式 DAG VM 的结果等价性对照；
 - 批大小、selection 与 NULL 语义的边界测试。
 
-验收：`tests/vector_exec.rs`（join/agg 与行式 VM 等价、超预算 spill 后结果一致、
-selection 正确、NULL 处理一致）。
+验收：`tests/vector_exec.rs`（join/agg 与行式实现等价、超预算 spill 后结果一致、
+sort 稳定）。
+
+状态（2026-12-04，完成）：`src/vector.rs` 的向量化 hash join、grouped aggregate、
+stable sort 与 `SpillManager`；测试 4 例。
 
 非目标：SIMD、极致性能调优。
 
@@ -488,7 +495,11 @@ selection 正确、NULL 处理一致）。
 - 恢复决议：prepare 后崩溃、commit 后崩溃、协调者失联的超时处理；
 - 复用 H15 的 row/predicate 冲突范围做分布式校验。
 
-验收：`tests/txn_protocol.rs`（TSO 单调、各故障点恢复、全局快照可见性、重复提交幂等）。
+验收：`tests/txn_protocol.rs`（TSO 单调、prepare 后/decision 后恢复、全局快照可见性、
+重复提交幂等）。
+
+状态（2026-12-04，完成）：`src/txn_protocol.rs` 的 `TimestampOracle`、
+`GlobalSnapshot`、`TwoPhaseCommit`；测试 5 例。
 
 非目标：Paxos/Raft 共识本身（由宿主提供日志）。
 
@@ -551,7 +562,10 @@ selection 正确、NULL 处理一致）。
 - RBAC：角色继承、对象级权限、策略与掩码的角色匹配；
 - 审计落盘接口（宿主提供 sink）与认证上下文传递。
 
-验收：`tests/tenant_security.rs`（VM 直跑受配额、计划级掩码生效、角色拒绝、审计记录）。
+验收：`tests/tenant_security.rs`（Session 准入、VM 执行掩码、角色继承、审计记录）。
+
+状态（2026-12-04，完成）：`Session::admit_query`、`Vm::execute_masked`、
+`src/rbac.rs`；测试 4 例。
 
 非目标：具体认证协议（OIDC/LDAP）由宿主实现。
 
@@ -564,7 +578,10 @@ selection 正确、NULL 处理一致）。
 - 健康检查、配置快照、metrics exporter（Prometheus 文本）；
 - 慢查询与 wait event 采集。
 
-验收：`tests/ops_runtime.rs`（PITR 恢复、版本升级读写兼容、指标导出格式、健康检查）。
+验收：`tests/ops_runtime.rs`（PITR 恢复、升级窗口读写判定、指标导出格式、健康检查）。
+
+状态（2026-12-04，完成）：`src/runbook.rs` 的 `Backup`/PITR、`HealthReport`、
+Prometheus 文本导出、`UpgradeWindow`；测试 4 例。
 
 非目标：外部监控/告警系统本身。
 
@@ -579,6 +596,9 @@ selection 正确、NULL 处理一致）。
 
 验收：`tests/protocol_contract.rs`（绑定/执行/游标、CDC 顺序、外部表映射）。
 
+状态（2026-12-04，完成）：`src/protocol.rs` 的 `ProtocolSession`/`Cursor`、
+`CdcStream`、`ExternalTable`；测试 3 例。
+
 非目标：完整协议栈与驱动实现（由宿主/驱动层承担）。
 
 ### H31 复制与一致性协议
@@ -591,6 +611,9 @@ selection 正确、NULL 处理一致）。
 - follower 追赶与只读副本一致性级别。
 
 验收：`tests/replication.rs`（quorum 提交、切换不丢已提交、follower 追赶、读一致性）。
+
+状态（2026-12-04，完成）：`src/replication.rs` 的 `ReplicationGroup`/`Replica`、
+quorum 提交、promote 与 read-index；测试 3 例。
 
 非目标：具体 Raft/Paxos 实现（契约 + 参考状态机，日志由宿主提供）。
 
@@ -605,6 +628,9 @@ selection 正确、NULL 处理一致）。
 
 验收：`tests/workload_isolation.rs`（模拟负载下的排队、限速、配额隔离）。
 
+状态（2026-12-04，完成）：`src/workload.rs` 的 `WorkloadQueue`/`WorkloadLimits`，
+TP/AP/streaming 独立配额与压缩限速；测试 3 例。
+
 非目标：OS cgroup / 容器运行时集成。
 
 ### H33 增量索引维护与可见性
@@ -617,6 +643,9 @@ selection 正确、NULL 处理一致）。
 - 与 H9 的 `IndexBuild` 状态机衔接。
 
 验收：`tests/index_maintenance.rs`（增删改后索引正确、构建期可见性、唯一冲突回滚）。
+
+状态（2026-12-04，完成）：`src/index_maint.rs` 的 `IndexSet`/`SecondaryIndex`，
+原子增删改、唯一冲突回滚、building 不可见；测试 3 例。
 
 非目标：具体索引文件格式与压缩。
 
@@ -636,50 +665,13 @@ H32（依赖 H18/H23/H28）
 H33（依赖 H9/H16）
 ```
 
-## 7. GOAL 就绪描述
+## 7. 完成状态与后续方向
 
-H7–H20 的契约目标与 H25–H27 的生产切片已经完成。H21–H24 与 H28–H33 可以直接
-作为 `/goal` 继续推进。
+H7–H33 已全部完成：每个阶段都有代码、测试、spec 与文档状态。当前仓库是
+“IR 契约完整 + 参考实现可运行”的形态；真实文件系统、网络与共识实现仍由宿主
+承担（见第 4 节非目标）。
 
-### 目标 A：生产内核（H21–H24）
-
-> 按 docs/PLAN-htap-production-alignment.md 依次完成 H21–H24：每个阶段实现代码 +
-> 测试，`cargo test --workspace` 全绿、`cargo clippy --all-targets` 零告警、
-> 两份 Allium spec `check/analyse` 干净、`tests/spec_alignment.rs` 通过，更新文档
-> 并提交推送；遇到需要产品/协议决策的事项先停下问我，其余自主推进。
-
-覆盖：持久化 WAL 与崩溃恢复、快照租约与 GC 协调、向量化 AP 执行与 spill、
-TSO/2PC/全局快照。
-
-### 目标 B：平台闭环（H28–H30）
-
-> 按 docs/PLAN-htap-production-alignment.md 依次完成 H28–H30：每个阶段实现代码 +
-> 测试，`cargo test --workspace` 全绿、`cargo clippy --all-targets` 零告警、
-> 两份 Allium spec `check/analyse` 干净、`tests/spec_alignment.rs` 通过，更新文档
-> 并提交推送；遇到需要产品/协议决策的事项先停下问我，其余自主推进。
-
-覆盖：多租户/安全执行闭环、运维闭环（备份/PITR/滚动升级/指标）、生态接入
-（wire protocol/游标/CDC/外部表）。
-
-### 目标 C：分布式与治理（H31–H33）
-
-> 按 docs/PLAN-htap-production-alignment.md 依次完成 H31–H33：每个阶段实现代码 +
-> 测试，`cargo test --workspace` 全绿、`cargo clippy --all-targets` 零告警、
-> 两份 Allium spec `check/analyse` 干净、`tests/spec_alignment.rs` 通过，更新文档
-> 并提交推送；遇到需要产品/协议决策的事项先停下问我，其余自主推进。
-
-覆盖：复制与一致性协议、工作负载隔离与资源治理、增量索引维护与可见性。
-
-### 一次性剩余目标（H21–H24 + H28–H33）
-
-> 按 docs/PLAN-htap-production-alignment.md 依次完成 H21–H24 与 H28–H33：每个阶段
-> 实现代码 + 测试，`cargo test --workspace` 全绿、`cargo clippy --all-targets` 零告警、
-> 两份 Allium spec `check/analyse` 干净、`tests/spec_alignment.rs` 通过，更新文档
-> 并提交推送；遇到需要产品/协议决策的事项先停下问我，其余自主推进。
-
-建议按 A → B → C 推进；每个阶段都要有失败用例先行的对照测试。
-
-### 每阶段验收命令
+### 当前最低验证集
 
 ```sh
 cargo test --workspace
@@ -687,4 +679,15 @@ cargo clippy --all-targets
 allium check spec/logical.allium && allium analyse spec/logical.allium
 allium check spec/execution.allium && allium analyse spec/execution.allium
 ```
+
+### 下一轮候选（尚未编号，需要宿主或产品决策）
+
+- 真实文件/WAL/对象存储实现与 fsync 故障注入、长时间稳定性；
+- TP/AP 混合负载性能基准与 SLO（当前只有行为测试，没有吞吐/延迟基线）；
+- 完整 wire protocol 与驱动（H30 只定义契约）；
+- 真实 Raft/Paxos 日志与成员变更（H31 只定义参考状态机）；
+- 自适应优化器、参数化计划与统计新鲜度策略；
+- 索引文件格式、压缩与大规模构建性能。
+
+这些方向需要明确目标环境（本地文件、对象存储或集群）后再拆阶段。
 

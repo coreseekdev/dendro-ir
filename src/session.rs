@@ -5,6 +5,7 @@ use crate::bitcode::BitcodeProgram;
 use crate::exec_plan::ExecutionPlan;
 use crate::plan_cache::PlanCache;
 use crate::plan_key::PlanKey;
+use crate::security::{QuotaGuard, QuotaUsage, TenantAdmission};
 
 #[derive(Clone, Debug)]
 pub struct Session {
@@ -13,6 +14,7 @@ pub struct Session {
     snapshot: Option<u64>,
     stats_version: u64,
     cache: PlanCache,
+    admission: Option<TenantAdmission>,
 }
 
 impl Session {
@@ -27,7 +29,29 @@ impl Session {
             snapshot: None,
             stats_version: 0,
             cache: PlanCache::new(capacity),
+            admission: None,
         }
+    }
+
+    /// Attach a tenant admission; queries running through this session are
+    /// admitted before planning/execution.
+    pub fn with_admission(mut self, admission: TenantAdmission) -> Self {
+        self.admission = Some(admission);
+        self
+    }
+
+    pub fn admit_query(&self, memory_bytes: u64) -> Result<Option<QuotaGuard>, String> {
+        match &self.admission {
+            Some(admission) => admission
+                .admit(memory_bytes)
+                .map(Some)
+                .map_err(|error| format!("session: quota rejected the query: {error:?}")),
+            None => Ok(None),
+        }
+    }
+
+    pub fn quota_usage(&self) -> Option<QuotaUsage> {
+        self.admission.as_ref().map(|admission| admission.usage())
     }
 
     /// Pin plans to a specific commit; the snapshot becomes part of the key.
