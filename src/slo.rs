@@ -21,6 +21,71 @@ pub struct SloViolation {
     pub target: u64,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SloConfig {
+    pub targets: SloTargets,
+    pub max_regression: f64,
+    pub baseline: Option<SloReport>,
+}
+
+pub fn evaluate_config(config: SloConfig, report: SloReport) -> Vec<SloViolation> {
+    let mut violations = evaluate(config.targets, report);
+    if let Some(baseline) = config.baseline {
+        let limit = baseline.tp_p99_us as f64 * (1.0 + config.max_regression);
+        if report.tp_p99_us as f64 > limit {
+            violations.push(SloViolation {
+                metric: "tp_p99_regression",
+                actual: report.tp_p99_us,
+                target: limit as u64,
+            });
+        }
+        let limit = (baseline.ap_p95_ms * 1_000.0 * (1.0 + config.max_regression)) as u64;
+        if (report.ap_p95_ms * 1_000.0) as u64 > limit {
+            violations.push(SloViolation {
+                metric: "ap_p95_regression",
+                actual: (report.ap_p95_ms * 1_000.0) as u64,
+                target: limit,
+            });
+        }
+    }
+    violations
+}
+
+pub fn ci_gate(config: SloConfig, report: SloReport) -> Result<(), String> {
+    let violations = evaluate_config(config, report);
+    if violations.is_empty() {
+        Ok(())
+    } else {
+        Err(violations
+            .iter()
+            .map(|violation| format!("{} {} > {}", violation.metric, violation.actual, violation.target))
+            .collect::<Vec<_>>()
+            .join("; "))
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BenchTrend {
+    Improved,
+    Flat,
+    Regressed,
+}
+
+/// Lower latency is better; classify outside a relative threshold band.
+pub fn classify(baseline: u64, current: u64, threshold: f64) -> BenchTrend {
+    if baseline == 0 {
+        return BenchTrend::Flat;
+    }
+    let ratio = current as f64 / baseline as f64;
+    if ratio < 1.0 - threshold {
+        BenchTrend::Improved
+    } else if ratio > 1.0 + threshold {
+        BenchTrend::Regressed
+    } else {
+        BenchTrend::Flat
+    }
+}
+
 pub fn evaluate(targets: SloTargets, report: SloReport) -> Vec<SloViolation> {
     let mut violations = Vec::new();
     if report.tp_p99_us > targets.tp_p99_us {

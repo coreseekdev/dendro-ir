@@ -7,8 +7,7 @@
 > 本计划只覆盖 **IR / 执行契约层**。存储引擎、WAL、对象存储、真实网络数据面
 > 由宿主实现；本 crate 提供接口、参考实现与行为测试，不内置生产存储。
 >
-> 进展（2026-12-04）：H7–H45 已完成；H46–H48 已实现；H49–H51 设计完成，待实现
-> （见 `docs/DESIGN-h46-h51.md`）。
+> 进展（2026-12-04）：H7–H52 已全部完成（契约 + 参考实现 + 测试）。
 
 ## 0. 判断标准
 
@@ -732,7 +731,7 @@ Raft 持久日志、commit log 与对象存储仍由宿主接入。
 4. **对象存储**：H42 只覆盖本地 POSIX；对象存储通过同一 `Disk` trait 后续接入。
 5. **SLO 数值**：H45 提供判定与门禁逻辑，具体目标值需按目标硬件确认。
 
-### 下一轮已选方向（H46–H48 已完成；H49–H51 待实现）
+### 下一轮已选方向（H46–H52，已完成）
 
 | 阶段 | 方向 | 主要产出 | 依赖 | 优先级 |
 |---|---|---|---|---|
@@ -745,14 +744,15 @@ Raft 持久日志、commit log 与对象存储仍由宿主接入。
 
 详细设计见 `docs/DESIGN-h46-h51.md`（目标、接口、格式、测试、模块落点与风险）。
 
-状态（2026-12-04）：H46–H48 参考实现完成，测试见 `pg_extended`、`auth_audit`、
-`raft_network`；TLS/SCRAM 的实际密码学与证书由宿主接入。H49–H51 仍待实现。
+状态（2026-12-04）：H46–H52 参考实现完成，测试见 `pg_extended`、`auth_audit`、
+`raft_network`、`object_store`、`columnar`、`slo_config`、`connectors`；TLS/SCRAM 的
+实际密码学与证书、真实对象存储驱动由宿主接入。
 
 建议顺序：**H46 + H47（可连接、可认证）→ H48 + H49（可靠、可落对象存储）→ H50 + H51（分析格式与持续度量）**。
 
-### 暂缓候选
+### 后续生态（H52 已完成参考切片）
 
-- **H52 生态连接器**：CDC sink/source、外部表 reader、数据湖格式；依赖 H46 协议与 H49 对象存储稳定后再拆。
+- H52 已提供 CDC sink/source 与外部表 reader 的最小契约与内存实现；数据湖格式、真实 CDC 连接器待宿主接入。
 
 ### 已采用的实现假设（宿主接入时再确认）
 
@@ -762,14 +762,13 @@ Raft 持久日志、commit log 与对象存储仍由宿主接入。
 4. **列式格式**：v1 不做压缩，保留 encoding/version；旧行式 segment 可读。
 5. **SLO**：固定 CI runner 类 + 相对基线门禁；绝对阈值可配置。
 
-### 可直接设置的目标
+### 后续候选（需重新设计）
 
-> H49 按 `docs/DESIGN-h46-h51.md` 拆为 H49.1–H49.4（契约与基础 → multipart → 指针与缓存 → 重试与恢复）。
-
-> 按 docs/PLAN-htap-production-alignment.md 依次完成 H49–H51：每个阶段实现代码 + 测试，
-> `cargo test --workspace` 全绿、`cargo clippy --all-targets` 零告警、两份 Allium spec
-> `check/analyse` 干净、`tests/spec_alignment.rs` 通过，更新文档并提交推送；遇到需要
-> 产品/协议决策的事项先停下问我，其余自主推进。
+- 真实对象存储驱动（S3/OSS）与分片上传联调；
+- 列式 segment 压缩（LZ4/Zstd）与 SIMD 解码；
+- 固定 CI runner 上的真实 SLO 基线与告警；
+- 真实 CDC 连接器、外部表 reader 与数据湖格式；
+- 驱动侧 JDBC/ODBC 兼容矩阵与 SQL 类型扩展。
 
 
 

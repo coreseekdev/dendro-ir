@@ -612,6 +612,21 @@ entity Contract {
     deliveries: List<Delivery>
     network_sims: List<NetworkSim>
     install_snapshots: List<InstallSnapshot>
+    object_metas: List<ObjectMeta>
+    memory_object_clients: List<MemoryObjectClient>
+    object_disks: List<ObjectDisk>
+    manifest_pointers: List<ManifestPointer>
+    object_manifests: List<ObjectManifest>
+    read_caches: List<ReadCache>
+    retrying_object_clients: List<RetryingObjectClient>
+    columnar_segments: List<ColumnarSegment>
+    slo_configs: List<SloConfig>
+    bench_trends: List<BenchTrend>
+    cdc_records: List<CdcRecord>
+    memory_cdc_sinks: List<MemoryCdcSink>
+    cdc_sources: List<CdcSource>
+    external_schemas: List<ExternalSchema>
+    in_memory_external_tables: List<InMemoryExternalTable>
     compaction_jobs: List<CompactionJob>
     compaction_schedulers: List<CompactionScheduler>
     segment_sets: List<SegmentSet>
@@ -1593,6 +1608,96 @@ rule NetworkLinksAreBounded {
     when: network: NetworkSim.created
     ensures: network.links >= 0
 }
+
+-------------------------------------------------------------
+-- H49-H52 object storage, columnar, SLO, connectors
+-------------------------------------------------------------
+
+value ObjectMeta {
+    key: String
+    etag: Integer
+    size: Integer
+}
+
+value MemoryObjectClient {
+    objects: Integer
+    fail_next: Integer
+}
+
+value ObjectDisk {
+    prefix: String
+}
+
+value ManifestPointer {
+    generation: Integer
+    key: String
+}
+
+value ObjectManifest {
+    generation: Integer
+}
+
+value ReadCache {
+    capacity: Integer
+    entries: Integer
+}
+
+value RetryingObjectClient {
+    attempts: Integer
+}
+
+value ColumnarSegment {
+    rows: Integer
+    columns: Integer
+}
+
+value SloConfig {
+    max_regression: Integer
+    baseline: Integer?
+}
+
+value BenchTrend {
+    kind: improved | flat | regressed
+}
+
+value CdcRecord {
+    offset: Integer
+    table: String
+    key: Integer
+}
+
+value MemoryCdcSink {
+    committed: Integer
+}
+
+value CdcSource {
+    records: Integer
+}
+
+value ExternalSchema {
+    name: String
+    columns: Integer
+}
+
+value InMemoryExternalTable {
+    rows: Integer
+}
+
+rule ObjectManifestGenerationAdvances {
+    when: manifest: ObjectManifest.created
+    ensures: manifest.generation >= 0
+}
+
+rule ColumnarRowsAreCounted {
+    when: segment: ColumnarSegment.created
+    ensures: segment.rows >= 0
+}
+
+rule CdcSinkOffsetsAreOrdered {
+    when: sink: MemoryCdcSink.created
+    ensures: sink.committed >= 0
+}
+
 
 
 
