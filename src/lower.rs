@@ -1221,8 +1221,20 @@ impl Lowerer<'_> {
                 hint: "join conditions must be equality between two fields".to_string(),
             });
         }
-        let left = self.field_ordinal(self.operand_value(op, 0)?, &op.name)?;
-        let right = self.field_ordinal(self.operand_value(op, 1)?, &op.name)?;
+        let left_value = self.operand_value(op, 0)?;
+        let right_value = self.operand_value(op, 1)?;
+        if let (Some(left), Some(right)) = (
+            self.value_type(left_value).and_then(crate::typesys::from_model),
+            self.value_type(right_value).and_then(crate::typesys::from_model),
+        ) {
+            if !crate::typesys::comparable(&left, &right) {
+                return Err(LowerError::Invalid(format!(
+                    "join keys are not comparable: {left:?} vs {right:?}"
+                )));
+            }
+        }
+        let left = self.field_ordinal(left_value, &op.name)?;
+        let right = self.field_ordinal(right_value, &op.name)?;
         Ok(vec![(left, right)])
     }
 

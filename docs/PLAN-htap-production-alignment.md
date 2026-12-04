@@ -370,8 +370,8 @@ cascades_rules 覆盖计划形状。
 验收：`tests/typesys.rs`（提升、比较、转换、NULL/collation）。
 
 状态（2026-12-04，完成）：`src/typesys.rs` + logical spec；verifier 的
-`std.function` 参数检查改用 `typesys::cast`（i32→i64 隐式接受，i64→i32 拒绝）；
-测试 5 例 + functions 1 例。
+`std.function` 参数检查与 lower 的 join 键检查都改用 `typesys`（i32→i64 接受，
+i64→i32 拒绝，text/int join 拒绝）；测试 5 例 + functions 1 例 + lower_ops 2 例。
 
 ### H18 分布式容错
 

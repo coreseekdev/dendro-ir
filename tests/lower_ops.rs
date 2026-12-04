@@ -509,3 +509,40 @@ fn as_of_scan_uses_the_history_source() {
     );
 }
 
+#[test]
+fn join_keys_must_be_comparable() {
+    let mut module = Module::new();
+    let (_func, entry) = module.add_function("q", vec![], plan_type());
+    let (_l, left) = module.add_op(entry, "std.values", vec![], vec![plan_type()], BTreeMap::new(), vec![]);
+    let (_r, right) = module.add_op(entry, "std.values", vec![], vec![plan_type()], BTreeMap::new(), vec![]);
+    let (_f0, f0) = module.add_op(entry, "std.field", vec![left[0]], vec![Type::I64], attrs(&[("col_id", Attr::Int(0))]), vec![]);
+    let (_f1, f1) = module.add_op(entry, "std.field", vec![right[0]], vec![Type::Text], attrs(&[("col_id", Attr::Int(0))]), vec![]);
+    let (_cmp, cmp) = module.add_op(entry, "std.compare", vec![f0[0], f1[0]], vec![Type::Bool], attrs(&[("op", Attr::Str("=".to_string()))]), vec![]);
+    let (_join, join) = module.add_op(entry, "std.join", vec![left[0], right[0], cmp[0]], vec![plan_type()], BTreeMap::new(), vec![]);
+    module.add_op(entry, "std.return", vec![join[0]], vec![], BTreeMap::new(), vec![]);
+
+    let error = lower(&module, &options()).expect_err("text and int are not comparable");
+    assert!(
+        error.to_string().contains("not comparable"),
+        "{error}"
+    );
+}
+
+#[test]
+fn join_keys_accept_comparable_numeric_widths() {
+    let mut module = Module::new();
+    let (_func, entry) = module.add_function("q", vec![], plan_type());
+    let (_l, left) = module.add_op(entry, "std.values", vec![], vec![plan_type()], BTreeMap::new(), vec![]);
+    let (_r, right) = module.add_op(entry, "std.values", vec![], vec![plan_type()], BTreeMap::new(), vec![]);
+    let (_f0, f0) = module.add_op(entry, "std.field", vec![left[0]], vec![Type::I32], attrs(&[("col_id", Attr::Int(0))]), vec![]);
+    let (_f1, f1) = module.add_op(entry, "std.field", vec![right[0]], vec![Type::I64], attrs(&[("col_id", Attr::Int(0))]), vec![]);
+    let (_cmp, cmp) = module.add_op(entry, "std.compare", vec![f0[0], f1[0]], vec![Type::Bool], attrs(&[("op", Attr::Str("=".to_string()))]), vec![]);
+    let (_join, join) = module.add_op(entry, "std.join", vec![left[0], right[0], cmp[0]], vec![plan_type()], BTreeMap::new(), vec![]);
+    module.add_op(entry, "std.return", vec![join[0]], vec![], BTreeMap::new(), vec![]);
+
+    let plan = lower(&module, &options()).expect("i32/i64 compare");
+    let payload = &plan.fragment(FragmentId(0)).operators[2].payload;
+    assert_eq!(payload, &[0, 0]);
+}
+
+

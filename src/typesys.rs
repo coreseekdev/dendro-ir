@@ -2,6 +2,7 @@
 //! cast strength.  These are the rules verify and the optimizer may rely on.
 
 use crate::meta::SqlType;
+use crate::model::Type as IrType;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Nullability {
@@ -24,6 +25,31 @@ impl Nullability {
 
     pub fn is_non_null(self) -> bool {
         self == Self::NonNull
+    }
+}
+
+/// Map the logical IR type onto the SQL lattice; None for opaque IR types
+/// (rel/table/plan/token) that have no SQL representation.
+pub fn from_model(ty: &IrType) -> Option<SqlType> {
+    match ty {
+        IrType::I64 => Some(SqlType::Int {
+            bits: 64,
+            signed: true,
+        }),
+        IrType::I32 => Some(SqlType::Int {
+            bits: 32,
+            signed: true,
+        }),
+        IrType::Bool => Some(SqlType::Bool),
+        IrType::Text => Some(SqlType::Text {
+            max: None,
+            padded: false,
+        }),
+        IrType::Decimal { precision, scale } => Some(SqlType::Decimal {
+            p: *precision,
+            s: *scale,
+        }),
+        _ => None,
     }
 }
 
