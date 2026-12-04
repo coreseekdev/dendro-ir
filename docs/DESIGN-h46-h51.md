@@ -130,11 +130,47 @@ pub trait ObjectClient {
 - manifest 用“写新对象 + 原子指针对象”模拟 rename；
 - 本地缓存热 segment，缺失时回源；恢复流程与 H34 相同。
 
-### 测试
+### 拆解（4 个子阶段）
 
-- `tests/object_disk.rs`：MemoryObjectClient 的 put/get/delete/list、重试、校验失败；
-- `tests/object_recovery.rs`：multipart 中断、manifest 指针回退、缓存丢失；
-- 与 `FileBackend` 共用 crash 矩阵（注入对象存储错误）。
+#### H49.1 契约与基础 ObjectDisk
+
+- `ObjectClient` trait：`put/get/delete/list/head`，`ObjectMeta { etag, size }`；
+- `MemoryObjectClient` 支持故障注入（失败次数、ETag 篡改、延迟）；
+- `ObjectDisk` 实现 `Disk`：FileId → `prefix/<kind>-<id>`，整对象读写、删除；
+- 写入返回 ETag，读取校验 ETag/checksum，不匹配返回 `CorruptObject`。
+
+验收：`tests/object_disk.rs`（put/get/delete/list、缺失 key、校验失败、FileId 映射）。
+
+#### H49.2 Multipart 与大对象
+
+- `MultipartUpload { upload_id, parts }` 状态机：`begin/upload_part/complete/abort`；
+- 大 segment 按 `part_size` 分片，记录 part ETag；
+- 失败后可 `resume(upload_id)`，重复上传同一 part 幂等；
+- abort 清理未完成分片；complete 校验 part 列表连续。
+
+验收：`tests/object_multipart.rs`（3 片完成、abort、断点续传、缺片失败、part 校验失败）。
+
+#### H49.3 Manifest 原子指针与缓存
+
+- `ManifestPointer { generation, key }` 作为单独小对象；
+- 写新 manifest = put 新对象 → put 指针（带 generation），读时校验 generation 与对象 checksum；
+- 指针损坏/指向缺失对象时回退上一代；
+- `ObjectDisk` 读穿缓存：容量、LRU 淘汰、写入失效；缓存缺失回源。
+
+验收：`tests/object_manifest.rs`、`tests/object_cache.rs`（指针回退、缓存命中/淘汰/失效、代际切换）。
+
+#### H49.4 重试、故障注入与恢复验收
+
+- 复用 H18 `RetryPolicy`，仅对可重试错误（超时/5xx/校验暂态）重试；
+- 指数退避 + 抖动，幂等 key/part 上传；
+- 与 `FileBackend` 共用 crash 矩阵：对象存储写失败、multipart 中断、指针回退、缓存丢失；
+- 恢复后与本地文件后端结果一致（提交前缀、manifest、commit/segment 日志）；
+- 暴露重试/失败计数指标，供 H51 使用。
+
+验收：`tests/object_retry.rs`、`tests/object_recovery.rs`（瞬时失败恢复、永久失败快速失败、
+中断 multipart、指针回退、与本地后端等价）。
+
+依赖顺序：H49.1 → H49.2 → H49.3 → H49.4；H49.3 可与 H49.2 并行。
 
 ### 非目标
 

@@ -739,7 +739,7 @@ Raft 持久日志、commit log 与对象存储仍由宿主接入。
 | **H46** | 驱动兼容与协议扩展 | 类型 OID、binary/text 边界、Describe/Close/Flush、命名 portal、JDBC/psql 验收 | H40/H36 | P0 |
 | **H47** | 认证、TLS 与审计落盘 | `Authenticator`、`TlsProvider`、SCRAM 向量、RBAC 注入、JSONL 审计 sink | H40/H28 | P0 |
 | **H48** | 多节点故障注入与 Raft 联调 | 确定性网络模拟、分区/延迟/丢包、快照安装、2PC 恢复、soak | H41/H37 | P1 |
-| **H49** | 对象存储适配与恢复 | `ObjectDisk`、multipart、ETag/checksum、重试、缓存、恢复 | H42/H34 | P1 |
+| **H49** | 对象存储适配与恢复 | `ObjectDisk`、multipart、ETag/checksum、重试、缓存、恢复；拆为 H49.1–H49.4（见设计文档） | H42/H34 | P1 |
 | **H50** | 列式 segment 与扫描 | plain/dict/RLE、null bitmap、zone map、columnar scan、行式兼容 | H42/H39 | P1 |
 | **H51** | SLO 固化与持续基准 | `bench/slo.json`、CI 门禁、趋势报告、固定基线 | H45/H35 | P2 |
 
@@ -763,6 +763,8 @@ Raft 持久日志、commit log 与对象存储仍由宿主接入。
 5. **SLO**：固定 CI runner 类 + 相对基线门禁；绝对阈值可配置。
 
 ### 可直接设置的目标
+
+> H49 按 `docs/DESIGN-h46-h51.md` 拆为 H49.1–H49.4（契约与基础 → multipart → 指针与缓存 → 重试与恢复）。
 
 > 按 docs/PLAN-htap-production-alignment.md 依次完成 H49–H51：每个阶段实现代码 + 测试，
 > `cargo test --workspace` 全绿、`cargo clippy --all-targets` 零告警、两份 Allium spec
