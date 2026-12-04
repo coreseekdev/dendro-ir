@@ -3,6 +3,8 @@
 
 use std::collections::BTreeMap;
 
+use crate::cost::CostModel;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PlanMode {
     Auto,
@@ -80,6 +82,47 @@ pub fn choose_mode(
             } else {
                 PlanMode::ForceCustom
             }
+        }
+    }
+}
+
+/// Advisory cache admission: do not cache one-off expensive plans.
+pub fn should_admit_plan(estimated_cost: f64, expected_reuse: u32) -> bool {
+    expected_reuse >= 2 && estimated_cost <= 1_000_000.0
+}
+
+/// Closed loop: observe real cardinalities, calibrate the cost model and flag
+/// when the plan should be re-optimized.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct AdaptivePlanner {
+    pub feedback: FeedbackStore,
+    pub model: CostModel,
+    pub reopt_count: u64,
+}
+
+impl AdaptivePlanner {
+    pub fn new(model: CostModel) -> Self {
+        Self {
+            feedback: FeedbackStore::new(),
+            model,
+            reopt_count: 0,
+        }
+    }
+
+    pub fn observe(
+        &mut self,
+        key: FeedbackKey,
+        estimated_rows: f64,
+        actual_rows: f64,
+        max_error: f64,
+    ) -> bool {
+        self.feedback.record(key, estimated_rows, actual_rows, 0.5);
+        self.model.calibrate(estimated_rows, actual_rows);
+        if self.feedback.should_reopt(&key, max_error, 2) {
+            self.reopt_count += 1;
+            true
+        } else {
+            false
         }
     }
 }

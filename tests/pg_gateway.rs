@@ -1,0 +1,73 @@
+//! H40: real TCP gateway roundtrip with the PG codec.
+
+use std::io::{Read, Write};
+use std::net::{TcpListener, TcpStream};
+
+use dendro_ir::pg::{
+    decode_backend, encode_frontend, serve_connection, PgBackend, PgField, PgHandler, PgMessage,
+};
+
+struct Echo;
+
+impl PgHandler for Echo {
+    fn execute(&mut self, sql: &str) -> Result<(Vec<PgField>, Vec<Vec<Option<String>>>), String> {
+        Ok((
+            vec![PgField::text("query")],
+            vec![vec![Some(sql.to_string())]],
+        ))
+    }
+}
+
+fn read_backend(stream: &mut TcpStream) -> PgBackend {
+    let mut head = [0u8; 5];
+    stream.read_exact(&mut head).expect("header");
+    let length = u32::from_be_bytes([head[1], head[2], head[3], head[4]]) as usize;
+    let mut rest = vec![0u8; length - 4];
+    stream.read_exact(&mut rest).expect("payload");
+    let mut frame = head.to_vec();
+    frame.extend(rest);
+    decode_backend(&frame).expect("decode").0
+}
+
+#[test]
+fn psql_style_client_gets_rows_over_tcp() {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    let server = std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().expect("accept");
+        serve_connection(&mut stream, &mut Echo).expect("serve");
+    });
+
+    let mut client = TcpStream::connect(addr).expect("connect");
+    client
+        .set_read_timeout(Some(std::time::Duration::from_secs(2)))
+        .expect("timeout");
+    client
+        .write_all(&encode_frontend(&PgMessage::Startup {
+            user: "alice".into(),
+            database: "app".into(),
+        }))
+        .expect("startup");
+    assert_eq!(read_backend(&mut client), PgBackend::AuthenticationOk);
+    assert!(matches!(read_backend(&mut client), PgBackend::ParameterStatus { .. }));
+    assert_eq!(read_backend(&mut client), PgBackend::ReadyForQuery(b'I'));
+
+    client
+        .write_all(&encode_frontend(&PgMessage::Query("select 1".into())))
+        .expect("query");
+    assert!(matches!(read_backend(&mut client), PgBackend::RowDescription(_)));
+    assert_eq!(
+        read_backend(&mut client),
+        PgBackend::DataRow(vec![Some("select 1".into())])
+    );
+    assert_eq!(
+        read_backend(&mut client),
+        PgBackend::CommandComplete("SELECT 1".into())
+    );
+    assert_eq!(read_backend(&mut client), PgBackend::ReadyForQuery(b'I'));
+
+    client
+        .write_all(&encode_frontend(&PgMessage::Terminate))
+        .expect("terminate");
+    server.join().expect("server");
+}

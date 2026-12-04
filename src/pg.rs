@@ -7,6 +7,9 @@ use std::collections::BTreeMap;
 
 use crate::protocol::ProtocolSession;
 
+/// Text-format result rows returned by a gateway handler.
+pub type PgRows = Vec<Vec<Option<String>>>;
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PgField {
     pub name: String,
@@ -353,6 +356,150 @@ pub fn encode_backend(message: &PgBackend) -> Vec<u8> {
             push_cstr(&mut payload, message);
             payload.push(0);
             tagged(b'E', payload)
+        }
+    }
+}
+
+
+fn read_cstr_payload(bytes: &[u8], cursor: &mut usize) -> Result<String, String> {
+    read_cstr(bytes, cursor)
+}
+
+/// Decode one backend message (used by gateway tests and clients).
+pub fn decode_backend(bytes: &[u8]) -> Result<(PgBackend, usize), String> {
+    if bytes.len() < 5 {
+        return Err("pg: short backend message".to_string());
+    }
+    let tag = bytes[0] as char;
+    let length = u32::from_be_bytes(bytes[1..5].try_into().expect("length")) as usize;
+    let end = 1 + length;
+    if length < 4 || end > bytes.len() {
+        return Err("pg: bad backend length".to_string());
+    }
+    let payload = &bytes[5..end];
+    let mut cursor = 0usize;
+    let message = match tag {
+        'R' => PgBackend::AuthenticationOk,
+        'S' => PgBackend::ParameterStatus {
+            key: read_cstr_payload(payload, &mut cursor)?,
+            value: read_cstr_payload(payload, &mut cursor)?,
+        },
+        'Z' => PgBackend::ReadyForQuery(payload.first().copied().unwrap_or(b'I')),
+        '1' => PgBackend::ParseComplete,
+        '2' => PgBackend::BindComplete,
+        'I' => PgBackend::EmptyQuery,
+        'T' => {
+            let count = read_i16(payload, &mut cursor)?.max(0) as usize;
+            let mut fields = Vec::with_capacity(count);
+            for _ in 0..count {
+                let name = read_cstr_payload(payload, &mut cursor)?;
+                let _ = take(payload, &mut cursor, 18)?;
+                fields.push(PgField { name, type_oid: 25 });
+            }
+            PgBackend::RowDescription(fields)
+        }
+        'D' => {
+            let count = read_i16(payload, &mut cursor)?.max(0) as usize;
+            let mut row = Vec::with_capacity(count);
+            for _ in 0..count {
+                let len = read_i32(payload, &mut cursor)?;
+                if len < 0 {
+                    row.push(None);
+                } else {
+                    let text = take(payload, &mut cursor, len as usize)?;
+                    row.push(Some(String::from_utf8_lossy(text).into_owned()));
+                }
+            }
+            PgBackend::DataRow(row)
+        }
+        'C' => PgBackend::CommandComplete(read_cstr_payload(payload, &mut cursor)?),
+        'E' => {
+            let mut code = String::new();
+            let mut message = String::new();
+            while cursor < payload.len() && payload[cursor] != 0 {
+                let field = payload[cursor] as char;
+                cursor += 1;
+                let value = read_cstr_payload(payload, &mut cursor)?;
+                if field == 'C' {
+                    code = value;
+                } else if field == 'M' {
+                    message = value;
+                }
+            }
+            PgBackend::Error { code, message }
+        }
+        other => return Err(format!("pg: unsupported backend tag {other}")),
+    };
+    Ok((message, end))
+}
+
+/// Host hook for the gateway: SQL text to fields and text rows.
+pub trait PgHandler {
+    fn execute(&mut self, sql: &str) -> Result<(Vec<PgField>, PgRows), String>;
+}
+
+/// Blocking gateway loop for one connection; TCP/TLS is provided by the host.
+pub fn serve_connection<S: std::io::Read + std::io::Write, H: PgHandler>(
+    stream: &mut S,
+    handler: &mut H,
+) -> Result<(), String> {
+    let mut session = PgSession::new();
+    loop {
+        let mut head = [0u8; 4];
+        match stream.read_exact(&mut head) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::UnexpectedEof => return Ok(()),
+            Err(error) => return Err(error.to_string()),
+        }
+        let frame = if head[0].is_ascii_alphabetic() {
+            let mut fifth = [0u8; 1];
+            stream.read_exact(&mut fifth).map_err(|error| error.to_string())?;
+            let length = u32::from_be_bytes([head[1], head[2], head[3], fifth[0]]) as usize;
+            if length < 4 {
+                return Err("pg: bad frontend length".to_string());
+            }
+            let mut rest = vec![0u8; length - 4];
+            stream.read_exact(&mut rest).map_err(|error| error.to_string())?;
+            let mut bytes = Vec::with_capacity(1 + length);
+            bytes.extend_from_slice(&head);
+            bytes.push(fifth[0]);
+            bytes.extend(rest);
+            bytes
+        } else {
+            let length = u32::from_be_bytes(head) as usize;
+            if length < 4 {
+                return Err("pg: bad startup length".to_string());
+            }
+            let mut rest = vec![0u8; length - 4];
+            stream.read_exact(&mut rest).map_err(|error| error.to_string())?;
+            let mut bytes = head.to_vec();
+            bytes.extend(rest);
+            bytes
+        };
+        let (message, _) = decode_frontend(&frame)?;
+        if let PgMessage::Query(sql) = &message {
+            match handler.execute(sql) {
+                Ok((fields, rows)) => session.set_result(fields, rows),
+                Err(error) => {
+                    let backend = PgBackend::Error {
+                        code: SqlState::from_message(&error).code().into(),
+                        message: error,
+                    };
+                    stream
+                        .write_all(&encode_backend(&backend))
+                        .map_err(|error| error.to_string())?;
+                    continue;
+                }
+            }
+        }
+        let terminate = matches!(message, PgMessage::Terminate);
+        for backend in session.handle(message) {
+            stream
+                .write_all(&encode_backend(&backend))
+                .map_err(|error| error.to_string())?;
+        }
+        if terminate {
+            return Ok(());
         }
     }
 }

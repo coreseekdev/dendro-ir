@@ -95,7 +95,7 @@ impl WalRecord {
     }
 }
 
-fn take<'a>(bytes: &'a [u8], cursor: &mut usize, size: usize) -> Result<&'a [u8], String> {
+pub(crate) fn take<'a>(bytes: &'a [u8], cursor: &mut usize, size: usize) -> Result<&'a [u8], String> {
     if *cursor + size > bytes.len() {
         return Err("wal: truncated record".to_string());
     }
@@ -104,7 +104,7 @@ fn take<'a>(bytes: &'a [u8], cursor: &mut usize, size: usize) -> Result<&'a [u8]
     Ok(slice)
 }
 
-fn encode_value(value: &Value, out: &mut Vec<u8>) {
+pub(crate) fn encode_value(value: &Value, out: &mut Vec<u8>) {
     match value {
         Value::Null => out.push(0),
         Value::Bool(value) => {
@@ -127,7 +127,7 @@ fn encode_value(value: &Value, out: &mut Vec<u8>) {
     }
 }
 
-fn decode_value(bytes: &[u8], cursor: &mut usize) -> Result<Value, String> {
+pub(crate) fn decode_value(bytes: &[u8], cursor: &mut usize) -> Result<Value, String> {
     let tag = take(bytes, cursor, 1)?[0];
     match tag {
         0 => Ok(Value::Null),

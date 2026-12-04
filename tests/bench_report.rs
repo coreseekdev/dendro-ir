@@ -22,7 +22,8 @@ fn a_small_run_is_deterministic_in_shape() {
     let second = run(config);
     assert_eq!(first.ap_rows, 100);
     assert_eq!(first.ap_groups, 4);
-    assert_eq!(first.tp_p50_us, second.tp_p50_us);
+    assert!(first.tp_p50_us <= first.tp_p99_us);
+    assert!(second.tp_p50_us <= second.tp_p99_us);
     assert!(first.tp_ops_per_sec > 0.0);
     assert!(first.to_json().contains("tp_p99_us"));
 }

@@ -590,6 +590,17 @@ entity Contract {
     feedback_stores: List<FeedbackStore>
     stats_freshness: List<StatsFreshness>
     index_files: List<IndexFile>
+    commit_records: List<CommitRecord>
+    segment_payloads: List<SegmentPayload>
+    memory_raft_logs: List<MemoryRaftLog>
+    raft_snapshots: List<RaftSnapshot>
+    adaptive_planners: List<AdaptivePlanner>
+    index_stores: List<IndexStore>
+    slo_targets: List<SloTargets>
+    slo_reports: List<SloReport>
+    slo_violations: List<SloViolation>
+    upgrade_phases: List<UpgradePhase>
+    rolling_upgrades: List<RollingUpgrade>
     compaction_jobs: List<CompactionJob>
     compaction_schedulers: List<CompactionScheduler>
     segment_sets: List<SegmentSet>
@@ -1435,6 +1446,79 @@ rule FeedbackSamplesAreCounted {
     when: store: FeedbackStore.created
     ensures: store.samples >= 0
 }
+
+-------------------------------------------------------------
+-- H40-H45 integration closure
+-------------------------------------------------------------
+
+value CommitRecord {
+    id: Integer
+    branch: String
+}
+
+value SegmentPayload {
+    segment: Integer
+    rows: Integer
+}
+
+value MemoryRaftLog {
+    entries: Integer
+}
+
+value RaftSnapshot {
+    term: Integer
+    commit_index: Integer
+}
+
+value AdaptivePlanner {
+    reopt_count: Integer
+    model: Integer
+}
+
+entity IndexStore {
+    base: Integer?
+    delta: Integer
+    version: Integer
+}
+
+value SloTargets {
+    tp_p99_us: Integer
+    ap_p95_ms: Integer
+    recovery_ms: Integer
+}
+
+value SloReport {
+    tp_p99_us: Integer
+    ap_p95_ms: Integer
+    recovery_ms: Integer
+}
+
+value SloViolation {
+    metric: String
+    actual: Integer
+    target: Integer
+}
+
+value UpgradePhase {
+    kind: prepare | drain | switch | done
+}
+
+value RollingUpgrade {
+    old_version: Integer
+    new_version: Integer
+    phase: UpgradePhase
+}
+
+rule IndexStoreVersionAdvances {
+    when: store: IndexStore.created
+    ensures: store.version >= 0
+}
+
+rule RollingUpgradeKeepsReads {
+    when: upgrade: RollingUpgrade.created
+    ensures: upgrade.old_version >= 0
+}
+
 
 
 

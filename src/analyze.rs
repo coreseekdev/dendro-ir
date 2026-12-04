@@ -202,4 +202,18 @@ impl StatsCatalog {
     pub fn table(&self, table: &str) -> Option<&TableStats> {
         self.tables.get(table)
     }
+
+    /// True when the last collected row count differs by more than `threshold`.
+    pub fn stale(&self, table: &str, current_rows: u64, threshold: f64) -> bool {
+        match self.tables.get(table) {
+            None => current_rows > 0,
+            Some(stats) => {
+                if stats.rows == 0 {
+                    return current_rows > 0;
+                }
+                let delta = current_rows as f64 - stats.rows as f64;
+                delta.abs() / stats.rows as f64 > threshold
+            }
+        }
+    }
 }
