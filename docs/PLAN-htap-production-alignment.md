@@ -762,31 +762,43 @@ Raft 持久日志、commit log 与对象存储仍由宿主接入。
 4. **列式格式**：v1 不做压缩，保留 encoding/version；旧行式 segment 可读。
 5. **SLO**：固定 CI runner 类 + 相对基线门禁；绝对阈值可配置。
 
-### 需要明确的问题（下一轮前）
+### 已确认决策（2026-12-04）
 
-1. **部署形态**：单机本地文件、对象存储，还是多节点集群优先？决定 H49 的驱动实现与 H48 的故障范围。
-2. **安全基线**：认证用 SCRAM 还是 MD5/cleartext？TLS 用 rustls 还是宿主终止？
-   当前 `auth.rs` 的参考哈希是 FNV-1a，**不可用于生产**。
-3. **对象存储语义**：选哪家（S3/OSS/MinIO）？是否支持 conditional put/版本化？
-   `ObjectDisk::append` 目前是整对象读改写，不适合作为 WAL 追加路径。
-4. **协议范围**：只做 PostgreSQL 文本格式，还是补 binary format？JDBC 兼容目标是连接可用还是完整类型矩阵？
-5. **列式格式**：是否冻结 v1？是否本轮引入 LZ4/Zstd、块索引与字典阈值？旧行式 segment 的兼容窗口多久？
-6. **SLO 数值**：目标硬件、数据规模、TP/AP 混合比例、p99/p95、恢复 RPO/RTO 分别是多少？
-7. **共识边界**：自研 Raft 还是嵌入成熟库？是否需要 joint consensus？快照安装后的日志截断策略？
-8. **多租户/权限**：认证源（LDAP/OIDC/内置）、角色持久化位置、审计保留期与脱敏规则。
-9. **生态目标**：CDC 先接哪套（Kafka/MySQL binlog/PG logical）？外部表先支持 Parquet/CSV/ICE？
-10. **升级策略**：bitcode/磁盘格式的读窗口跨度、滚动升级允许的最大版本差、回滚是否必须。
-11. **验收边界**：哪些能力由宿主实现、哪些必须在本 crate 内可运行；性能门槛与长稳时长。
+| # | 决策 | 影响 |
+|---|---|---|
+| 1 | 本地文件模式也以**对象存储封装**的形式暴露；生产用 S3/OSS，测试用 MinIO/RustFS 系 | H49 增加 `LocalObjectClient`，`ObjectDisk` 统一本地与远端 |
+| 2 | 从建议：SCRAM-SHA-256 + TLS（rustls feature），远程禁止明文 | H47 安全基线 |
+| 3 | 对象存储选 S3/OSS，语义由自研 OSS 保证；使用 conditional put / versioning | H49 manifest 与 WAL 不再依赖“写后覆盖” |
+| 4 | 协议同时支持 PostgreSQL **text + binary**；网关必须接入 `AuthStore` | H46 范围扩大，`pg_gateway` 不再 trust |
+| 5 | SLO 具体数值待定，defer | H51 只保留判定机制，不写死阈值 |
+| 6 | Manifest 采用版本化指针 + conditional put（从建议） | H49.3 原子切换 |
+| 7 | 列存格式保持开放，记录 TODO，单独讨论；不阻塞 IR 主体 | H50 暂不冻结格式 |
+| 8 | Raft 使用成熟库：`raft 0.7` + `raft-proto 0.7`（与 dendro 一致） | H48 从参考状态机改为库集成 |
+| 9 | 新产品不做兼容性；旧格式可放弃 | 可删除/简化行式兼容路径 |
+| 10 | 数据库用户用内置用户表；应用用户用 OIDC | H47 区分两类身份 |
+| 11 | 宿主/crate 边界从建议，具体可延迟 | 先按现有 trait 推进 |
+| 12 | 生态目标延迟 | H52 维持参考实现 |
+| 13 | 当前不做升级，但**预设升级机制** | 保留格式版本号与升级窗口字段 |
+| 14 | soak/性能门槛延迟 | H51 不设硬阈值 |
 
-### 已知实现债务
+### 仍待决 / TODO
 
-- `auth.rs` 使用非加密哈希，TLS 只是能力标记；生产需替换为 SCRAM + 真 TLS。
-- `ObjectDisk::append` 整对象读改写；WAL 需要分段/块对象策略与 conditional put。
-- manifest 指针是“写对象再写指针”，缺条件写时仍可能覆盖并发生成；需要版本化/锁。
-- 列式 segment 尚无块索引与压缩；zone map 为列级而非 block 级。
-- `pg_gateway` 仍是 trust 模式，未接入 `AuthStore`/RBAC。
-- Raft 快照安装只移动 commit 点，快照数据与日志截断由宿主持久化。
-- SLO 只有判定逻辑，尚无配置解析与 CI 脚本落地。
+- SLO 数值（H51）与固定 runner；
+- 列存格式（H50）：块索引、压缩、字典阈值，需单独设计；
+- 生态连接器具体目标（Kafka/Parquet/ICE 等）；
+- 宿主/crate 最终边界与性能门槛。
+
+### 已知实现债务（按新决策排序）
+
+- `auth.rs` 非加密哈希、TLS 仅能力标记；需替换为 SCRAM + 真 TLS。
+- `ObjectDisk::append` 整对象读改写；需改为分段对象 + conditional put 的 WAL 路径。
+- manifest 现有“写对象再写指针”；需升级为版本化指针 + 条件写。
+- `pg_gateway` 仍 trust；需接入 `AuthStore`，并补 binary format。
+- Raft 仍为参考状态机；需切换到 `raft 0.7`/`raft-proto 0.7` 并补持久日志。
+- 列式 segment 只到列级 zone map，无块索引/压缩；格式暂不冻结。
+- SLO 只有判定逻辑，无配置解析与 CI 脚本。
+
+### 后续候选（需重新设计）
 
 ### 后续候选（需重新设计）
 

@@ -12,11 +12,11 @@ base+delta 索引和 SLO 判定。下一轮优先补“能被真实客户端连�
 
 | 编号 | 决策 |
 |---|---|
-| D6 | 驱动兼容以 PostgreSQL 协议一致性 + psql 脚本为主；JDBC 作为手工/夜间验收，不引入 Java 构建 |
-| D7 | TLS 通过可选 feature + `TlsProvider` 接入；阶段 1 支持 TLS 上的 cleartext/MD5，SCRAM 用测试向量验证 |
-| D8 | 对象存储按“一个 FileId 一个对象”映射，支持 multipart、ETag/checksum、重试与本地缓存；不绑定 S3 SDK |
-| D9 | 列式 segment v1 支持 plain/dictionary/RLE 与 null bitmap，不做块压缩；压缩留 v2 |
-| D10 | SLO 以固定 CI runner 类 + 相对基线门禁为主，绝对阈值可配置 |
+| D6 | 驱动支持 PostgreSQL **text + binary**；psql/JDBC 都要能跑基本读写 |
+| D7 | 安全基线：SCRAM-SHA-256 + TLS；数据库用户用内置用户表，应用用户走 OIDC |
+| D8 | 对象存储：本地文件也以对象存储封装暴露；生产 S3/OSS，使用 conditional put/versioning |
+| D9 | 列式格式暂不冻结，记录 TODO，单独讨论；不阻塞 IR 主体 |
+| D10 | SLO 判定机制保留，具体数值 defer；当前不做版本兼容，但保留升级机制 |
 
 ## 1. H46 驱动兼容与协议扩展
 
@@ -29,7 +29,8 @@ base+delta 索引和 SLO 判定。下一轮优先补“能被真实客户端连�
 
 - 类型 OID 映射：bool(16)、int2(21)、int4(23)、int8(20)、text(25)、numeric(1700)、
   timestamp(1114)、timestamptz(1184)、uuid(2950)；未映射类型回退 text；
-- text 格式优先；binary format 阶段 1 只接受并拒绝，阶段 2 再实现；
+- text + binary 两种格式都要支持；binary 只覆盖数值/布尔/text 的首批类型；
+- 网关接入 `AuthStore`，不再使用 trust-only 模式；
 - 扩展协议补齐 Describe/Close/Flush、命名 portal 挂起/继续、参数状态；
 - 连接参数：user/database/application_name/client_encoding/search_path；
 - 错误码表覆盖 H36 的 SqlState 并补 23505/40001/53300/57014（取消）。
@@ -65,6 +66,7 @@ pub trait AuditSink { fn record(&mut self, event: &AuditEvent) -> Result<(), Str
 ```
 
 - `AuthContext { user, roles }` 注入 `Session`/`Rbac`；
+- 数据库用户用内置用户表（SCRAM verifier）；应用用户走 OIDC，两者在会话中区分；
 - TLS 可选 feature `tls`（rustls 或宿主注入），无 TLS 时明确拒绝远程明文（可配置）；
 - SCRAM-SHA-256 用 RFC 测试向量，密码只存 verifier；
 - 审计 sink 支持 JSONL 文件与内存实现，失败不阻塞查询但计数。
@@ -81,6 +83,8 @@ pub trait AuditSink { fn record(&mut self, event: &AuditEvent) -> Result<(), Str
 证书轮换、KMS、OAuth/OIDC。
 
 ## 3. H48 多节点故障注入与 Raft 联调
+
+> 决策：Raft 采用成熟库 `raft 0.7` + `raft-proto 0.7`（与 dendro 一致），参考状态机只用于对照。
 
 ### 目标
 
@@ -124,11 +128,12 @@ pub trait ObjectClient {
 }
 ```
 
+- 本地文件模式也通过 `LocalObjectClient` 暴露同一 `ObjectClient` 接口，`ObjectDisk` 不区分本地/远端；
 - FileId → `prefix/seg-<id>` / `wal-<id>` / `manifest-<gen>`；
 - 大 segment 用 multipart（part size 可配），完成后校验 ETag/checksum；
 - 重试带指数退避（复用 H18 RetryPolicy），幂等 key；
-- manifest 用“写新对象 + 原子指针对象”模拟 rename；
-- 本地缓存热 segment，缺失时回源；恢复流程与 H34 相同。
+- manifest 用版本化指针 + **conditional put**（S3/OSS 语义）原子切换；
+- WAL 使用分段对象，避免整对象读改写；本地缓存热 segment，缺失时回源。
 
 ### 拆解（4 个子阶段）
 
@@ -176,7 +181,9 @@ pub trait ObjectClient {
 
 具体云厂商 SDK、跨区域复制、生命周期策略。
 
-## 5. H50 列式 segment 与扫描
+## 5. H50 列式 segment 与扫描（暂缓冻结）
+
+> 决策：列存格式保持开放，单独讨论；本阶段只保留参考实现，不作为 IR 主体依赖。
 
 ### 目标
 
@@ -207,7 +214,7 @@ block footer:   column offsets | row group index | block checksum
 
 压缩算法（LZ4/Zstd）、SIMD 解码。
 
-## 6. H51 SLO 固化与持续基准
+## 6. H51 SLO 固化与持续基准（判定机制保留，数值 defer）
 
 ### 目标
 
