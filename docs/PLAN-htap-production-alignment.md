@@ -7,7 +7,8 @@
 > 本计划只覆盖 **IR / 执行契约层**。存储引擎、WAL、对象存储、真实网络数据面
 > 由宿主实现；本 crate 提供接口、参考实现与行为测试，不内置生产存储。
 >
-> 进展（2026-12-04）：H7–H39 已全部完成（契约 + 参考实现 + 测试）。
+> 进展（2026-12-04）：H7–H39 已全部完成（契约 + 参考实现 + 测试）；
+> H40–H45 为下一轮候选（见 §7）。
 
 ## 0. 判断标准
 
@@ -706,12 +707,39 @@ Raft 持久日志、commit log 与对象存储仍由宿主接入。
 3. **共识**：H37 提供参考 Raft 状态机与进程内集群；持久日志、定时器与网络由宿主接入。
 4. **SLO**：H35 提供相对门禁与可配置指标；绝对数值需按目标硬件确认。
 
-### 下一步（宿主集成，未排期）
+### 下一轮候选（H40–H45，未排期）
 
-- 真实 TCP 监听与 psql/JDBC 驱动联调；
-- Raft 持久日志、快照安装与成员变更的宿主实现；
-- FileBackend 的 segment payload、commit log 与对象存储适配；
-- 将 FeedbackStore 接入执行器，自动触发重优化与 AnalyzeJob；
-- 用 H35 基线确定具体 SLO 数值并纳入 CI。
+| 候选 | 方向 | 主要产出 | 依赖 | 优先级 |
+|---|---|---|---|---|
+| **H40** | PG 网关与驱动联调 | 真实 TCP 监听、startup/auth/cancel、psql/JDBC 冒烟、错误码回归 | H36/H20 | P0 |
+| **H41** | Raft 持久化与 2PC 联动 | 宿主 `RaftLog`/`RaftSnapshot` 适配、定时器、成员变更、崩溃恢复；2PC 决议入 Raft | H37/H24/H31 | P0 |
+| **H42** | FileBackend 完整数据面 | segment payload、commit log、对象存储适配、崩溃循环与长稳 | H34/H16 | P0 |
+| **H43** | 优化器闭环 | `FeedbackStore` 接入执行器/cascades、自动 `AnalyzeJob`、generic/custom 缓存准入 | H38/H35 | P1 |
+| **H44** | 索引闭环 | base+delta 落盘、构建期可见性与 GC、并行 builder、索引版本切换 | H39/H33/H22 | P1 |
+| **H45** | 运维与 SLO | 真实基线与 CI 门禁、metrics exporter、备份/PITR 演练、滚动升级 | H35/H29 | P2 |
+
+建议顺序：**H42 + H40（数据面与入口）→ H41（共识）→ H43 + H44（闭环）→ H45（SLO/运维）**。
+
+H40–H45 尚无独立 DESIGN 文档；确认下方决策后，按 `DESIGN-h34-h39.md` 的同样格式补设计再实现。
+
+### 需要先确认的决策
+
+1. **部署目标**：单机优先，还是直接面向多节点集群？决定 H41/H42 的故障模型。
+2. **协议与驱动**：先支持 psql，还是同时要求 JDBC/ODBC？决定 H40 的验收范围。
+3. **segment payload**：复用 H39 的块格式，还是单独设计列式块？决定 H42/H44。
+4. **对象存储**：本轮是否纳入 H42，还是只做本地 POSIX？
+5. **SLO 数值**：数据规模、TP/AP 混合比例、P95/P99 与恢复时间目标。
+
+### 可直接设置的目标
+
+> 按 docs/PLAN-htap-production-alignment.md 依次完成 H40–H42：每个阶段实现代码 + 测试，
+> `cargo test --workspace` 全绿、`cargo clippy --all-targets` 零告警、两份 Allium spec
+> `check/analyse` 干净、`tests/spec_alignment.rs` 通过，更新文档并提交推送；遇到需要
+> 产品/协议决策的事项先停下问我，其余自主推进。
+
+> 按 docs/PLAN-htap-production-alignment.md 依次完成 H43–H45：同一个 DoD。
+
+> 一次性完成 H40–H45：同一个 DoD。
+
 
 
