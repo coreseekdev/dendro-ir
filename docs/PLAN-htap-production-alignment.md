@@ -6,6 +6,9 @@
 >
 > 本计划只覆盖 **IR / 执行契约层**。存储引擎、WAL、对象存储、真实网络数据面
 > 由宿主实现；本 crate 提供接口、参考实现与行为测试，不内置生产存储。
+>
+> 进展（2026-12-04）：H7–H20 契约与 H25–H27 生产切片已完成；
+> H21–H24 与 H28–H33 待开始（见 §6 / §7）。
 
 ## 0. 判断标准
 
@@ -425,7 +428,7 @@ H17（依赖 H1）       H18（依赖 H5/H11）
 H19（依赖 H10/H18）  H20（依赖 H6/H13）
 ```
 
-## 6. 生产就绪阶段（H21–H27；H25–H27 已完成）
+## 6. 生产就绪阶段（H21–H33；H25–H27 已完成）
 
 H7–H20 完成了 IR 契约与参考执行层；下面七个阶段把它们推进到“可承载生产 HTAP”的
 内核能力。所有阶段沿用第 3 节的 DoD。
@@ -539,11 +542,83 @@ selection 正确、NULL 处理一致）。
 
 非目标：具体嵌入式 KV 引擎实现。
 
-### 后续候选（不进入本轮 goal）
+### H28 多租户与安全执行闭环
 
-- H28 多租户/安全执行闭环：VM/Session 准入、计划级列掩码、RBAC、审计落盘；
-- H29 运维与可观测：metrics exporter、SLO、备份/PITR、滚动升级；
-- H30 生态：wire protocol、JDBC/ODBC、CDC、外部表/数据湖。
+范围：
+
+- `TenantAdmission` 进入 Session 与 VM 执行入口，绕过 FlowRunner 的直跑也受配额；
+- 计划级列掩码：`PolicySpec`/计划属性携带 `ColumnMask`，执行器默认应用；
+- RBAC：角色继承、对象级权限、策略与掩码的角色匹配；
+- 审计落盘接口（宿主提供 sink）与认证上下文传递。
+
+验收：`tests/tenant_security.rs`（VM 直跑受配额、计划级掩码生效、角色拒绝、审计记录）。
+
+非目标：具体认证协议（OIDC/LDAP）由宿主实现。
+
+### H29 运维闭环
+
+范围：
+
+- 备份/恢复/PITR：snapshot + WAL replay 到指定时间点；
+- 滚动升级：bitcode 双版本共存、读写窗口与降级策略；
+- 健康检查、配置快照、metrics exporter（Prometheus 文本）；
+- 慢查询与 wait event 采集。
+
+验收：`tests/ops_runtime.rs`（PITR 恢复、版本升级读写兼容、指标导出格式、健康检查）。
+
+非目标：外部监控/告警系统本身。
+
+### H30 生态接入
+
+范围：
+
+- wire protocol 适配契约（PostgreSQL / MySQL 二选一先做）；
+- prepared statement、参数绑定、游标/分页；
+- CDC 事件流（插入/更新/删除的顺序与快照边界）；
+- 外部表/数据湖扫描接口与 schema 映射。
+
+验收：`tests/protocol_contract.rs`（绑定/执行/游标、CDC 顺序、外部表映射）。
+
+非目标：完整协议栈与驱动实现（由宿主/驱动层承担）。
+
+### H31 复制与一致性协议
+
+范围：
+
+- leader/follower、日志复制、quorum 提交、read-index / lease read；
+- leader 切换后 CommitGraph、WAL、segment manifest 的恢复顺序；
+- 与 H24 的 2PC 协调：跨分片提交决议与复制日志一致；
+- follower 追赶与只读副本一致性级别。
+
+验收：`tests/replication.rs`（quorum 提交、切换不丢已提交、follower 追赶、读一致性）。
+
+非目标：具体 Raft/Paxos 实现（契约 + 参考状态机，日志由宿主提供）。
+
+### H32 工作负载隔离与资源治理
+
+范围：
+
+- workload class（TP / AP / streaming）与队列/优先级；
+- AP 查询并发上限、后台压缩限速、内存/CPU 配额叠加 `TenantQuota`；
+- 隔离测试：AP 长查询不饿死 TP 写入，压缩不抢满 IO；
+- 与 `ResourceLimit`/`CreditWindow` 组合。
+
+验收：`tests/workload_isolation.rs`（模拟负载下的排队、限速、配额隔离）。
+
+非目标：OS cgroup / 容器运行时集成。
+
+### H33 增量索引维护与可见性
+
+范围：
+
+- DML 后索引增量更新；唯一索引冲突与语句回滚；
+- 索引构建期间的可见性（查询走旧索引，新索引不可见）；
+- 索引版本与删除/重建的生命周期；
+- 与 H9 的 `IndexBuild` 状态机衔接。
+
+验收：`tests/index_maintenance.rs`（增删改后索引正确、构建期可见性、唯一冲突回滚）。
+
+非目标：具体索引文件格式与压缩。
 
 ### 生产阶段依赖
 
@@ -551,16 +626,22 @@ selection 正确、NULL 处理一致）。
 H21（依赖 H15/H16） ── H22（依赖 H15/H21）
 H23（依赖 H11/H14）
 H24（依赖 H15/H21）
-H25（依赖 H14/H16）
-H26（依赖 H11/H18） ── H27（依赖 H19/H26）
+H25（依赖 H14/H16，已完成）
+H26（依赖 H11/H18，已完成） ── H27（依赖 H19/H26，已完成）
+H28（依赖 H20/H22）
+H29（依赖 H21/H24）
+H30（依赖 H20/H29）
+H31（依赖 H24/H26）
+H32（依赖 H18/H23/H28）
+H33（依赖 H9/H16）
 ```
 
 ## 7. GOAL 就绪描述
 
-H7–H20 的契约目标已经完成（代码 + 测试 + spec + 文档 + 提交）。下面是可以直接
-复制为 `/goal` 的生产就绪目标。
+H7–H20 的契约目标与 H25–H27 的生产切片已经完成。H21–H24 与 H28–H33 可以直接
+作为 `/goal` 继续推进。
 
-### 生产内核目标（H21–H24）
+### 目标 A：生产内核（H21–H24）
 
 > 按 docs/PLAN-htap-production-alignment.md 依次完成 H21–H24：每个阶段实现代码 +
 > 测试，`cargo test --workspace` 全绿、`cargo clippy --all-targets` 零告警、
@@ -570,23 +651,33 @@ H7–H20 的契约目标已经完成（代码 + 测试 + spec + 文档 + 提交�
 覆盖：持久化 WAL 与崩溃恢复、快照租约与 GC 协调、向量化 AP 执行与 spill、
 TSO/2PC/全局快照。
 
-### 分布式与流式目标（H25–H27）
+### 目标 B：平台闭环（H28–H30）
 
-> 按 docs/PLAN-htap-production-alignment.md 依次完成 H25–H27：每个阶段实现代码 +
+> 按 docs/PLAN-htap-production-alignment.md 依次完成 H28–H30：每个阶段实现代码 +
 > 测试，`cargo test --workspace` 全绿、`cargo clippy --all-targets` 零告警、
 > 两份 Allium spec `check/analyse` 干净、`tests/spec_alignment.rs` 通过，更新文档
 > 并提交推送；遇到需要产品/协议决策的事项先停下问我，其余自主推进。
 
-覆盖：统计作业与成本校准、分布式 shuffle/failover、流式状态后端与 rescale。
+覆盖：多租户/安全执行闭环、运维闭环（备份/PITR/滚动升级/指标）、生态接入
+（wire protocol/游标/CDC/外部表）。
 
-### 一次性完整目标（H21–H27）
+### 目标 C：分布式与治理（H31–H33）
 
-> 按 docs/PLAN-htap-production-alignment.md 依次完成 H21–H27：每个阶段实现代码 +
+> 按 docs/PLAN-htap-production-alignment.md 依次完成 H31–H33：每个阶段实现代码 +
 > 测试，`cargo test --workspace` 全绿、`cargo clippy --all-targets` 零告警、
 > 两份 Allium spec `check/analyse` 干净、`tests/spec_alignment.rs` 通过，更新文档
 > 并提交推送；遇到需要产品/协议决策的事项先停下问我，其余自主推进。
 
-建议先跑 H21–H24，再跑 H25–H27；两者都要求每阶段有失败用例先行的对照测试。
+覆盖：复制与一致性协议、工作负载隔离与资源治理、增量索引维护与可见性。
+
+### 一次性剩余目标（H21–H24 + H28–H33）
+
+> 按 docs/PLAN-htap-production-alignment.md 依次完成 H21–H24 与 H28–H33：每个阶段
+> 实现代码 + 测试，`cargo test --workspace` 全绿、`cargo clippy --all-targets` 零告警、
+> 两份 Allium spec `check/analyse` 干净、`tests/spec_alignment.rs` 通过，更新文档
+> 并提交推送；遇到需要产品/协议决策的事项先停下问我，其余自主推进。
+
+建议按 A → B → C 推进；每个阶段都要有失败用例先行的对照测试。
 
 ### 每阶段验收命令
 
