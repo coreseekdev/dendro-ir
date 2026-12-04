@@ -762,6 +762,32 @@ Raft 持久日志、commit log 与对象存储仍由宿主接入。
 4. **列式格式**：v1 不做压缩，保留 encoding/version；旧行式 segment 可读。
 5. **SLO**：固定 CI runner 类 + 相对基线门禁；绝对阈值可配置。
 
+### 需要明确的问题（下一轮前）
+
+1. **部署形态**：单机本地文件、对象存储，还是多节点集群优先？决定 H49 的驱动实现与 H48 的故障范围。
+2. **安全基线**：认证用 SCRAM 还是 MD5/cleartext？TLS 用 rustls 还是宿主终止？
+   当前 `auth.rs` 的参考哈希是 FNV-1a，**不可用于生产**。
+3. **对象存储语义**：选哪家（S3/OSS/MinIO）？是否支持 conditional put/版本化？
+   `ObjectDisk::append` 目前是整对象读改写，不适合作为 WAL 追加路径。
+4. **协议范围**：只做 PostgreSQL 文本格式，还是补 binary format？JDBC 兼容目标是连接可用还是完整类型矩阵？
+5. **列式格式**：是否冻结 v1？是否本轮引入 LZ4/Zstd、块索引与字典阈值？旧行式 segment 的兼容窗口多久？
+6. **SLO 数值**：目标硬件、数据规模、TP/AP 混合比例、p99/p95、恢复 RPO/RTO 分别是多少？
+7. **共识边界**：自研 Raft 还是嵌入成熟库？是否需要 joint consensus？快照安装后的日志截断策略？
+8. **多租户/权限**：认证源（LDAP/OIDC/内置）、角色持久化位置、审计保留期与脱敏规则。
+9. **生态目标**：CDC 先接哪套（Kafka/MySQL binlog/PG logical）？外部表先支持 Parquet/CSV/ICE？
+10. **升级策略**：bitcode/磁盘格式的读窗口跨度、滚动升级允许的最大版本差、回滚是否必须。
+11. **验收边界**：哪些能力由宿主实现、哪些必须在本 crate 内可运行；性能门槛与长稳时长。
+
+### 已知实现债务
+
+- `auth.rs` 使用非加密哈希，TLS 只是能力标记；生产需替换为 SCRAM + 真 TLS。
+- `ObjectDisk::append` 整对象读改写；WAL 需要分段/块对象策略与 conditional put。
+- manifest 指针是“写对象再写指针”，缺条件写时仍可能覆盖并发生成；需要版本化/锁。
+- 列式 segment 尚无块索引与压缩；zone map 为列级而非 block 级。
+- `pg_gateway` 仍是 trust 模式，未接入 `AuthStore`/RBAC。
+- Raft 快照安装只移动 commit 点，快照数据与日志截断由宿主持久化。
+- SLO 只有判定逻辑，尚无配置解析与 CI 脚本落地。
+
 ### 后续候选（需重新设计）
 
 - 真实对象存储驱动（S3/OSS）与分片上传联调；
