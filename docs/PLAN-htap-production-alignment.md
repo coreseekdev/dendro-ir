@@ -680,14 +680,29 @@ allium check spec/logical.allium && allium analyse spec/logical.allium
 allium check spec/execution.allium && allium analyse spec/execution.allium
 ```
 
-### 下一轮候选（尚未编号，需要宿主或产品决策）
+### 下一轮候选方向（H34–H39，未排期）
 
-- 真实文件/WAL/对象存储实现与 fsync 故障注入、长时间稳定性；
-- TP/AP 混合负载性能基准与 SLO（当前只有行为测试，没有吞吐/延迟基线）；
-- 完整 wire protocol 与驱动（H30 只定义契约）；
-- 真实 Raft/Paxos 日志与成员变更（H31 只定义参考状态机）；
-- 自适应优化器、参数化计划与统计新鲜度策略；
-- 索引文件格式、压缩与大规模构建性能。
+| 候选 | 方向 | 主要产出 | 前置决策 | 优先级 |
+|---|---|---|---|---|
+| **H34** | 持久化文件后端与崩溃注入 | `FileStorage`（WAL/segment 文件、fsync、torn write）、崩溃循环测试、长时间稳定性 | 本地文件 / 对象存储 | P0 |
+| **H35** | 混合负载基准与 SLO | TP/AP/streaming 混合 benchmark、吞吐/延迟/内存基线、回归门禁 | 数据规模与硬件基线 | P0 |
+| **H36** | 完整 wire protocol 与驱动 | PostgreSQL 或 MySQL 子集：startup/parse/bind/execute/sync、游标、错误码 | 先做 PG 还是 MySQL | P1 |
+| **H37** | 共识与成员变更 | Raft 日志/投票/快照/成员变更，接入 H24 2PC 与 H31 复制 | 自研还是嵌入现成库 | P1 |
+| **H38** | 自适应优化器与计划管理 | 运行时反馈、参数化计划、统计新鲜度、plan cache 淘汰策略 | 典型工作负载 | P2 |
+| **H39** | 索引文件格式与大规模构建 | on-disk 索引、压缩、并行 build、构建期 GC | 存储格式与压缩算法 | P2 |
 
-这些方向需要明确目标环境（本地文件、对象存储或集群）后再拆阶段。
+建议顺序：**H34 + H35（先有证据）→ H36 + H37（接入与共识）→ H38 + H39（优化）**。
+
+### 需要先确认的决策
+
+1. **宿主环境**：本地文件优先，还是直接面向对象存储/集群？决定 H34 的接口和故障模型。
+2. **协议**：PostgreSQL 还是 MySQL 先做？决定 H36 的握手、类型 OID、错误码映射。
+3. **共识**：自研 Raft 还是嵌入成熟库？决定 H37 的日志/快照边界。
+4. **SLO**：数据规模、TP/AP 混合比例、P95/P99 延迟目标？决定 H35 的基准设计。
+
+确认后可设置的目标示例：
+
+> 按 docs/PLAN-htap-production-alignment.md 的 H34–H35 执行：实现真实文件 WAL/segment 与崩溃注入，
+> 建立 TP/AP 混合基准与 SLO 门禁……（其余 DoD 同前）
+
 
