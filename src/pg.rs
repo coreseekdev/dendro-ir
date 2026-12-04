@@ -5,6 +5,7 @@
 
 use std::collections::BTreeMap;
 
+use crate::auth::{AuthMethod, AuthStore};
 use crate::meta::SqlType;
 use crate::protocol::ProtocolSession;
 
@@ -36,6 +37,21 @@ pub fn oid_for(ty: &SqlType) -> u32 {
     }
 }
 
+pub fn encode_binary(oid: u32, text: &str) -> Option<Vec<u8>> {
+    match oid {
+        OID_INT2 => text.parse::<i16>().ok().map(|value| value.to_be_bytes().to_vec()),
+        OID_INT4 => text.parse::<i32>().ok().map(|value| value.to_be_bytes().to_vec()),
+        OID_INT8 => text.parse::<i64>().ok().map(|value| value.to_be_bytes().to_vec()),
+        OID_BOOL => match text {
+            "t" | "true" | "1" => Some(vec![1]),
+            "f" | "false" | "0" => Some(vec![0]),
+            _ => None,
+        },
+        OID_TEXT => Some(text.as_bytes().to_vec()),
+        _ => None,
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PgField {
     pub name: String,
@@ -48,6 +64,10 @@ impl PgField {
             name: name.into(),
             type_oid: OID_TEXT,
         }
+    }
+
+    pub fn binary_value(&self, text: &str) -> Option<Vec<u8>> {
+        encode_binary(self.type_oid, text)
     }
 
     pub fn typed(name: impl Into<String>, ty: &SqlType) -> Self {
@@ -73,7 +93,9 @@ pub enum PgMessage {
         portal: String,
         statement: String,
         params: Vec<Option<String>>,
+        result_format: i16,
     },
+    Password(String),
     Execute {
         portal: String,
         max_rows: u32,
@@ -94,6 +116,7 @@ pub enum PgMessage {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum PgBackend {
     AuthenticationOk,
+    AuthenticationCleartextPassword,
     ParameterStatus {
         key: String,
         value: String,
@@ -103,6 +126,7 @@ pub enum PgBackend {
     BindComplete,
     RowDescription(Vec<PgField>),
     DataRow(Vec<Option<String>>),
+    DataRowBinary(Vec<Option<Vec<u8>>>),
     CommandComplete(String),
     EmptyQuery,
     NoData,
@@ -118,6 +142,7 @@ pub enum PgBackend {
 pub enum SqlState {
     Syntax,
     UndefinedObject,
+    InvalidPassword,
     ProtocolViolation,
     UniqueViolation,
     SerializationFailure,
@@ -130,6 +155,7 @@ impl SqlState {
         match self {
             SqlState::Syntax => "42601",
             SqlState::UndefinedObject => "42704",
+            SqlState::InvalidPassword => "28P01",
             SqlState::ProtocolViolation => "08P01",
             SqlState::UniqueViolation => "23505",
             SqlState::SerializationFailure => "40001",
@@ -253,10 +279,17 @@ pub fn decode_frontend(bytes: &[u8]) -> Result<(PgMessage, usize), String> {
                     params.push(Some(String::from_utf8_lossy(text).into_owned()));
                 }
             }
+            let result_formats = read_i16(payload, &mut cursor)?.max(0) as usize;
+            let result_format = if result_formats == 0 {
+                0
+            } else {
+                read_i16(payload, &mut cursor)?
+            };
             PgMessage::Bind {
                 portal,
                 statement,
                 params,
+                result_format,
             }
         }
         'E' => {
@@ -275,6 +308,7 @@ pub fn decode_frontend(bytes: &[u8]) -> Result<(PgMessage, usize), String> {
             PgMessage::Close { kind, name }
         }
         'H' => PgMessage::Flush,
+        'p' => PgMessage::Password(read_cstr(payload, &mut cursor)?),
         'S' => PgMessage::Sync,
         'X' => PgMessage::Terminate,
         other => return Err(format!("pg: unsupported tag {other}")),
@@ -333,6 +367,7 @@ pub fn encode_frontend(message: &PgMessage) -> Vec<u8> {
             portal,
             statement,
             params,
+            result_format,
         } => {
             let mut payload = Vec::new();
             push_cstr(&mut payload, portal);
@@ -348,7 +383,18 @@ pub fn encode_frontend(message: &PgMessage) -> Vec<u8> {
                     None => push_i32(&mut payload, -1),
                 }
             }
+            if *result_format == 0 {
+                push_i16(&mut payload, 0);
+            } else {
+                push_i16(&mut payload, 1);
+                push_i16(&mut payload, *result_format);
+            }
             tagged(b'B', payload)
+        }
+        PgMessage::Password(password) => {
+            let mut payload = Vec::new();
+            push_cstr(&mut payload, password);
+            tagged(b'p', payload)
         }
         PgMessage::Execute { portal, max_rows } => {
             let mut payload = Vec::new();
@@ -375,6 +421,9 @@ pub fn encode_frontend(message: &PgMessage) -> Vec<u8> {
 pub fn encode_backend(message: &PgBackend) -> Vec<u8> {
     match message {
         PgBackend::AuthenticationOk => tagged(b'R', 0i32.to_be_bytes().to_vec()),
+        PgBackend::AuthenticationCleartextPassword => {
+            tagged(b'R', 3i32.to_be_bytes().to_vec())
+        }
         PgBackend::ParameterStatus { key, value } => {
             let mut payload = Vec::new();
             push_cstr(&mut payload, key);
@@ -408,6 +457,20 @@ pub fn encode_backend(message: &PgBackend) -> Vec<u8> {
                 push_i16(&mut payload, 0);
             }
             tagged(b'T', payload)
+        }
+        PgBackend::DataRowBinary(values) => {
+            let mut payload = Vec::new();
+            push_i16(&mut payload, values.len() as i16);
+            for value in values {
+                match value {
+                    Some(bytes) => {
+                        push_i32(&mut payload, bytes.len() as i32);
+                        payload.extend(bytes);
+                    }
+                    None => push_i32(&mut payload, -1),
+                }
+            }
+            tagged(b'D', payload)
         }
         PgBackend::DataRow(values) => {
             let mut payload = Vec::new();
@@ -461,7 +524,14 @@ pub fn decode_backend(bytes: &[u8]) -> Result<(PgBackend, usize), String> {
     let payload = &bytes[5..end];
     let mut cursor = 0usize;
     let message = match tag {
-        'R' => PgBackend::AuthenticationOk,
+        'R' => {
+            let code = read_i32(payload, &mut cursor).unwrap_or(0);
+            if code == 3 {
+                PgBackend::AuthenticationCleartextPassword
+            } else {
+                PgBackend::AuthenticationOk
+            }
+        }
         'S' => PgBackend::ParameterStatus {
             key: read_cstr_payload(payload, &mut cursor)?,
             value: read_cstr_payload(payload, &mut cursor)?,
@@ -531,44 +601,101 @@ pub trait PgHandler {
 }
 
 /// Blocking gateway loop for one connection; TCP/TLS is provided by the host.
+fn read_frame<S: std::io::Read>(stream: &mut S) -> Result<Option<Vec<u8>>, String> {
+    let mut head = [0u8; 4];
+    match stream.read_exact(&mut head) {
+        Ok(()) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::UnexpectedEof => return Ok(None),
+        Err(error) => return Err(error.to_string()),
+    }
+    let frame = if head[0].is_ascii_alphabetic() {
+        let mut fifth = [0u8; 1];
+        stream.read_exact(&mut fifth).map_err(|error| error.to_string())?;
+        let length = u32::from_be_bytes([head[1], head[2], head[3], fifth[0]]) as usize;
+        if length < 4 {
+            return Err("pg: bad frontend length".to_string());
+        }
+        let mut rest = vec![0u8; length - 4];
+        stream.read_exact(&mut rest).map_err(|error| error.to_string())?;
+        let mut bytes = Vec::with_capacity(1 + length);
+        bytes.extend_from_slice(&head);
+        bytes.push(fifth[0]);
+        bytes.extend(rest);
+        bytes
+    } else {
+        let length = u32::from_be_bytes(head) as usize;
+        if length < 4 {
+            return Err("pg: bad startup length".to_string());
+        }
+        let mut rest = vec![0u8; length - 4];
+        stream.read_exact(&mut rest).map_err(|error| error.to_string())?;
+        let mut bytes = head.to_vec();
+        bytes.extend(rest);
+        bytes
+    };
+    Ok(Some(frame))
+}
+
 pub fn serve_connection<S: std::io::Read + std::io::Write, H: PgHandler>(
     stream: &mut S,
     handler: &mut H,
 ) -> Result<(), String> {
+    serve_connection_auth(stream, handler, None)
+}
+
+pub fn serve_connection_auth<S: std::io::Read + std::io::Write, H: PgHandler>(
+    stream: &mut S,
+    handler: &mut H,
+    auth: Option<&AuthStore>,
+) -> Result<(), String> {
     let mut session = PgSession::new();
     loop {
-        let mut head = [0u8; 4];
-        match stream.read_exact(&mut head) {
-            Ok(()) => {}
-            Err(error) if error.kind() == std::io::ErrorKind::UnexpectedEof => return Ok(()),
-            Err(error) => return Err(error.to_string()),
-        }
-        let frame = if head[0].is_ascii_alphabetic() {
-            let mut fifth = [0u8; 1];
-            stream.read_exact(&mut fifth).map_err(|error| error.to_string())?;
-            let length = u32::from_be_bytes([head[1], head[2], head[3], fifth[0]]) as usize;
-            if length < 4 {
-                return Err("pg: bad frontend length".to_string());
-            }
-            let mut rest = vec![0u8; length - 4];
-            stream.read_exact(&mut rest).map_err(|error| error.to_string())?;
-            let mut bytes = Vec::with_capacity(1 + length);
-            bytes.extend_from_slice(&head);
-            bytes.push(fifth[0]);
-            bytes.extend(rest);
-            bytes
-        } else {
-            let length = u32::from_be_bytes(head) as usize;
-            if length < 4 {
-                return Err("pg: bad startup length".to_string());
-            }
-            let mut rest = vec![0u8; length - 4];
-            stream.read_exact(&mut rest).map_err(|error| error.to_string())?;
-            let mut bytes = head.to_vec();
-            bytes.extend(rest);
-            bytes
+        let Some(frame) = read_frame(stream)? else {
+            return Ok(());
         };
         let (message, _) = decode_frontend(&frame)?;
+        if let PgMessage::Startup { user, .. } = &message {
+            if let Some(auth) = auth {
+                match auth.method(user) {
+                    None => {
+                        let backend = PgBackend::Error {
+                            code: SqlState::InvalidPassword.code().into(),
+                            message: format!("unknown user {user}"),
+                        };
+                        stream.write_all(&encode_backend(&backend)).map_err(|e| e.to_string())?;
+                        return Ok(());
+                    }
+                    Some(AuthMethod::Password) => {
+                        stream
+                            .write_all(&encode_backend(&PgBackend::AuthenticationCleartextPassword))
+                            .map_err(|e| e.to_string())?;
+                        let Some(frame) = read_frame(stream)? else { return Ok(()) };
+                        let (message, _) = decode_frontend(&frame)?;
+                        let ok = matches!(message, PgMessage::Password(password) if auth.verify(user, &password).is_some());
+                        if !ok {
+                            let backend = PgBackend::Error {
+                                code: SqlState::InvalidPassword.code().into(),
+                                message: "password authentication failed".into(),
+                            };
+                            stream.write_all(&encode_backend(&backend)).map_err(|e| e.to_string())?;
+                            return Ok(());
+                        }
+                    }
+                    Some(_) => {}
+                }
+            }
+            for backend in [
+                PgBackend::AuthenticationOk,
+                PgBackend::ParameterStatus {
+                    key: "server_version".into(),
+                    value: "16.0".into(),
+                },
+                PgBackend::ReadyForQuery(b'I'),
+            ] {
+                stream.write_all(&encode_backend(&backend)).map_err(|e| e.to_string())?;
+            }
+            continue;
+        }
         if let PgMessage::Query(sql) = &message {
             match handler.execute(sql) {
                 Ok((fields, rows)) => session.set_result(fields, rows),
@@ -600,6 +727,7 @@ pub fn serve_connection<S: std::io::Read + std::io::Write, H: PgHandler>(
 #[derive(Clone, Debug, Default)]
 struct Portal {
     position: usize,
+    binary: bool,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -620,6 +748,23 @@ impl PgSession {
     pub fn set_result(&mut self, fields: Vec<PgField>, rows: Vec<Vec<Option<String>>>) {
         self.fields = fields;
         self.rows = rows;
+    }
+
+    fn data_row(&self, row: &[Option<String>], binary: bool) -> PgBackend {
+        if binary {
+            PgBackend::DataRowBinary(
+                row.iter()
+                    .enumerate()
+                    .map(|(index, value)| {
+                        value.as_deref().and_then(|text| {
+                            self.fields.get(index).and_then(|field| field.binary_value(text))
+                        })
+                    })
+                    .collect(),
+            )
+        } else {
+            PgBackend::DataRow(row.to_vec())
+        }
     }
 
     fn row_description(&self) -> PgBackend {
@@ -659,6 +804,7 @@ impl PgSession {
                 portal,
                 statement,
                 params,
+                result_format,
             } => {
                 let Some(id) = self.statements.get(&statement).copied() else {
                     return vec![PgBackend::Error {
@@ -671,7 +817,10 @@ impl PgSession {
                     Ok(_) => {
                         self.portals.insert(
                             portal,
-                            Portal { position: 0 },
+                            Portal {
+                                position: 0,
+                                binary: result_format == 1,
+                            },
                         );
                         vec![PgBackend::BindComplete]
                     }
@@ -682,13 +831,14 @@ impl PgSession {
                 }
             }
             PgMessage::Execute { portal, max_rows } => {
-                let Some(entry) = self.portals.get_mut(&portal) else {
+                let Some(entry) = self.portals.get(&portal) else {
                     return vec![PgBackend::Error {
                         code: SqlState::UndefinedObject.code().into(),
                         message: format!("unknown portal {portal}"),
                     }];
                 };
                 let start = entry.position;
+                let binary = entry.binary;
                 let end = if max_rows == 0 {
                     self.rows.len()
                 } else {
@@ -696,10 +846,11 @@ impl PgSession {
                 };
                 let mut out: Vec<PgBackend> = self.rows[start..end]
                     .iter()
-                    .cloned()
-                    .map(PgBackend::DataRow)
+                    .map(|row| self.data_row(row, binary))
                     .collect();
-                entry.position = end;
+                if let Some(entry) = self.portals.get_mut(&portal) {
+                    entry.position = end;
+                }
                 if end >= self.rows.len() {
                     out.push(PgBackend::CommandComplete(format!("SELECT {}", self.rows.len())));
                 }
@@ -736,6 +887,10 @@ impl PgSession {
                 vec![PgBackend::CloseComplete]
             }
             PgMessage::Flush => Vec::new(),
+            PgMessage::Password(_) => vec![PgBackend::Error {
+                code: SqlState::ProtocolViolation.code().into(),
+                message: "unexpected password message".into(),
+            }],
             PgMessage::Sync => vec![PgBackend::ReadyForQuery(b'I')],
             PgMessage::Terminate => Vec::new(),
         }

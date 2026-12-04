@@ -1,6 +1,9 @@
 //! H47: password/trust auth, RBAC injection and audit sinks.
 
-use dendro_ir::auth::{AuditSink, AuthStore, JsonlAudit, MemoryAudit, TlsProvider, NoTls};
+use dendro_ir::auth::{
+    AuditSink, AuthStore, JsonlAudit, MemoryAudit, NoTls, OidcClaims, OidcValidator, StaticOidc,
+    TlsMode, TlsPolicy, TlsProvider,
+};
 use dendro_ir::rbac::{Rbac, Role};
 use dendro_ir::security::AuditEvent;
 
@@ -26,6 +29,32 @@ fn authenticated_roles_drive_rbac() {
     let context = store.verify("alice", "secret").expect("auth");
     assert!(context.can(&rbac, "select", "orders"));
     assert!(!context.can(&rbac, "drop", "orders"));
+}
+
+#[test]
+fn scram_users_keep_a_verifier_and_oidc_tokens_validate() {
+    let mut store = AuthStore::new();
+    store.add_scram_user("alice", "pencil", b"salt".to_vec(), 4096, ["analyst"]);
+    assert_eq!(store.method("alice"), Some(dendro_ir::auth::AuthMethod::ScramSha256));
+    assert!(store.scram_credential("alice").is_some());
+
+    let mut oidc = StaticOidc::new();
+    oidc.add(
+        "token",
+        OidcClaims {
+            sub: "app-user".into(),
+            roles: vec!["viewer".into()],
+        },
+    );
+    assert_eq!(oidc.validate("token").expect("claims").sub, "app-user");
+    assert!(oidc.validate("missing").is_err());
+}
+
+#[test]
+fn tls_policy_requires_termination_for_remote() {
+    assert!(!TlsPolicy { mode: TlsMode::Disabled, require_secure: true }.allows_remote());
+    assert!(TlsPolicy { mode: TlsMode::HostTerminated, require_secure: true }.allows_remote());
+    assert!(TlsPolicy { mode: TlsMode::Disabled, require_secure: false }.allows_remote());
 }
 
 #[test]

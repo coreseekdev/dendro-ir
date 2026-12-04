@@ -37,6 +37,7 @@ fn describe_close_and_flush_follow_the_extended_protocol() {
         portal: "p1".into(),
         statement: "s1".into(),
         params: vec![Some("x".into())],
+        result_format: 0,
     });
     assert!(session.handle(PgMessage::Flush).is_empty());
 
@@ -72,6 +73,35 @@ fn describe_close_and_flush_follow_the_extended_protocol() {
         })[0],
         PgBackend::Error { .. }
     ));
+}
+
+#[test]
+fn binary_result_format_returns_network_order_values() {
+    let mut session = PgSession::new();
+    session.set_result(
+        vec![PgField::typed("id", &SqlType::Int { bits: 64, signed: true })],
+        vec![vec![Some("42".into())]],
+    );
+    session.handle(PgMessage::Parse {
+        name: "s".into(),
+        sql: "select 1".into(),
+    });
+    session.handle(PgMessage::Bind {
+        portal: "p".into(),
+        statement: "s".into(),
+        params: vec![],
+        result_format: 1,
+    });
+    let out = session.handle(PgMessage::Execute {
+        portal: "p".into(),
+        max_rows: 0,
+    });
+    match &out[0] {
+        PgBackend::DataRowBinary(values) => {
+            assert_eq!(values[0].as_deref(), Some(42i64.to_be_bytes().as_slice()));
+        }
+        other => panic!("expected binary row, got {other:?}"),
+    }
 }
 
 #[test]

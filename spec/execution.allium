@@ -627,6 +627,16 @@ entity Contract {
     cdc_sources: List<CdcSource>
     external_schemas: List<ExternalSchema>
     in_memory_external_tables: List<InMemoryExternalTable>
+    scram_credentials: List<ScramCredential>
+    scram_servers: List<ScramServer>
+    oidc_claims: List<OidcClaims>
+    static_oidcs: List<StaticOidc>
+    tls_modes: List<TlsMode>
+    tls_policies: List<TlsPolicy>
+    configs: List<Config>
+    entries: List<Entry>
+    readies: List<Ready>
+    raw_nodes: List<RawNode>
     compaction_jobs: List<CompactionJob>
     compaction_schedulers: List<CompactionScheduler>
     segment_sets: List<SegmentSet>
@@ -1697,6 +1707,63 @@ rule CdcSinkOffsetsAreOrdered {
     when: sink: MemoryCdcSink.created
     ensures: sink.committed >= 0
 }
+
+-------------------------------------------------------------
+-- H46-H48 binary protocol, auth, raft07
+-------------------------------------------------------------
+
+value ScramCredential {
+    iterations: Integer
+    salt: Integer
+}
+
+value ScramServer {
+    nonce: String
+}
+
+value OidcClaims {
+    sub: String
+    roles: List<String>
+}
+
+value StaticOidc {
+    tokens: Integer
+}
+
+value TlsMode {
+    kind: disabled | host_terminated
+}
+
+value TlsPolicy {
+    mode: TlsMode
+    require_secure: Boolean
+}
+
+value Config {
+    id: Integer
+    election_tick: Integer
+}
+
+value Entry {
+    index: Integer
+    term: Integer
+}
+
+value Ready {
+    committed_index: Integer
+    is_leader: Boolean
+}
+
+entity RawNode {
+    term: Integer
+    committed: Integer
+}
+
+rule RawNodeTermAdvances {
+    when: node: RawNode.created
+    ensures: node.term >= 0
+}
+
 
 
 

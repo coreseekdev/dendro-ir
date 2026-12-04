@@ -1,10 +1,12 @@
-//! H40: real TCP gateway roundtrip with the PG codec.
+//! H40/H46: real TCP gateway with and without AuthStore.
 
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 
+use dendro_ir::auth::AuthStore;
 use dendro_ir::pg::{
-    decode_backend, encode_frontend, serve_connection, PgBackend, PgField, PgHandler, PgMessage,
+    decode_backend, encode_frontend, serve_connection, serve_connection_auth, PgBackend,
+    PgField, PgHandler, PgMessage,
 };
 
 struct Echo;
@@ -66,6 +68,40 @@ fn psql_style_client_gets_rows_over_tcp() {
     );
     assert_eq!(read_backend(&mut client), PgBackend::ReadyForQuery(b'I'));
 
+    client
+        .write_all(&encode_frontend(&PgMessage::Terminate))
+        .expect("terminate");
+    server.join().expect("server");
+}
+
+#[test]
+fn cleartext_auth_accepts_valid_credentials() {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    let server = std::thread::spawn(move || {
+        let mut store = AuthStore::new();
+        store.add_user("alice", "secret", ["analyst"]);
+        let (mut stream, _) = listener.accept().expect("accept");
+        serve_connection_auth(&mut stream, &mut Echo, Some(&store)).expect("serve");
+    });
+
+    let mut client = TcpStream::connect(addr).expect("connect");
+    client
+        .write_all(&encode_frontend(&PgMessage::Startup {
+            user: "alice".into(),
+            database: "app".into(),
+        }))
+        .expect("startup");
+    assert_eq!(
+        read_backend(&mut client),
+        PgBackend::AuthenticationCleartextPassword
+    );
+    client
+        .write_all(&encode_frontend(&PgMessage::Password("secret".into())))
+        .expect("password");
+    assert_eq!(read_backend(&mut client), PgBackend::AuthenticationOk);
+    assert!(matches!(read_backend(&mut client), PgBackend::ParameterStatus { .. }));
+    assert_eq!(read_backend(&mut client), PgBackend::ReadyForQuery(b'I'));
     client
         .write_all(&encode_frontend(&PgMessage::Terminate))
         .expect("terminate");

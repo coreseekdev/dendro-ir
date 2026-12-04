@@ -27,6 +27,7 @@ fn every_supported_frontend_message_roundtrips() {
         portal: "p1".into(),
         statement: "s1".into(),
         params: vec![Some("x".into()), None],
+        result_format: 0,
     });
     roundtrip(PgMessage::Execute {
         portal: "p1".into(),
@@ -63,6 +64,7 @@ fn startup_then_extended_query_reaches_command_complete() {
             portal: "p1".into(),
             statement: "s1".into(),
             params: vec![Some("x".into())],
+            result_format: 0,
         }),
         vec![PgBackend::BindComplete]
     );
@@ -89,6 +91,7 @@ fn binding_an_unknown_statement_returns_an_error() {
         portal: "p1".into(),
         statement: "missing".into(),
         params: vec![],
+        result_format: 0,
     });
     match &out[0] {
         PgBackend::Error { code, .. } => assert_eq!(code, SqlState::UndefinedObject.code()),

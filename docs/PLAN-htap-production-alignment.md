@@ -788,13 +788,20 @@ Raft 持久日志、commit log 与对象存储仍由宿主接入。
 - 生态连接器具体目标（Kafka/Parquet/ICE 等）；
 - 宿主/crate 最终边界与性能门槛。
 
+### 已补实现（2026-12-04）
+
+- H49：新增 `LocalObjectClient`、conditional put、`SegmentedWal`；manifest 指针改用条件写。
+- H46：PG binary 结果格式 + `AuthStore` 接入网关（cleartext 路径），类型 OID 已覆盖。
+- H47：SCRAM-SHA-256 参考服务端、OIDC 静态验证、TLS 策略判定；RFC 向量通过。
+- H48：`raft07::RawNode` 单节点生命周期（campaign/propose/ready/advance）。
+
 ### 已知实现债务（按新决策排序）
 
-- `auth.rs` 非加密哈希、TLS 仅能力标记；需替换为 SCRAM + 真 TLS。
-- `ObjectDisk::append` 整对象读改写；需改为分段对象 + conditional put 的 WAL 路径。
-- manifest 现有“写对象再写指针”；需升级为版本化指针 + 条件写。
-- `pg_gateway` 仍 trust；需接入 `AuthStore`，并补 binary format。
-- Raft 仍为参考状态机；需切换到 `raft 0.7`/`raft-proto 0.7` 并补持久日志。
+- `auth.rs` 的 Password 路径仍用 FNV 参考哈希；SCRAM 路径已独立，网关尚未走 SCRAM 握手。
+- TLS 只有策略判定，没有真实握手；需要 rustls 或宿主终止。
+- `FileBackend` 仍通过 `ObjectDisk::append` 整对象读改写；应切到 `SegmentedWal`。
+- `pg_gateway` 已接 cleartext AuthStore，但 SCRAM 握手与 binary 参数仍未接。
+- `raft07` 是 RawNode 兼容子集，尚未绑定外部 `raft 0.7` crate（离线依赖解析受限）。
 - 列式 segment 只到列级 zone map，无块索引/压缩；格式暂不冻结。
 - SLO 只有判定逻辑，无配置解析与 CI 脚本。
 

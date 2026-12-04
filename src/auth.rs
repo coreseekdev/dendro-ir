@@ -9,6 +9,7 @@ use std::io::Write;
 
 use crate::plan_key::fnv1a64;
 use crate::rbac::Rbac;
+use crate::scram::ScramCredential;
 use crate::security::AuditEvent;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -36,6 +37,7 @@ impl AuthContext {
 struct UserCredential {
     method: AuthMethod,
     secret_hash: u64,
+    scram: Option<ScramCredential>,
     roles: Vec<String>,
 }
 
@@ -60,6 +62,7 @@ impl AuthStore {
             UserCredential {
                 method: AuthMethod::Password,
                 secret_hash: fnv1a64(password.as_bytes()),
+                scram: None,
                 roles: roles.into_iter().map(Into::into).collect(),
             },
         );
@@ -75,9 +78,33 @@ impl AuthStore {
             UserCredential {
                 method: AuthMethod::Trust,
                 secret_hash: 0,
+                scram: None,
                 roles: roles.into_iter().map(Into::into).collect(),
             },
         );
+    }
+
+    pub fn add_scram_user(
+        &mut self,
+        user: impl Into<String>,
+        password: &str,
+        salt: Vec<u8>,
+        iterations: u32,
+        roles: impl IntoIterator<Item = impl Into<String>>,
+    ) {
+        self.users.insert(
+            user.into(),
+            UserCredential {
+                method: AuthMethod::ScramSha256,
+                secret_hash: 0,
+                scram: Some(ScramCredential::from_password(password, salt, iterations)),
+                roles: roles.into_iter().map(Into::into).collect(),
+            },
+        );
+    }
+
+    pub fn scram_credential(&self, user: &str) -> Option<ScramCredential> {
+        self.users.get(user).and_then(|credential| credential.scram.clone())
     }
 
     pub fn method(&self, user: &str) -> Option<AuthMethod> {
@@ -166,6 +193,58 @@ impl<W: Write> JsonlAudit<W> {
 
     pub fn into_inner(self) -> W {
         self.writer
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OidcClaims {
+    pub sub: String,
+    pub roles: Vec<String>,
+}
+
+pub trait OidcValidator {
+    fn validate(&self, token: &str) -> Result<OidcClaims, String>;
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct StaticOidc {
+    tokens: BTreeMap<String, OidcClaims>,
+}
+
+impl StaticOidc {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn add(&mut self, token: impl Into<String>, claims: OidcClaims) {
+        self.tokens.insert(token.into(), claims);
+    }
+}
+
+impl OidcValidator for StaticOidc {
+    fn validate(&self, token: &str) -> Result<OidcClaims, String> {
+        self.tokens
+            .get(token)
+            .cloned()
+            .ok_or_else(|| "oidc: unknown token".to_string())
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TlsMode {
+    Disabled,
+    HostTerminated,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TlsPolicy {
+    pub mode: TlsMode,
+    pub require_secure: bool,
+}
+
+impl TlsPolicy {
+    pub fn allows_remote(&self) -> bool {
+        !self.require_secure || self.mode == TlsMode::HostTerminated
     }
 }
 
