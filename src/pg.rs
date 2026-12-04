@@ -5,10 +5,36 @@
 
 use std::collections::BTreeMap;
 
+use crate::meta::SqlType;
 use crate::protocol::ProtocolSession;
 
 /// Text-format result rows returned by a gateway handler.
 pub type PgRows = Vec<Vec<Option<String>>>;
+
+pub const OID_BOOL: u32 = 16;
+pub const OID_INT8: u32 = 20;
+pub const OID_INT2: u32 = 21;
+pub const OID_INT4: u32 = 23;
+pub const OID_TEXT: u32 = 25;
+pub const OID_TIMESTAMP: u32 = 1114;
+pub const OID_TIMESTAMPTZ: u32 = 1184;
+pub const OID_NUMERIC: u32 = 1700;
+pub const OID_UUID: u32 = 2950;
+
+pub fn oid_for(ty: &SqlType) -> u32 {
+    match ty {
+        SqlType::Bool => OID_BOOL,
+        SqlType::Int { bits: 16, .. } => OID_INT2,
+        SqlType::Int { bits: 32, .. } => OID_INT4,
+        SqlType::Int { .. } => OID_INT8,
+        SqlType::Text { .. } | SqlType::Enum { .. } => OID_TEXT,
+        SqlType::Decimal { .. } => OID_NUMERIC,
+        SqlType::Timestamp { instant: true, .. } => OID_TIMESTAMPTZ,
+        SqlType::Timestamp { .. } => OID_TIMESTAMP,
+        SqlType::Uuid => OID_UUID,
+        _ => OID_TEXT,
+    }
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PgField {
@@ -20,7 +46,14 @@ impl PgField {
     pub fn text(name: impl Into<String>) -> Self {
         Self {
             name: name.into(),
-            type_oid: 25,
+            type_oid: OID_TEXT,
+        }
+    }
+
+    pub fn typed(name: impl Into<String>, ty: &SqlType) -> Self {
+        Self {
+            name: name.into(),
+            type_oid: oid_for(ty),
         }
     }
 }
@@ -45,6 +78,15 @@ pub enum PgMessage {
         portal: String,
         max_rows: u32,
     },
+    Describe {
+        kind: u8,
+        name: String,
+    },
+    Close {
+        kind: u8,
+        name: String,
+    },
+    Flush,
     Sync,
     Terminate,
 }
@@ -63,6 +105,9 @@ pub enum PgBackend {
     DataRow(Vec<Option<String>>),
     CommandComplete(String),
     EmptyQuery,
+    NoData,
+    CloseComplete,
+    ParameterDescription(Vec<u32>),
     Error {
         code: String,
         message: String,
@@ -191,7 +236,12 @@ pub fn decode_frontend(bytes: &[u8]) -> Result<(PgMessage, usize), String> {
             let portal = read_cstr(payload, &mut cursor)?;
             let statement = read_cstr(payload, &mut cursor)?;
             let formats = read_i16(payload, &mut cursor)?.max(0) as usize;
-            let _ = take(payload, &mut cursor, formats * 2)?;
+            for _ in 0..formats {
+                let format = read_i16(payload, &mut cursor)?;
+                if format != 0 {
+                    return Err("pg: binary parameter format is not supported".to_string());
+                }
+            }
             let count = read_i16(payload, &mut cursor)?.max(0) as usize;
             let mut params = Vec::with_capacity(count);
             for _ in 0..count {
@@ -214,6 +264,17 @@ pub fn decode_frontend(bytes: &[u8]) -> Result<(PgMessage, usize), String> {
             let max_rows = read_i32(payload, &mut cursor)?.max(0) as u32;
             PgMessage::Execute { portal, max_rows }
         }
+        'D' => {
+            let kind = take(payload, &mut cursor, 1)?[0];
+            let name = read_cstr(payload, &mut cursor)?;
+            PgMessage::Describe { kind, name }
+        }
+        'C' => {
+            let kind = take(payload, &mut cursor, 1)?[0];
+            let name = read_cstr(payload, &mut cursor)?;
+            PgMessage::Close { kind, name }
+        }
+        'H' => PgMessage::Flush,
         'S' => PgMessage::Sync,
         'X' => PgMessage::Terminate,
         other => return Err(format!("pg: unsupported tag {other}")),
@@ -295,6 +356,17 @@ pub fn encode_frontend(message: &PgMessage) -> Vec<u8> {
             push_i32(&mut payload, *max_rows as i32);
             tagged(b'E', payload)
         }
+        PgMessage::Describe { kind, name } => {
+            let mut payload = vec![*kind];
+            push_cstr(&mut payload, name);
+            tagged(b'D', payload)
+        }
+        PgMessage::Close { kind, name } => {
+            let mut payload = vec![*kind];
+            push_cstr(&mut payload, name);
+            tagged(b'C', payload)
+        }
+        PgMessage::Flush => tagged(b'H', Vec::new()),
         PgMessage::Sync => tagged(b'S', Vec::new()),
         PgMessage::Terminate => tagged(b'X', Vec::new()),
     }
@@ -313,6 +385,16 @@ pub fn encode_backend(message: &PgBackend) -> Vec<u8> {
         PgBackend::ParseComplete => tagged(b'1', Vec::new()),
         PgBackend::BindComplete => tagged(b'2', Vec::new()),
         PgBackend::EmptyQuery => tagged(b'I', Vec::new()),
+        PgBackend::NoData => tagged(b'n', Vec::new()),
+        PgBackend::CloseComplete => tagged(b'3', Vec::new()),
+        PgBackend::ParameterDescription(oids) => {
+            let mut payload = Vec::new();
+            push_i16(&mut payload, oids.len() as i16);
+            for oid in oids {
+                push_i32(&mut payload, *oid as i32);
+            }
+            tagged(b't', payload)
+        },
         PgBackend::RowDescription(fields) => {
             let mut payload = Vec::new();
             push_i16(&mut payload, fields.len() as i16);
@@ -388,6 +470,16 @@ pub fn decode_backend(bytes: &[u8]) -> Result<(PgBackend, usize), String> {
         '1' => PgBackend::ParseComplete,
         '2' => PgBackend::BindComplete,
         'I' => PgBackend::EmptyQuery,
+        'n' => PgBackend::NoData,
+        '3' => PgBackend::CloseComplete,
+        't' => {
+            let count = read_i16(payload, &mut cursor)?.max(0) as usize;
+            let mut oids = Vec::with_capacity(count);
+            for _ in 0..count {
+                oids.push(read_i32(payload, &mut cursor)?.max(0) as u32);
+            }
+            PgBackend::ParameterDescription(oids)
+        },
         'T' => {
             let count = read_i16(payload, &mut cursor)?.max(0) as usize;
             let mut fields = Vec::with_capacity(count);
@@ -506,9 +598,15 @@ pub fn serve_connection<S: std::io::Read + std::io::Write, H: PgHandler>(
 
 /// Minimal session state machine; rows are supplied by the executor per query.
 #[derive(Clone, Debug, Default)]
+struct Portal {
+    position: usize,
+}
+
+#[derive(Clone, Debug, Default)]
 pub struct PgSession {
     protocol: ProtocolSession,
-    portals: BTreeMap<String, u64>,
+    statements: BTreeMap<String, u64>,
+    portals: BTreeMap<String, Portal>,
     fields: Vec<PgField>,
     rows: Vec<Vec<Option<String>>>,
 }
@@ -524,6 +622,14 @@ impl PgSession {
         self.rows = rows;
     }
 
+    fn row_description(&self) -> PgBackend {
+        if self.fields.is_empty() {
+            PgBackend::NoData
+        } else {
+            PgBackend::RowDescription(self.fields.clone())
+        }
+    }
+
     pub fn handle(&mut self, message: PgMessage) -> Vec<PgBackend> {
         match message {
             PgMessage::Startup { .. } => vec![
@@ -536,7 +642,7 @@ impl PgSession {
             ],
             PgMessage::Query(sql) if sql.trim().is_empty() => vec![PgBackend::EmptyQuery, PgBackend::ReadyForQuery(b'I')],
             PgMessage::Query(_) => {
-                let mut out = vec![PgBackend::RowDescription(self.fields.clone())];
+                let mut out = vec![self.row_description()];
                 for row in &self.rows {
                     out.push(PgBackend::DataRow(row.clone()));
                 }
@@ -546,9 +652,7 @@ impl PgSession {
             }
             PgMessage::Parse { name, sql } => {
                 let statement = self.protocol.prepare(sql);
-                if !name.is_empty() {
-                    self.portals.insert(name, statement.id);
-                }
+                self.statements.insert(name, statement.id);
                 vec![PgBackend::ParseComplete]
             }
             PgMessage::Bind {
@@ -556,15 +660,19 @@ impl PgSession {
                 statement,
                 params,
             } => {
-                let Some(id) = self.portals.get(&statement).copied() else {
+                let Some(id) = self.statements.get(&statement).copied() else {
                     return vec![PgBackend::Error {
                         code: SqlState::UndefinedObject.code().into(),
                         message: format!("unknown statement {statement}"),
                     }];
                 };
-                match self.protocol.execute(id, &params.iter().map(|_| crate::scalar::Value::Null).collect::<Vec<_>>(), Vec::new()) {
+                let nulls = vec![crate::scalar::Value::Null; params.len()];
+                match self.protocol.execute(id, &nulls, Vec::new()) {
                     Ok(_) => {
-                        self.portals.insert(portal, id);
+                        self.portals.insert(
+                            portal,
+                            Portal { position: 0 },
+                        );
                         vec![PgBackend::BindComplete]
                     }
                     Err(error) => vec![PgBackend::Error {
@@ -573,21 +681,61 @@ impl PgSession {
                     }],
                 }
             }
-            PgMessage::Execute { portal, .. } => {
-                if self.portals.contains_key(&portal) {
-                    let mut out = vec![PgBackend::RowDescription(self.fields.clone())];
-                    for row in &self.rows {
-                        out.push(PgBackend::DataRow(row.clone()));
-                    }
+            PgMessage::Execute { portal, max_rows } => {
+                let Some(entry) = self.portals.get_mut(&portal) else {
+                    return vec![PgBackend::Error {
+                        code: SqlState::UndefinedObject.code().into(),
+                        message: format!("unknown portal {portal}"),
+                    }];
+                };
+                let start = entry.position;
+                let end = if max_rows == 0 {
+                    self.rows.len()
+                } else {
+                    (start + max_rows as usize).min(self.rows.len())
+                };
+                let mut out: Vec<PgBackend> = self.rows[start..end]
+                    .iter()
+                    .cloned()
+                    .map(PgBackend::DataRow)
+                    .collect();
+                entry.position = end;
+                if end >= self.rows.len() {
                     out.push(PgBackend::CommandComplete(format!("SELECT {}", self.rows.len())));
-                    out
+                }
+                out
+            }
+            PgMessage::Describe { kind, name } => {
+                if kind == b'S' {
+                    match self.statements.get(&name) {
+                        Some(id) => {
+                            let params = self.protocol.statement(*id).map_or(0, |stmt| stmt.param_count);
+                            let oids = vec![OID_TEXT; params];
+                            vec![PgBackend::ParameterDescription(oids), self.row_description()]
+                        }
+                        None => vec![PgBackend::Error {
+                            code: SqlState::UndefinedObject.code().into(),
+                            message: format!("unknown statement {name}"),
+                        }],
+                    }
+                } else if self.portals.contains_key(&name) {
+                    vec![self.row_description()]
                 } else {
                     vec![PgBackend::Error {
                         code: SqlState::UndefinedObject.code().into(),
-                        message: format!("unknown portal {portal}"),
+                        message: format!("unknown portal {name}"),
                     }]
                 }
             }
+            PgMessage::Close { kind, name } => {
+                if kind == b'S' {
+                    self.statements.remove(&name);
+                } else {
+                    self.portals.remove(&name);
+                }
+                vec![PgBackend::CloseComplete]
+            }
+            PgMessage::Flush => Vec::new(),
             PgMessage::Sync => vec![PgBackend::ReadyForQuery(b'I')],
             PgMessage::Terminate => Vec::new(),
         }

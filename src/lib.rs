@@ -9,6 +9,7 @@
 pub mod adaptive;
 pub mod analyze;
 pub mod arrow_chunk;
+pub mod auth;
 pub mod bench;
 pub mod bitcode;
 pub mod branch;
@@ -40,6 +41,7 @@ pub mod parallel;
 pub mod meta;
 pub mod model;
 pub mod mvcc;
+pub mod net_sim;
 pub mod observe;
 pub mod ops;
 mod ops_gen;

@@ -7,8 +7,8 @@
 > 本计划只覆盖 **IR / 执行契约层**。存储引擎、WAL、对象存储、真实网络数据面
 > 由宿主实现；本 crate 提供接口、参考实现与行为测试，不内置生产存储。
 >
-> 进展（2026-12-04）：H7–H45 已全部完成（契约 + 参考实现 + 测试）；
-> H46–H51 已完成设计，见 `docs/DESIGN-h46-h51.md`，待实现。
+> 进展（2026-12-04）：H7–H45 已完成；H46–H48 已实现；H49–H51 设计完成，待实现
+> （见 `docs/DESIGN-h46-h51.md`）。
 
 ## 0. 判断标准
 
@@ -732,7 +732,7 @@ Raft 持久日志、commit log 与对象存储仍由宿主接入。
 4. **对象存储**：H42 只覆盖本地 POSIX；对象存储通过同一 `Disk` trait 后续接入。
 5. **SLO 数值**：H45 提供判定与门禁逻辑，具体目标值需按目标硬件确认。
 
-### 下一轮已选方向（H46–H51，设计完成，待实现）
+### 下一轮已选方向（H46–H48 已完成；H49–H51 待实现）
 
 | 阶段 | 方向 | 主要产出 | 依赖 | 优先级 |
 |---|---|---|---|---|
@@ -744,6 +744,9 @@ Raft 持久日志、commit log 与对象存储仍由宿主接入。
 | **H51** | SLO 固化与持续基准 | `bench/slo.json`、CI 门禁、趋势报告、固定基线 | H45/H35 | P2 |
 
 详细设计见 `docs/DESIGN-h46-h51.md`（目标、接口、格式、测试、模块落点与风险）。
+
+状态（2026-12-04）：H46–H48 参考实现完成，测试见 `pg_extended`、`auth_audit`、
+`raft_network`；TLS/SCRAM 的实际密码学与证书由宿主接入。H49–H51 仍待实现。
 
 建议顺序：**H46 + H47（可连接、可认证）→ H48 + H49（可靠、可落对象存储）→ H50 + H51（分析格式与持续度量）**。
 
@@ -761,14 +764,10 @@ Raft 持久日志、commit log 与对象存储仍由宿主接入。
 
 ### 可直接设置的目标
 
-> 按 docs/PLAN-htap-production-alignment.md 依次完成 H46–H48：每个阶段实现代码 + 测试，
+> 按 docs/PLAN-htap-production-alignment.md 依次完成 H49–H51：每个阶段实现代码 + 测试，
 > `cargo test --workspace` 全绿、`cargo clippy --all-targets` 零告警、两份 Allium spec
 > `check/analyse` 干净、`tests/spec_alignment.rs` 通过，更新文档并提交推送；遇到需要
 > 产品/协议决策的事项先停下问我，其余自主推进。
-
-> 按 docs/PLAN-htap-production-alignment.md 依次完成 H49–H51：同一个 DoD。
-
-> 一次性完成 H46–H51：同一个 DoD。
 
 
 

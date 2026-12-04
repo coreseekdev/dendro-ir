@@ -601,6 +601,17 @@ entity Contract {
     slo_violations: List<SloViolation>
     upgrade_phases: List<UpgradePhase>
     rolling_upgrades: List<RollingUpgrade>
+    pg_rows: List<PgRows>
+    auth_methods: List<AuthMethod>
+    auth_contexts: List<AuthContext>
+    auth_stores: List<AuthStore>
+    no_tls: List<NoTls>
+    memory_audits: List<MemoryAudit>
+    jsonl_audits: List<JsonlAudit>
+    links: List<Link>
+    deliveries: List<Delivery>
+    network_sims: List<NetworkSim>
+    install_snapshots: List<InstallSnapshot>
     compaction_jobs: List<CompactionJob>
     compaction_schedulers: List<CompactionScheduler>
     segment_sets: List<SegmentSet>
@@ -1518,6 +1529,71 @@ rule RollingUpgradeKeepsReads {
     when: upgrade: RollingUpgrade.created
     ensures: upgrade.old_version >= 0
 }
+
+-------------------------------------------------------------
+-- H46-H48 driver, auth, network fault injection
+-------------------------------------------------------------
+
+value PgRows {
+    count: Integer
+}
+
+value AuthMethod {
+    kind: trust | password | scram_sha256
+}
+
+value AuthContext {
+    user: String
+    roles: List<String>
+}
+
+entity AuthStore {
+    users: Integer
+}
+
+value NoTls {
+    secure: Boolean
+}
+
+value MemoryAudit {
+    events: Integer
+    failures: Integer
+}
+
+value JsonlAudit {
+    failures: Integer
+}
+
+value Link {
+    delay_ms: Integer
+    drop_rate: Integer
+    partitioned: Boolean
+}
+
+value Delivery {
+    at_ms: Integer
+}
+
+entity NetworkSim {
+    links: Integer
+    seed: Integer
+}
+
+value InstallSnapshot {
+    term: Integer
+    last_index: Integer
+}
+
+rule AuthStoreTracksUsers {
+    when: store: AuthStore.created
+    ensures: store.users >= 0
+}
+
+rule NetworkLinksAreBounded {
+    when: network: NetworkSim.created
+    ensures: network.links >= 0
+}
+
 
 
 

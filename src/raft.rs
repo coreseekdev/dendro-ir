@@ -30,6 +30,15 @@ pub struct RequestVote {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+pub struct InstallSnapshot {
+    pub term: u64,
+    pub leader: u32,
+    pub last_index: u64,
+    pub last_term: u64,
+    pub data: Vec<u8>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AppendEntries {
     pub term: u64,
     pub leader: u32,
@@ -177,6 +186,21 @@ impl RaftNode {
         true
     }
 
+    /// Install a leader snapshot: the log is replaced and the commit point
+    /// moves to the snapshot index.
+    pub fn install_snapshot(&mut self, request: &InstallSnapshot) -> bool {
+        if request.term < self.term {
+            return false;
+        }
+        self.term = request.term;
+        self.role = Role::Follower;
+        self.leader = Some(request.leader);
+        self.log.clear();
+        self.commit_index = self.commit_index.max(request.last_index);
+        self.last_applied = self.last_applied.max(request.last_index);
+        true
+    }
+
     pub fn set_leader(&mut self) {
         if self.role == Role::Candidate {
             self.role = Role::Leader;
@@ -303,6 +327,11 @@ impl RaftCluster {
     }
 
     pub fn elect(&mut self, id: u32) -> bool {
+        self.elect_reachable(id, |_| true)
+    }
+
+    /// Elect while only `reachable` peers can receive the vote request.
+    pub fn elect_reachable(&mut self, id: u32, reachable: impl Fn(u32) -> bool) -> bool {
         let Some(node) = self.nodes.get_mut(&id) else {
             return false;
         };
@@ -310,7 +339,7 @@ impl RaftCluster {
         let quorum = node.quorum();
         let mut votes = 1;
         for other in self.nodes.values_mut() {
-            if other.id != id && other.request_vote(&request) {
+            if other.id != id && reachable(other.id) && other.request_vote(&request) {
                 votes += 1;
             }
         }

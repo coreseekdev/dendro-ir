@@ -66,14 +66,19 @@ fn startup_then_extended_query_reaches_command_complete() {
         }),
         vec![PgBackend::BindComplete]
     );
+    let described = session.handle(PgMessage::Describe {
+        kind: b'P',
+        name: "p1".into(),
+    });
+    assert!(matches!(described[0], PgBackend::RowDescription(_)));
+
     let out = session.handle(PgMessage::Execute {
         portal: "p1".into(),
         max_rows: 0,
     });
-    assert!(matches!(out[0], PgBackend::RowDescription(_)));
-    assert_eq!(out[1], PgBackend::DataRow(vec![Some("1".into())]));
-    assert_eq!(out[2], PgBackend::DataRow(vec![None]));
-    assert_eq!(out[3], PgBackend::CommandComplete("SELECT 2".into()));
+    assert_eq!(out[0], PgBackend::DataRow(vec![Some("1".into())]));
+    assert_eq!(out[1], PgBackend::DataRow(vec![None]));
+    assert_eq!(out[2], PgBackend::CommandComplete("SELECT 2".into()));
     assert_eq!(session.handle(PgMessage::Sync), vec![PgBackend::ReadyForQuery(b'I')]);
 }
 
