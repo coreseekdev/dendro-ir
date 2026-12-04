@@ -525,6 +525,7 @@ entity Contract {
     tenant_admissions: List<TenantAdmission>
     quota_guards: List<QuotaGuard>
     compaction_jobs: List<CompactionJob>
+    compaction_schedulers: List<CompactionScheduler>
     segment_sets: List<SegmentSet>
     clusters: List<Cluster>
     tasks: List<Task>
@@ -669,6 +670,12 @@ entity CompactionJob {
     output: Integer
     phase: CompactionPhase
     merged: Segment?
+}
+
+value CompactionScheduler {
+    pending: Integer
+    completed: Integer
+    failed: Integer
 }
 
 entity SegmentSet {

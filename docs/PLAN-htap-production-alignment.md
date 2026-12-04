@@ -356,8 +356,9 @@ cascades_rules 覆盖计划形状。
 验收：`tests/lifecycle.rs`（合并等价、重启幂等、GC 保留根、校验和）。
 
 状态（2026-12-04，完成）：`src/lifecycle.rs`；segment/job 可 serde 持久化，重启后从
-记录阶段继续；`MemoryStorage` 写入维护 `manifest`，GC 时把过期 delta 压缩成 main
-并重建后续 delta；测试 6 例。
+记录阶段继续；`MemoryStorage` 写入维护 `manifest`，GC 只登记 `CompactionScheduler`
+任务（不阻塞），由宿主维护循环用 `tick_compaction` 按 Pending→Merging→Swapped→Done
+推进；测试 8 例。
 
 ### H17 类型系统
 

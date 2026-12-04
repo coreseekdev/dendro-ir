@@ -3,8 +3,8 @@
 use dendro_ir::scalar::Value;
 use dendro_ir::storage::MemoryStorage;
 use dendro_ir::lifecycle::{
-    checksum, verify_checksum, CompactionJob, CompactionPhase, Encoding, Segment, SegmentKind,
-    SegmentSet,
+    checksum, verify_checksum, CompactionJob, CompactionPhase, CompactionScheduler, Encoding,
+    Segment, SegmentKind, SegmentSet,
 };
 
 fn segment(id: u64, kind: SegmentKind, rows: u64, min: i64, max: i64) -> Segment {
@@ -102,8 +102,26 @@ fn storage_gc_compacts_its_manifest() {
     assert_eq!(table_one.kind, SegmentKind::Delta);
     assert_eq!((table_one.min_commit, table_one.max_commit), (1, 2));
 
-    // The table-1 delta is below the horizon: GC folds it into a main segment.
+    // The table-1 delta is below the horizon: GC schedules a job but does not
+    // block on the merge.
     assert_eq!(store.gc(2), 0, "no versions become unreadable");
+    assert_eq!(store.pending_compactions(), 1);
+    assert!(
+        store
+            .manifest()
+            .segments()
+            .all(|segment| segment.kind == SegmentKind::Delta),
+        "metadata stays a delta until the scheduler runs"
+    );
+
+    // The host maintenance loop advances one phase at a time.
+    assert!(store.tick_compaction(1).expect("merge step").is_empty());
+    assert_eq!(store.pending_compactions(), 1);
+    assert!(store.tick_compaction(1).expect("swap step").is_empty());
+    let completed = store.tick_compaction(1).expect("finish step");
+    assert_eq!(completed.len(), 1);
+    assert_eq!(store.pending_compactions(), 0);
+
     let manifest = store.manifest();
     assert!(
         manifest
@@ -130,6 +148,36 @@ fn storage_gc_compacts_its_manifest() {
             .segments()
             .any(|segment| segment.kind == SegmentKind::Delta && segment.max_commit == 4)
     );
+}
+
+#[test]
+fn scheduler_advances_one_phase_per_step() {
+    let mut set = SegmentSet::new();
+    set.insert(segment(1, SegmentKind::Delta, 2, 1, 1));
+    set.insert(segment(2, SegmentKind::Delta, 3, 2, 2));
+    let mut scheduler = CompactionScheduler::new();
+    assert!(scheduler.enqueue(CompactionJob::new(5, vec![1, 2], 6)));
+    assert!(!scheduler.enqueue(CompactionJob::new(5, vec![1, 2], 6)), "duplicate output");
+    assert_eq!(scheduler.pending(), 1);
+
+    assert_eq!(scheduler.step(&mut set).expect("merge"), None);
+    assert_eq!(set.len(), 2, "merge does not swap yet");
+    assert_eq!(scheduler.step(&mut set).expect("swap"), None);
+    assert!(set.segment(6).is_some());
+    assert_eq!(scheduler.step(&mut set).expect("finish"), Some(6));
+    assert!(scheduler.is_idle());
+    assert_eq!(scheduler.completed(), &[6]);
+}
+
+#[test]
+fn scheduler_drops_a_job_with_missing_inputs() {
+    let mut set = SegmentSet::new();
+    let mut scheduler = CompactionScheduler::new();
+    scheduler.enqueue(CompactionJob::new(7, vec![99], 8));
+    let error = scheduler.step(&mut set).expect_err("missing segment");
+    assert!(error.contains("missing input"), "{error}");
+    assert_eq!(scheduler.pending(), 0);
+    assert_eq!(scheduler.failed(), &[7]);
 }
 
 #[test]

@@ -6,7 +6,9 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use crate::lifecycle::{CompactionJob, Encoding, Segment, SegmentKind, SegmentSet};
+use crate::lifecycle::{
+    CompactionJob, CompactionScheduler, Encoding, Segment, SegmentKind, SegmentSet,
+};
 use crate::payload::ScanSpec;
 use crate::plan_key::fnv1a64;
 use crate::scalar::Value;
@@ -81,6 +83,8 @@ pub struct MemoryStorage {
     /// stale deltas into a main segment, so plan-level and storage-level
     /// lifecycle share one view.
     manifest: SegmentSet,
+    compaction: CompactionScheduler,
+    last_safe_point: i64,
     next_segment: u64,
     table_segment: BTreeMap<u32, u64>,
 }
@@ -116,9 +120,46 @@ impl MemoryStorage {
         }
     }
 
-    /// Segment manifest committed so far (updated by writes and GC compaction).
+    /// Segment manifest committed so far (updated by writes and compaction).
     pub fn manifest(&self) -> &SegmentSet {
         &self.manifest
+    }
+
+    pub fn pending_compactions(&self) -> usize {
+        self.compaction.pending()
+    }
+
+    /// Build (but do not run) a compaction job for deltas below the horizon.
+    pub fn plan_compaction(&mut self, safe_point: i64) -> Option<CompactionJob> {
+        if !self.compaction.is_idle() {
+            return None;
+        }
+        let inputs: Vec<u64> = self
+            .manifest
+            .segments()
+            .filter(|segment| {
+                segment.kind == SegmentKind::Delta && segment.max_commit <= safe_point
+            })
+            .map(|segment| segment.id)
+            .collect();
+        if inputs.is_empty() {
+            return None;
+        }
+        let output = self.next_segment;
+        self.next_segment += 1;
+        Some(CompactionJob::new(output, inputs, output))
+    }
+
+    /// Advance background compaction by at most `budget` phases.  Returns the
+    /// output segment ids that finished; the host calls this from its
+    /// maintenance loop rather than blocking GC.
+    pub fn tick_compaction(&mut self, budget: usize) -> Result<Vec<u64>, String> {
+        let completed = self.compaction.run(&mut self.manifest, budget)?;
+        if !completed.is_empty() {
+            self.table_segment.clear();
+            self.manifest.collect_garbage(self.last_safe_point);
+        }
+        Ok(completed)
     }
 
     fn record_write(&mut self, table: u32, key: i64, commit: i64) {
@@ -158,30 +199,6 @@ impl MemoryStorage {
         }
     }
 
-    /// Fold deltas below the GC horizon into a main segment and drop the
-    /// metadata nothing can read anymore.
-    fn compact_manifest(&mut self, safe_point: i64) -> Result<(), String> {
-        let inputs: Vec<u64> = self
-            .manifest
-            .segments()
-            .filter(|segment| {
-                segment.kind == SegmentKind::Delta && segment.max_commit <= safe_point
-            })
-            .map(|segment| segment.id)
-            .collect();
-        if inputs.is_empty() {
-            return Ok(());
-        }
-        let output = self.next_segment;
-        self.next_segment += 1;
-        let mut job = CompactionJob::new(output, inputs, output);
-        job.merge(&self.manifest)?;
-        job.swap(&mut self.manifest)?;
-        job.finish();
-        self.table_segment.clear();
-        self.manifest.collect_garbage(safe_point);
-        Ok(())
-    }
 
     /// Record a key in a deletion vector version.
     pub fn record_deletion(&mut self, vector: u64, key: i64) {
@@ -299,7 +316,10 @@ impl MemoryStorage {
             });
             removed += before - rows.len();
         }
-        let _ = self.compact_manifest(safe_point);
+        self.last_safe_point = safe_point;
+        if let Some(job) = self.plan_compaction(safe_point) {
+            self.compaction.enqueue(job);
+        }
         removed
     }
 }
