@@ -425,21 +425,160 @@ H17（依赖 H1）       H18（依赖 H5/H11）
 H19（依赖 H10/H18）  H20（依赖 H6/H13）
 ```
 
-## 6. GOAL 就绪描述
+## 6. 生产就绪阶段（H21–H27，待开始）
 
-完整目标（可直接作为 `/goal`）：
+H7–H20 完成了 IR 契约与参考执行层；下面七个阶段把它们推进到“可承载生产 HTAP”的
+内核能力。所有阶段沿用第 3 节的 DoD。
 
-> 按 docs/PLAN-htap-production-alignment.md 依次完成 H7–H20：每个阶段实现代码 +
+### H21 持久化存储与崩溃恢复
+
+范围：
+
+- `StorageProvider` 增加 WAL 契约：append / sync / replay / truncate，提交记录与
+  segment manifest 原子落盘；
+- 参考实现 `FileStorage`（宿主提供 filesystem）+ 故障注入版 `FaultyDisk`；
+- 恢复流程：snapshot + WAL 重建 `MemoryStorage`、`CommitGraph`、`SegmentSet`，
+  三者恢复到同一 commit；
+- 部分写/撕裂尾记录检测：checksum 失败时丢弃未提交尾部，不破坏已提交数据。
+
+验收：`tests/recovery.rs`（正常 replay、崩溃在 commit 前/后、撕裂尾、重复 replay 幂等、
+manifest 与 commit graph 一致）。
+
+非目标：生产级 IO 调度、WAL 格式跨版本兼容。
+
+### H22 快照租约与 GC 协调
+
+范围：
+
+- `SnapshotLease { id, commit, expires_at }` 与 `SnapshotRegistry`（acquire / renew /
+  release / active_min）；
+- GC 安全点取 `min(active leases, retention_start, committed checkpoint)`；
+- 长查询持有 lease 期间禁止回收其可见版本；lease 过期由心跳决定；
+- 与 `CompactionScheduler` 协调：租约覆盖的 delta 不参与 swap。
+
+验收：`tests/gc_lease.rs`（长查询阻止 GC、释放后可回收、过期 lease 不再阻塞、
+compaction 跳过被租约覆盖的段）。
+
+非目标：跨节点租约复制。
+
+### H23 向量化分析执行与 spill
+
+范围：
+
+- ArrowChunk 上的向量化 hash join / hash aggregate / sort 参考实现，带 selection vector；
+- `SpillManager`：内存预算来自 `ResourceLimit`，sort/join/aggregate 超限时落盘并归并；
+- 与行式 DAG VM 的结果等价性对照；
+- 批大小、selection 与 NULL 语义的边界测试。
+
+验收：`tests/vector_exec.rs`（join/agg 与行式 VM 等价、超预算 spill 后结果一致、
+selection 正确、NULL 处理一致）。
+
+非目标：SIMD、极致性能调优。
+
+### H24 事务协议：TSO / 2PC / 全局快照
+
+范围：
+
+- `TimestampOracle` 契约与单调分配（批量预取 + 持久化水位）；
+- `GlobalSnapshot { ts, branches }` 与跨分支可见性；
+- 2PC 状态机 Prepare / Commit / Abort + participant log；
+- 恢复决议：prepare 后崩溃、commit 后崩溃、协调者失联的超时处理；
+- 复用 H15 的 row/predicate 冲突范围做分布式校验。
+
+验收：`tests/txn_protocol.rs`（TSO 单调、各故障点恢复、全局快照可见性、重复提交幂等）。
+
+非目标：Paxos/Raft 共识本身（由宿主提供日志）。
+
+### H25 统计作业与成本校准
+
+范围：
+
+- `AnalyzeJob`：全量/采样采集，生成 `TableStats` / `ColumnStats`（NDV、直方图、null 比例）；
+- 大表 NDV 用 HyperLogLog 近似并给出误差界；
+- 统计发布递增 `stats_version`，自动使 `PlanCache` 的旧计划失效；
+- 运行时行数反馈校准 `CostModel` 系数，索引选择随数据分布变化。
+
+验收：`tests/analyze_job.rs`、`tests/cost_calibration.rs`（采样误差界、stats_version 递增、
+缓存失效、索引选择随分布切换）。
+
+非目标：自动统计目标（auto-analyze 策略）由宿主决定。
+
+### H26 分布式 shuffle 与 failover
+
+范围：
+
+- `ShuffleService` 契约：分区写、按 map/reduce epoch 读取、清理与重试；
+- worker 心跳、失联检测、fragment 重分配与任务幂等重放；
+- exchange 的 credit 背压与 failover 后的 resume 组合；
+- 端到端：hash/broadcast/gather + 一个 worker 中途失败。
+
+验收：`tests/shuffle_failover.rs`（失败后结果完整、重复读取幂等、背压不丢数据）。
+
+非目标：跨机房网络优化、压缩算法选择。
+
+### H27 流式状态后端与 rescale
+
+范围：
+
+- `StateBackend` 契约（memory / rocksdb / remote）与快照/恢复接口；
+- 大状态 spill 与按 key group 的增量 checkpoint；
+- rescale 协议：状态按 key group 迁移到新并行度，offset 与 watermark 对齐；
+- source connector offset 提交与 exactly-once 恢复。
+
+验收：`tests/stream_state_backend.rs`（重启不重不丢、扩缩容状态迁移、key group 对齐）。
+
+非目标：具体嵌入式 KV 引擎实现。
+
+### 后续候选（不进入本轮 goal）
+
+- H28 多租户/安全执行闭环：VM/Session 准入、计划级列掩码、RBAC、审计落盘；
+- H29 运维与可观测：metrics exporter、SLO、备份/PITR、滚动升级；
+- H30 生态：wire protocol、JDBC/ODBC、CDC、外部表/数据湖。
+
+### 生产阶段依赖
+
+```text
+H21（依赖 H15/H16） ── H22（依赖 H15/H21）
+H23（依赖 H11/H14）
+H24（依赖 H15/H21）
+H25（依赖 H14/H16）
+H26（依赖 H11/H18） ── H27（依赖 H19/H26）
+```
+
+## 7. GOAL 就绪描述
+
+H7–H20 的契约目标已经完成（代码 + 测试 + spec + 文档 + 提交）。下面是可以直接
+复制为 `/goal` 的生产就绪目标。
+
+### 生产内核目标（H21–H24）
+
+> 按 docs/PLAN-htap-production-alignment.md 依次完成 H21–H24：每个阶段实现代码 +
 > 测试，`cargo test --workspace` 全绿、`cargo clippy --all-targets` 零告警、
 > 两份 Allium spec `check/analyse` 干净、`tests/spec_alignment.rs` 通过，更新文档
 > 并提交推送；遇到需要产品/协议决策的事项先停下问我，其余自主推进。
 
-建议分两段设置，降低单次目标跨度：
+覆盖：持久化 WAL 与崩溃恢复、快照租约与 GC 协调、向量化 AP 执行与 spill、
+TSO/2PC/全局快照。
 
-1. **核心语义**：H7 → H8 → H9（DML、约束、DDL 提交/索引）；
-2. **生产执行**：H10 → H11 → H12 → H13 → H14（流式、并行、观测、边界、优化器）。
+### 分布式与流式目标（H25–H27）
 
-每阶段的验收命令相同：
+> 按 docs/PLAN-htap-production-alignment.md 依次完成 H25–H27：每个阶段实现代码 +
+> 测试，`cargo test --workspace` 全绿、`cargo clippy --all-targets` 零告警、
+> 两份 Allium spec `check/analyse` 干净、`tests/spec_alignment.rs` 通过，更新文档
+> 并提交推送；遇到需要产品/协议决策的事项先停下问我，其余自主推进。
+
+覆盖：统计作业与成本校准、分布式 shuffle/failover、流式状态后端与 rescale。
+
+### 一次性完整目标（H21–H27）
+
+> 按 docs/PLAN-htap-production-alignment.md 依次完成 H21–H27：每个阶段实现代码 +
+> 测试，`cargo test --workspace` 全绿、`cargo clippy --all-targets` 零告警、
+> 两份 Allium spec `check/analyse` 干净、`tests/spec_alignment.rs` 通过，更新文档
+> 并提交推送；遇到需要产品/协议决策的事项先停下问我，其余自主推进。
+
+建议先跑 H21–H24，再跑 H25–H27；两者都要求每阶段有失败用例先行的对照测试。
+
+### 每阶段验收命令
 
 ```sh
 cargo test --workspace
@@ -447,3 +586,4 @@ cargo clippy --all-targets
 allium check spec/logical.allium && allium analyse spec/logical.allium
 allium check spec/execution.allium && allium analyse spec/execution.allium
 ```
+
